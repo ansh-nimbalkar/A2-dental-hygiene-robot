@@ -1,0 +1,32 @@
+# ROS 2 / colcon generated files
+build/
+install/
+log/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.venv/
+
+# IDE and OS
+.vscode/
+.idea/
+.DS_Store
+*.swp
+
+# Firmware build outputs
+.pio/
+*.elf
+*.hex
+
+# ROS bag recordings
+rosbag2_*/
+*.db3
+*.mcap
+
+# Local environment configuration
+.env
+.env.*
+!.env.example
