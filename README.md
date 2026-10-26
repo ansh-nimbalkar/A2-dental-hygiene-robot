@@ -41,6 +41,90 @@ The system is intended to support repeatable testing of dental cleaning tools an
 - `firmware/end_effector/` — Microcontroller software for the custom end effector.
 - `docs/` — System architecture, hardware design, calibration and testing documentation.
 
+## ROS 2 Environment Setup
+
+### Prerequisites
+
+This project uses **Ubuntu 22.04 with ROS 2 Humble**. The following dependencies are required:
+
+- ROS 2 Humble
+- MoveIt 2
+- Universal Robots ROS 2 Driver (`ur_robot_driver`, `ur_moveit_config`)
+- RViz 2 and `ros2_control`
+- Colcon build tools
+
+MoveIt 2 and the UR driver may be installed from source in separate workspaces.
+
+### Workspace Configuration
+
+Before running the project, source ROS 2 and any required dependency workspaces:
+
+```bash
+source /opt/ros/humble/setup.bash
+source /path/to/ws_moveit2/install/local_setup.bash
+source /path/to/ws_ur_driver/install/local_setup.bash
+```
+
+Replace the paths with the locations of your own installations. **Source MoveIt before the UR driver** when using this workspace arrangement.
+
+Verify that the packages are available:
+
+```bash
+ros2 pkg prefix moveit_ros_planning_interface
+ros2 pkg prefix ur_robot_driver
+ros2 pkg prefix ur_moveit_config
+```
+
+The `scripts/source_ros.sh` file provides an example of a working environment configuration. It is specific to Ansh's development machine and is not required for other setups.
+
+### ROS Domain ID
+
+ROS 2 uses `ROS_DOMAIN_ID=50` to separate communication between independent ROS systems.
+
+```bash
+export ROS_DOMAIN_ID=50
+```
+
+Set the domain ID in each terminal before launching ROS 2 nodes.
+
+### Running the UR5e
+
+**Fake UR5e — Terminal 1 (Driver)**
+
+```bash
+ros2 launch ur_robot_driver ur_control.launch.py \
+  ur_type:=ur5e \
+  robot_ip:=192.168.56.101 \
+  use_fake_hardware:=true \
+  initial_joint_controller:=joint_trajectory_controller \
+  launch_rviz:=false
+```
+
+**Fake UR5e — Terminal 2 (MoveIt + RViz)**
+
+```bash
+ros2 launch ./scripts/launch/fake_ur_moveit.launch.py \
+  ur_type:=ur5e \
+  launch_rviz:=true
+```
+
+The custom `fake_ur_moveit.launch.py` selects the correct trajectory controller for fake hardware. It was tested with our source-built UR driver configuration; compatibility should be checked with other installations.
+
+**Real UR5e**
+
+Use `use_fake_hardware:=false` and the actual robot IP when launching the driver. The physical robot uses `scaled_joint_trajectory_controller` and the original `ur_moveit_config` launch file.
+
+### Verification
+
+After launching the driver, check:
+
+```bash
+ros2 control list_controllers
+ros2 topic echo /joint_states --once
+```
+
+For fake hardware, confirm that `joint_trajectory_controller` is active and that MoveIt can successfully **Plan & Execute** a trajectory in RViz.
+
 ## Development Status
 
 **Initial setup — implementation in progress.**
@@ -49,8 +133,7 @@ System modules, interfaces, dependencies, and launch instructions will be docume
 
 ## Contributors
 
-MTRN4231 project group members.
-
-## Project Scope
-
-This is an academic robotic prototype intended to demonstrate automated testing on a dental model. It is not designed or validated for clinical treatment or use on patients.
+Ansh Nimbalkar
+David Hong
+Charchit Bhatnagar
+Pradheep
