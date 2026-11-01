@@ -37,7 +37,7 @@ from ur_moveit_config.launch_common import load_yaml
 from launch_ros.parameter_descriptions import ParameterValue
 
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, OpaqueFunction
+from launch.actions import DeclareLaunchArgument, OpaqueFunction, TimerAction
 from launch.conditions import IfCondition
 from launch.substitutions import (
     Command,
@@ -66,6 +66,15 @@ def launch_setup(context, *args, **kwargs):
     use_sim_time = LaunchConfiguration("use_sim_time")
     launch_rviz = LaunchConfiguration("launch_rviz")
     launch_servo = LaunchConfiguration("launch_servo")
+    # Optional, isolated C++ planning test: disabled for normal team workflows.
+    launch_motion_smoke_test = LaunchConfiguration("launch_motion_smoke_test")
+    smoke_execute = LaunchConfiguration("smoke_execute")
+    smoke_dz = LaunchConfiguration("smoke_dz")
+    launch_dental_motion = LaunchConfiguration("launch_dental_motion")
+    execute_fake_motion = LaunchConfiguration("execute_fake_motion")
+    confirm_fake_hardware = LaunchConfiguration("confirm_fake_hardware")
+    motion_velocity_scaling = LaunchConfiguration("motion_velocity_scaling")
+    motion_acceleration_scaling = LaunchConfiguration("motion_acceleration_scaling")
 
     joint_limit_params = PathJoinSubstitution(
         [FindPackageShare(description_package), "config", ur_type, "joint_limits.yaml"]
@@ -193,10 +202,11 @@ def launch_setup(context, *args, **kwargs):
     trajectory_execution = {
         "moveit_manage_controllers": False,
         "trajectory_execution.allowed_execution_duration_scaling": 1.2,
-        "trajectory_execution.allowed_goal_duration_margin": 0.5,
+        "trajectory_execution.allowed_goal_duration_margin": 2.0,
         "trajectory_execution.allowed_start_tolerance": 0.01,
-        # Execution time monitoring can be incompatible with the scaled JTC
-        "trajectory_execution.execution_duration_monitoring": False,
+        # Fake UR5e uses the UNscaled JTC. Keep MoveIt's execution watchdog
+        # enabled: otherwise a stuck controller result can hang indefinitely.
+        "trajectory_execution.execution_duration_monitoring": True,
     }
 
     planning_scene_monitor_parameters = {
@@ -270,7 +280,64 @@ def launch_setup(context, *args, **kwargs):
         output="screen",
     )
 
-    nodes_to_start = [move_group_node, rviz_node, servo_node]
+    # MoveGroupInterface does NOT automatically inherit move_group's node-local
+    # parameters. Pass the exact same URDF, SRDF, kinematics, and limits here.
+    # This intentionally does not alter existing nodes or perception interfaces.
+    motion_smoke_test_node = Node(
+        package="dental_motion",
+        executable="motion_smoke_test",
+        condition=IfCondition(launch_motion_smoke_test),
+        output="screen",
+        parameters=[
+            robot_description,
+            robot_description_semantic,
+            robot_description_kinematics,
+            robot_description_planning,
+            {
+                "use_sim_time": use_sim_time,
+                "robot_mode": "fake",
+                "planning_group": "ur_manipulator",
+                "pose_link": "tool0",
+                "dz": ParameterValue(smoke_dz, value_type=float),
+                "execute": ParameterValue(smoke_execute, value_type=bool),
+            },
+        ],
+    )
+
+    # Increment 3 action server. MoveGroupInterface needs the SAME URDF/SRDF
+    # node parameters that move_group uses; ROS 2 parameters are node-local.
+    # Disabled unless explicitly requested, preserving teammates' launches.
+    dental_motion_node = Node(
+        package="dental_motion",
+        executable="motion_node",
+        condition=IfCondition(launch_dental_motion),
+        output="screen",
+        parameters=[
+            robot_description,
+            robot_description_semantic,
+            robot_description_kinematics,
+            robot_description_planning,
+            {
+                "use_sim_time": use_sim_time,
+                "robot_mode": "fake",
+                "planning_group": "ur_manipulator",
+                "robot_base_frame": "base_link",
+                "pose_link": "tool0",
+                "execute_fake_motion": ParameterValue(execute_fake_motion, value_type=bool),
+                "confirm_fake_hardware": ParameterValue(confirm_fake_hardware, value_type=bool),
+                "fake_velocity_scaling": ParameterValue(motion_velocity_scaling, value_type=float),
+                "fake_acceleration_scaling": ParameterValue(motion_acceleration_scaling, value_type=float),
+            },
+        ],
+    )
+
+    # Give move_group a moment to expose its services and action servers.
+    nodes_to_start = [
+        move_group_node,
+        rviz_node,
+        servo_node,
+        TimerAction(period=3.0, actions=[motion_smoke_test_node, dental_motion_node]),
+    ]
 
     return nodes_to_start
 
@@ -395,6 +462,55 @@ def generate_launch_description():
     )
     declared_arguments.append(
         DeclareLaunchArgument("launch_servo", default_value="true", description="Launch Servo?")
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "launch_motion_smoke_test", default_value="false",
+            description="Launch the optional guarded dental_motion C++ MoveIt test?",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "smoke_execute", default_value="false",
+            description="Execute the smoke trajectory (fake hardware only, after verification)?",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "smoke_dz", default_value="0.025",
+            description="Bounded planning-frame Z displacement in metres.",
+        )
+    )
+
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "launch_dental_motion", default_value="false",
+            description="Launch Increment 3 TreatTarget action server (fake-only positioning demo)?",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "execute_fake_motion", default_value="false",
+            description="Enable fake hardware pre-approach/hover/retract execution (not cleaning)?",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "confirm_fake_hardware", default_value="false",
+            description="Operator asserts that the UR driver is verified to use fake hardware.",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "motion_velocity_scaling", default_value="0.05",
+            description="Fake-hardware motion velocity scaling [0.01, 0.20]; default 0.05.",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "motion_acceleration_scaling", default_value="0.05",
+            description="Fake-hardware motion acceleration scaling [0.01, 0.20]; default 0.05.",
+        )
     )
 
     return LaunchDescription(declared_arguments + [OpaqueFunction(function=launch_setup)])
