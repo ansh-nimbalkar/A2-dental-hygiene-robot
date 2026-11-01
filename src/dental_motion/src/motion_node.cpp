@@ -148,7 +148,7 @@ class MotionNode final : public rclcpp::Node {
     RCLCPP_WARN(get_logger(),
         "TreatTarget positioning demo ready: robot_mode=%s, execute_fake_motion=%s, "
         "fake speed scale=%.2f, fake acceleration scale=%.2f. "
-        "NO TOOL CONTACT OR CLEANING. No jaw/table/tool collision model is provided.",
+        "NO TOOL CONTACT OR CLEANING. Workcell scene and tool geometry must be separately calibrated/loaded.",
         robot_mode_.c_str(), execute_fake_motion_ ? "true" : "false",
         fake_velocity_scaling_, fake_acceleration_scaling_);
   }
@@ -265,6 +265,22 @@ class MotionNode final : public rclcpp::Node {
   void finishIncomplete(const std::shared_ptr<GoalHandle> & handle, const std::string & reason)
   {
     RCLCPP_WARN(get_logger(), "%s", reason.c_str());
+
+    // A terminal ROS action result is the completion signal to callers.
+    // Release internal resources BEFORE publishing it. Otherwise a supervisor
+    // can receive the result, request its next pass immediately, and have that
+    // valid next goal rejected because busy_ is still true.
+    //
+    // The previous worker thread may still be unwinding its local variables.
+    // handleAccepted() joins that thread before starting the next worker.
+    // The mutex prevents the cancellation callback from racing this release.
+    {
+      std::lock_guard<std::mutex> lock(active_mutex_);
+      executing_trajectory_ = false;
+      active_group_.reset();
+      busy_.store(false, std::memory_order_release);
+    }
+
     if (!handle->is_active() || !rclcpp::ok()) {
       return;
     }
@@ -294,19 +310,9 @@ class MotionNode final : public rclcpp::Node {
 
   void executeGoal(const std::shared_ptr<GoalHandle> & handle)
   {
-    // Worker must always release the server's busy flag, including on errors.
-    struct WorkerGuard {
-      MotionNode * self;
-      ~WorkerGuard()
-      {
-        {
-          std::lock_guard<std::mutex> lock(self->active_mutex_);
-          self->executing_trajectory_ = false;
-          self->active_group_.reset();
-        }
-        self->busy_.store(false);
-      }
-    } guard{this};
+    // All exit paths, including the exception handler, call finishIncomplete().
+    // It releases busy_ before emitting the terminal action result. Do not
+    // release busy_ again when this thread returns: a new pass may be active.
 
     try {
       if (interrupted(handle)) {
