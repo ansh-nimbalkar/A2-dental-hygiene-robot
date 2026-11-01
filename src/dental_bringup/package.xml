@@ -1,0 +1,15 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>dental_bringup</name>
+  <version>0.1.0</version>
+  <description>Mode-configurable launch of dental ROS 2 C++ nodes.</description>
+  <!-- Replace the maintainer contact and licence after team agreement. -->
+  <maintainer email="z5415892@ad.unsw.edu.au">MTRN4231 Project Team</maintainer>
+  <license>TODO</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>
