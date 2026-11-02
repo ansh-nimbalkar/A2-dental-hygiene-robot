@@ -16,6 +16,7 @@
 
 #include "builtin_interfaces/msg/time.hpp"
 #include "dental_interfaces/action/inspect_teeth.hpp"
+#include "dental_interfaces/action/move_to_station.hpp"
 #include "dental_interfaces/action/run_cycle.hpp"
 #include "dental_interfaces/action/treat_target.hpp"
 #include "dental_interfaces/msg/dental_target.hpp"
@@ -29,6 +30,7 @@ namespace {
 using Inspect = dental_interfaces::action::InspectTeeth;
 using Run = dental_interfaces::action::RunCycle;
 using Motion = dental_interfaces::action::TreatTarget;
+using Station = dental_interfaces::action::MoveToStation;
 using Target = dental_interfaces::msg::DentalTarget;
 using FindingArray = dental_interfaces::msg::DentalFindingArray;
 using Steady = std::chrono::steady_clock;
@@ -47,12 +49,14 @@ class Supervisor final : public rclcpp::Node {
   using ServerHandle = rclcpp_action::ServerGoalHandle<Run>;
   Supervisor() : Node("supervisor") {
     max_passes_ = declare_parameter<int>("max_positioning_passes", 2);
+    mvp_mode_ = declare_parameter<bool>("enable_mvp_cycle", false);
     timeout_inspection_ = declare_parameter<double>("inspection_timeout_sec", 15.0);
     timeout_target_ = declare_parameter<double>("target_timeout_sec", 3.0);
     timeout_motion_ = declare_parameter<double>("motion_timeout_sec", 100.0);
     max_joint_age_ = declare_parameter<double>("max_joint_state_age_sec", 2.0);
     max_scan_age_ = declare_parameter<double>("max_scan_age_sec", 10.0);
     require_scene_ = declare_parameter<bool>("require_workcell_ready", false);
+    home_first_ = declare_parameter<bool>("require_home_before_inspection", false);
     if (max_passes_ < 1 || max_passes_ > 10 || timeout_inspection_ <= 0.0 ||
         timeout_target_ <= 0.0 || timeout_motion_ <= 0.0 || max_joint_age_ <= 0.0 ||
         max_scan_age_ <= 0.0) {
@@ -60,6 +64,7 @@ class Supervisor final : public rclcpp::Node {
     }
     inspect_client_ = rclcpp_action::create_client<Inspect>(this, "/dental/perception/inspect");
     motion_client_ = rclcpp_action::create_client<Motion>(this, "/dental/motion/treat_target");
+    station_client_ = rclcpp_action::create_client<Station>(this, "/dental/motion/move_to_station");
     selected_sub_ = create_subscription<Target>(
         "/dental/targets/selected", rclcpp::QoS(10),
         [this](Target::ConstSharedPtr msg) {
@@ -98,6 +103,7 @@ class Supervisor final : public rclcpp::Node {
           worker_ = std::thread([this, h]() {run(h);});
         });
     RCLCPP_INFO(get_logger(), "Supervisor ready: max positioning passes=%d; ", max_passes_);
+    RCLCPP_INFO(get_logger(), "DENTAL_REAL_HOME_V5_SUPERVISOR");
     RCLCPP_WARN(get_logger(),
       "PASSIVE BRUSH MVP: no cleaning actuation; only verified motion execution is counted as positioning");
   }
@@ -187,6 +193,29 @@ class Supervisor final : public rclcpp::Node {
     try { executeCycle(h); }
     catch (const std::exception & e) { finish(h, false, std::string("Supervisor exception: ") + e.what()); }
   }
+  // An explicit station action ensures the wrist is stationary and correctly
+  // positioned BEFORE fresh RGB-D acquisition. The first inspect captures the
+  // home joint configuration; subsequent inspect commands reuse the model TF.
+  bool moveStation(const std::shared_ptr<ServerHandle> & h, const std::string & station) {
+    if (!station_client_->wait_for_action_server(3s)) return false;
+    Station::Goal goal; goal.station = station;
+    phase(h, "MOVING_TO_" + station);
+    auto sent = station_client_->async_send_goal(goal);
+    if (!wait(sent, 4.0, h, true)) return false;
+    auto gh = sent.get();
+    if (!gh) return false;
+    auto result = station_client_->async_get_result(gh);
+    if (!wait(result, timeout_motion_, h, true)) {
+      station_client_->async_cancel_goal(gh);
+      return false;
+    }
+    const auto completed = result.get();
+    if (completed.code != rclcpp_action::ResultCode::SUCCEEDED ||
+        !completed.result || !completed.result->success) return false;
+    phase(h, "AT_" + station);
+    return true;
+  }
+
   void executeCycle(const std::shared_ptr<ServerHandle> & h) {
     if (require_scene_ && !scene_ready_.load()) {
       finish(h, false, "Measured MoveIt workcell scene not confirmed; reject motion cycle"); return;
@@ -194,6 +223,13 @@ class Supervisor final : public rclcpp::Node {
     if (!jointsFresh()) {
       finish(h, false, "No fresh UR5e joint states; cannot start a supervised cycle");
       return;
+    }
+    if (mvp_mode_ && home_first_ && !moveStation(h, "home")) {
+      finish(h, false, "Home-first motion could not be verified; no inspection or treatment attempted");
+      return;
+    }
+    if (mvp_mode_ && !moveStation(h, "inspect")) {
+      finish(h, false, "Could not reach inspected camera pose; no scanning/motion attempted"); return;
     }
     int positions_done = 0;
     // A final inspection follows the last pass; no finding may be inferred from silence.
@@ -223,15 +259,22 @@ class Supervisor final : public rclcpp::Node {
       const auto & findings = inspected.result->findings;
       phase(h, "SCAN_COMPLETE findings=" + std::to_string(findings.findings.size()));
       if (findings.findings.empty()) {
-        if (positions_done == 0) finish(h, true, "Inspection complete: no targets found; zero treatments required");
-        else finish(h, false,
-          "Scan returned no targets after positioning, but passive brush did not clean; "
-          "requires independent cleaning verification (positioning demo complete)");
+        if (mvp_mode_ && !moveStation(h, "home")) {
+          finish(h, false, "Clear scan, but could not return to recorded home"); return;
+        }
+        if (positions_done == 0)
+          finish(h, true, "Verified scan clear; returned home; no strokes necessary");
+        else
+          finish(h, true, "Verified scan clear after NO-CONTACT hover strokes; returned home. "
+            "No physical cleaning is claimed");
         return;
       }
       if (inspection == max_passes_) {
-        finish(h, false, "Residual findings remain after " + std::to_string(positions_done) +
-               " positioning passes; stopped at configured pass limit");
+        if (mvp_mode_ && !moveStation(h, "home")) {
+          finish(h, false, "Residual stain after pass limit; home motion failed"); return;
+        }
+        finish(h, false, "Residual stain remains after " + std::to_string(positions_done) +
+               " NO-CONTACT hover passes; returned home at two-pass limit");
         return;
       }
       phase(h, "AWAITING_TF_SELECTED_TARGET");
@@ -273,23 +316,32 @@ class Supervisor final : public rclcpp::Node {
       for (int check = 0; check < 10 && !executed_retract->load() && !cancelled(h); ++check) {
         std::this_thread::sleep_for(20ms);
       }
-      // Legacy Increment-3 action ABORTS intentionally after positioning.
-      // Thus we only accept the exact acknowledged terminal phase together
-      // with a completed action and a result that says no cleaning occurred.
-      if (!executed_retract->load() ||
-          completed.code != rclcpp_action::ResultCode::ABORTED ||
-          !completed.result || completed.result->success ||
-          completed.result->message.find("NO cleaning") == std::string::npos) {
-        finish(h, false, "Positioning was not fully acknowledged; aborting before reinspection"); return;
+      // In the MVP, TreatTarget acknowledges completed, collision-checked
+      // hover strokes. It does NOT claim physical treatment. Legacy demo
+      // retains its intentionally aborted positioning-only result.
+      const bool valid_motion = executed_retract->load() && completed.result &&
+          (mvp_mode_ ? (completed.code == rclcpp_action::ResultCode::SUCCEEDED &&
+                         completed.result->success &&
+                         completed.result->message.find("NO CONTACT") != std::string::npos)
+                     : (completed.code == rclcpp_action::ResultCode::ABORTED &&
+                        !completed.result->success &&
+                        completed.result->message.find("NO cleaning") != std::string::npos));
+      if (!valid_motion) {
+        finish(h, false, "Motion did not complete the required guarded retract; no automatic retry"); return;
       }
       ++positions_done;
-      phase(h, "POSITION_ONLY_COMPLETE count=" + std::to_string(positions_done) +
-              " (NOT CLEANED); REQUESTING_FRESH_SCAN");
+      phase(h, "HOVER_STROKE_COMPLETE pass=" + std::to_string(positions_done) +
+              " (NO CONTACT)");
+      if (mvp_mode_ && !moveStation(h, "inspect")) {
+        finish(h, false, "Could not return to inspection pose after hover strokes"); return;
+      }
     }
     finish(h, false, "Supervisor reached unexpected end of cycle");
   }
 
   bool require_scene_{false};
+  bool home_first_{false};
+  bool mvp_mode_{false};
   std::atomic<bool> scene_ready_{false};
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr scene_sub_;
   int max_passes_{};
@@ -303,6 +355,7 @@ class Supervisor final : public rclcpp::Node {
   std::thread worker_;
   rclcpp_action::Client<Inspect>::SharedPtr inspect_client_;
   rclcpp_action::Client<Motion>::SharedPtr motion_client_;
+  rclcpp_action::Client<Station>::SharedPtr station_client_;
   rclcpp_action::Server<Run>::SharedPtr server_;
   rclcpp::Subscription<Target>::SharedPtr selected_sub_;
   rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr joints_sub_;

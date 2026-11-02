@@ -1,3 +1,17 @@
+## Unified dental MVP (camera localisation → hover sweeps → reinspection → home)
+
+See **[docs/MVP_COMMISSIONING.md](docs/MVP_COMMISSIONING.md)** for the new
+simulation + real UR5e instructions, source-derived camera reference values,
+non-contact safety gates, marker-layout measurements and day-of-demo procedure.
+The new action is `MoveToStation`, implemented by `station_motion_node`, and
+existing perception/supervisor/target manager/TreatTarget nodes remain in use.
+
+**NOT hardware validated:** offline image/structure checks pass, but new ROS 2 C++
+changes must be compiled and commissioned on Ubuntu before they can move the
+real UR5e. Physical camera reference values are provisional until verified.
+
+---
+
 # Dental Hygiene Product Tester
 
 **MTRN4231 — Robotics Group Project**
@@ -137,3 +151,7 @@ Ansh Nimbalkar
 David Hong
 Charchit Bhatnagar
 Pradheep
+
+## Perception camera setup
+
+See [docs/PERCEPTION_SETUP.md](docs/PERCEPTION_SETUP.md) for the standard C++ camera/image pipeline, lab measurements, udev camera setup, image-mode smoke test and hardware safety boundaries. All measured settings belong in `src/dental_perception/config/perception.yaml`.

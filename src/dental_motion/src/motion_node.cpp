@@ -11,6 +11,8 @@
 #include <atomic>
 #include <cmath>
 #include <memory>
+#include <limits>
+#include <iterator>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -20,6 +22,7 @@
 #include <Eigen/Geometry>
 
 #include <geometry_msgs/msg/pose_stamped.hpp>
+#include <std_msgs/msg/bool.hpp>
 #include <moveit/move_group_interface/move_group_interface.h>
 #include <moveit/robot_model/joint_model_group.h>
 #include <moveit/robot_state/robot_state.h>
@@ -99,9 +102,25 @@ class MotionNode final : public rclcpp::Node {
     // positioning demo should not queue minutes of motion at 5% speed.
     max_total_planned_duration_sec_ = parameterOr<double>(
         "max_total_planned_duration_sec", 70.0);
+    mvp_hover_strokes_ = parameterOr<bool>("enable_mvp_hover_strokes", false);
+    stroke_half_length_m_ = parameterOr<double>("stroke_half_length_m", 0.006);
+    execute_real_motion_ = parameterOr<bool>("execute_real_motion", false);
+    confirm_real_calibration_ = parameterOr<bool>("confirm_real_calibration", false);
+    confirm_real_workcell_ = parameterOr<bool>("confirm_real_workcell", false);
+    brush_tip_offset_tool_m_ = parameterOr<std::vector<double>>(
+        "brush_tip_offset_tool_m", std::vector<double>{0.0, 0.0, 0.0});
     execute_fake_motion_ = parameterOr<bool>("execute_fake_motion", false);
     confirm_fake_hardware_ = parameterOr<bool>("confirm_fake_hardware", false);
 
+    if (brush_tip_offset_tool_m_.size() != 3 ||
+        !std::all_of(brush_tip_offset_tool_m_.begin(), brush_tip_offset_tool_m_.end(),
+                     [](double x) {return std::isfinite(x);}) ||
+        !std::isfinite(stroke_half_length_m_) || stroke_half_length_m_ < 0.0 ||
+        stroke_half_length_m_ > 0.01)
+      throw std::invalid_argument("Invalid brush tip offset / stroke geometry");
+    scene_sub_ = create_subscription<std_msgs::msg::Bool>(
+        "/dental/workcell/ready", rclcpp::QoS(1).reliable().transient_local(),
+        [this](std_msgs::msg::Bool::ConstSharedPtr msg) {scene_ready_.store(msg->data);});
     if ((robot_mode_ != "fake" && robot_mode_ != "real") ||
         planning_group_.empty() || pose_link_.empty() || base_frame_.empty() ||
         !std::isfinite(min_confidence_) || min_confidence_ < 0.0 || min_confidence_ > 1.0 ||
@@ -111,7 +130,7 @@ class MotionNode final : public rclcpp::Node {
         hover_distance_m_ < 0.03 || preapproach_distance_m_ <= hover_distance_m_ ||
         preapproach_distance_m_ > 0.20 ||
         !std::isfinite(max_first_move_m_) || max_first_move_m_ <= 0.0 ||
-        max_first_move_m_ > 0.15 ||
+        max_first_move_m_ > 0.50 ||
         !std::isfinite(planning_time_sec_) || planning_time_sec_ <= 0.0 ||
         !std::isfinite(fake_velocity_scaling_) ||
         fake_velocity_scaling_ < 0.01 || fake_velocity_scaling_ > 0.20 ||
@@ -133,6 +152,17 @@ class MotionNode final : public rclcpp::Node {
           "Execution requires robot_mode=fake AND confirm_fake_hardware=true");
     }
 
+    real_home_sub_ = create_subscription<std_msgs::msg::Bool>(
+        "/dental/motion/real_home_ready", rclcpp::QoS(1).reliable().transient_local(),
+        [this](std_msgs::msg::Bool::ConstSharedPtr msg) {real_home_ready_.store(msg->data);});
+    if (robot_mode_ == "real" && execute_real_motion_ &&
+        (!mvp_hover_strokes_ || !confirm_real_calibration_ ||
+         !confirm_real_workcell_ ||
+         std::hypot(brush_tip_offset_tool_m_[0], brush_tip_offset_tool_m_[1],
+                    brush_tip_offset_tool_m_[2]) < 0.001)) {
+      throw std::invalid_argument("Real hover execution requires commissioned camera, "
+          "collision workcell and measured brush TCP offset");
+    }
     server_ = rclcpp_action::create_server<Action>(
         this, "/dental/motion/treat_target",
         [this](const rclcpp_action::GoalUUID &, std::shared_ptr<const Action::Goal> goal) {
@@ -145,6 +175,8 @@ class MotionNode final : public rclcpp::Node {
           handleAccepted(goal_handle);
         });
 
+    RCLCPP_INFO(get_logger(), "DENTAL_MVP_BUILD_ID=consolidated_humble_v2_20261103");
+    RCLCPP_INFO(get_logger(), "DENTAL_REAL_HOME_V5_MOTION");
     RCLCPP_WARN(get_logger(),
         "TreatTarget positioning demo ready: robot_mode=%s, execute_fake_motion=%s, "
         "fake speed scale=%.2f, fake acceleration scale=%.2f. "
@@ -173,8 +205,17 @@ class MotionNode final : public rclcpp::Node {
  private:
   rclcpp_action::GoalResponse handleGoal(const Action::Goal & goal)
   {
-    if (robot_mode_ != "fake") {
-      RCLCPP_ERROR(get_logger(), "Rejected: real robot operation is not implemented/safe in Increment 3");
+    if (robot_mode_ == "fake" && execute_fake_motion_ && !scene_ready_.load()) {
+      RCLCPP_ERROR(get_logger(), "Fake treatment locked: collision workcell not verified");
+      return rclcpp_action::GoalResponse::REJECT;
+    }
+    if (robot_mode_ == "real" && (!scene_ready_.load() ||
+        !confirm_real_calibration_ || !confirm_real_workcell_)) {
+      RCLCPP_ERROR(get_logger(), "Real planning locked: commission calibrated TF and MoveIt scene first");
+      return rclcpp_action::GoalResponse::REJECT;
+    }
+    if (robot_mode_ == "real" && !real_home_ready_.load()) {
+      RCLCPP_ERROR(get_logger(),"Real TreatTarget rejected: commissioned home-first action has not succeeded");
       return rclcpp_action::GoalResponse::REJECT;
     }
     if (goal.tool_id != "brush") {
@@ -399,7 +440,9 @@ class MotionNode final : public rclcpp::Node {
       hover.pose.position = offsetPoint(finding.position, n, hover_distance_m_);
       pre.header.stamp = now();
       hover.header.stamp = pre.header.stamp;
-      if (distance(current_pose.pose.position, pre.pose.position) > max_first_move_m_) {
+      // The tool offset is applied below. Check the final tool0 goal again
+      // after that correction rather than trusting the uncompensated TCP.
+      if (distance(current_pose.pose.position, pre.pose.position) > max_first_move_m_ + 0.20) {
         finishIncomplete(handle, "Pre-approach exceeds bounded first-motion distance. Reposition in RViz first.");
         return;
       }
@@ -415,12 +458,216 @@ class MotionNode final : public rclcpp::Node {
         finishIncomplete(handle, "MoveIt robot model does not contain the configured planning group");
         return;
       }
-      const std::array<geometry_msgs::msg::PoseStamped, 3> poses{pre, hover, pre};
-      const std::array<std::string, 3> names{"PREAPPROACH", "HOVER", "RETRACT"};
-      std::array<MoveGroup::Plan, 3> plans;
-      std::array<double, 3> nominal_durations_sec{};
+      // Tangential sweeping only; target normal is the measured outward normal.
+      // NEVER send a contact or cutting motion. The brush TCP offset is measured
+      // in the tool0 frame, not guessed from its STL.
+      const Eigen::Vector3d nn(n.x,n.y,n.z);
+      Eigen::Vector3d axis=Eigen::Vector3d::UnitX();
+      if (std::abs(nn.dot(axis)) > 0.85) axis=Eigen::Vector3d::UnitY();
+      Eigen::Vector3d tangent=(axis-nn.dot(axis)*nn).normalized();
+      const Eigen::Vector3d tool_offset=orientation.toRotationMatrix() *
+          Eigen::Vector3d(brush_tip_offset_tool_m_[0],brush_tip_offset_tool_m_[1],
+                          brush_tip_offset_tool_m_[2]);
+      auto tipToTool=[&](geometry_msgs::msg::PoseStamped & pose) {
+        pose.pose.position.x -= tool_offset.x();
+        pose.pose.position.y -= tool_offset.y();
+        pose.pose.position.z -= tool_offset.z();
+      };
+      tipToTool(pre); tipToTool(hover);
+      if (distance(current_pose.pose.position, pre.pose.position) > max_first_move_m_) {
+        finishIncomplete(handle,"Measured brush TCP preapproach exceeds first-motion bound");
+        return;
+      }
+      std::vector<geometry_msgs::msg::PoseStamped> poses{pre, hover};
+      std::vector<std::string> names{"PREAPPROACH", "HOVER"};
+      if (mvp_hover_strokes_) {
+        auto left=hover, right=hover;
+        left.pose.position.x+=tangent.x()*stroke_half_length_m_;
+        left.pose.position.y+=tangent.y()*stroke_half_length_m_;
+        left.pose.position.z+=tangent.z()*stroke_half_length_m_;
+        right.pose.position.x-=tangent.x()*stroke_half_length_m_;
+        right.pose.position.y-=tangent.y()*stroke_half_length_m_;
+        right.pose.position.z-=tangent.z()*stroke_half_length_m_;
+        poses.insert(poses.end(),{left,right,left,hover});
+        names.insert(names.end(),{"SWEEP_A", "SWEEP_B", "SWEEP_A_RETURN", "HOVER_RETURN"});
+      }
+      poses.push_back(pre); names.push_back("RETRACT");
+      std::vector<MoveGroup::Plan> plans(poses.size());
+      std::vector<double> nominal_durations_sec(poses.size(), 0.0);
       double total_nominal_duration_sec = 0.0;
       auto predicted = std::make_shared<moveit::core::RobotState>(*start);
+
+      // The initial INSPECT -> PREAPPROACH transfer is not a cleaning stroke.
+      // Its finite, fake-only joint budgets are intentionally distinct from the
+      // tight hover/sweep limits. Real-robot budgets are NEVER changed here.
+      const bool fake_transfer = robot_mode_ == "fake" && confirm_fake_hardware_;
+      const double transfer_l1_limit = fake_transfer ? 6.0 : max_segment_joint_travel_rad_;
+      const double transfer_per_joint_limit = fake_transfer ? 1.5 : max_single_joint_travel_rad_;
+
+      // Find a collision-checked pre-approach with modest joint travel. Pose
+      // targets may choose a distant equivalent IK branch; therefore try a
+      // locally seeded IK goal as well as the standard MoveIt pose goal.
+      // All candidates still use MoveIt collision-aware planning and pass
+      // both aggregate and individual joint guards BEFORE any execution.
+      bool has_fake_preapproach_plan = false;
+      if (fake_transfer) {
+        publishPhase(handle, "PLANNING_PREAPPROACH");
+        const std::array<double, 4> candidate_yaws{{0.0, M_PI/2.0, -M_PI/2.0, M_PI}};
+        double best_travel = std::numeric_limits<double>::infinity();
+        Eigen::Quaterniond best_orientation = orientation;
+        Eigen::Vector3d best_shift = Eigen::Vector3d::Zero();
+        size_t chosen = 0;
+        const Eigen::Vector3d nominal_offset = tool_offset;
+        const Eigen::Vector3d brush_offset(
+            brush_tip_offset_tool_m_[0], brush_tip_offset_tool_m_[1],
+            brush_tip_offset_tool_m_[2]);
+        for (size_t candidate = 0; candidate < candidate_yaws.size(); ++candidate) {
+          if (interrupted(handle)) {
+            finishIncomplete(handle, "Cancelled during treatment preapproach search");
+            return;
+          }
+          const Eigen::Matrix3d trial_rotation =
+              Eigen::AngleAxisd(candidate_yaws[candidate], nn).toRotationMatrix() *
+              orientation.toRotationMatrix();
+          const Eigen::Quaterniond trial_q(trial_rotation);
+          // Rotate the tool offset with the tool; the brush TIP remains at
+          // the same target position irrespective of the tool's yaw.
+          const Eigen::Vector3d shift = nominal_offset - trial_rotation * brush_offset;
+          auto trial_pre = pre;
+          trial_pre.pose.position.x += shift.x();
+          trial_pre.pose.position.y += shift.y();
+          trial_pre.pose.position.z += shift.z();
+          trial_pre.pose.orientation.x = trial_q.x();
+          trial_pre.pose.orientation.y = trial_q.y();
+          trial_pre.pose.orientation.z = trial_q.z();
+          trial_pre.pose.orientation.w = trial_q.w();
+          if (distance(current_pose.pose.position, trial_pre.pose.position) >
+              max_first_move_m_) {
+            RCLCPP_WARN(get_logger(),
+                "FAKE PREAPPROACH yaw %zu/4: rejected first-move Cartesian bound", candidate+1);
+            continue;
+          }
+
+          // Each method is independent; both are planned from the *same*
+          // measured start joints, never from an unexecuted intermediate.
+          for (size_t method = 0; method < 2; ++method) {
+            if (interrupted(handle)) {
+              finishIncomplete(handle, "Cancelled during preapproach IK search");
+              return;
+            }
+            const char * method_name = method == 0 ? "seeded-IK" : "pose-goal";
+            group->setStartState(*start);
+            bool target_set = false;
+            if (method == 0) {
+              Eigen::Isometry3d base_T_goal = Eigen::Isometry3d::Identity();
+              base_T_goal.translation() = Eigen::Vector3d(
+                  trial_pre.pose.position.x, trial_pre.pose.position.y,
+                  trial_pre.pose.position.z);
+              base_T_goal.linear() = trial_rotation;
+              const Eigen::Isometry3d model_T_goal =
+                  start->getGlobalLinkTransform(base_frame_) * base_T_goal;
+              auto ik_state = std::make_shared<moveit::core::RobotState>(*start);
+              const std::vector<double> consistency_limits(
+                  joint_group->getVariableCount(), transfer_per_joint_limit);
+              if (ik_state->setFromIK(joint_group, model_T_goal, pose_link_,
+                                      consistency_limits, 0.25)) {
+                ik_state->update();
+                target_set = group->setJointValueTarget(*ik_state);
+              }
+            } else {
+              target_set = group->setPoseTarget(trial_pre.pose, pose_link_);
+            }
+            if (!target_set) {
+              group->clearPoseTargets();
+              RCLCPP_INFO(get_logger(),
+                  "FAKE PREAPPROACH yaw %zu/4 %s: no acceptable IK target",
+                  candidate+1, method_name);
+              continue;
+            }
+            MoveGroup::Plan attempt;
+            const auto status = group->plan(attempt);
+            group->clearPoseTargets();
+            if (status != moveit::core::MoveItErrorCode::SUCCESS) {
+              RCLCPP_INFO(get_logger(),
+                  "FAKE PREAPPROACH yaw %zu/4 %s: no collision-free plan (MoveIt code=%d)",
+                  candidate+1, method_name, status.val);
+              continue;
+            }
+            const auto & jt = attempt.trajectory_.joint_trajectory;
+            if (jt.joint_names.empty() || jt.points.size() < 2) {
+              RCLCPP_WARN(get_logger(),
+                  "FAKE PREAPPROACH yaw %zu/4 %s: empty/short trajectory",
+                  candidate+1, method_name);
+              continue;
+            }
+            std::vector<double> per_joint(jt.joint_names.size(), 0.0);
+            double joint_l1 = 0.0;
+            double worst_step = 0.0;
+            bool finite_trajectory = true;
+            for (size_t k = 1; k < jt.points.size(); ++k) {
+              if (jt.points[k].positions.size() != jt.joint_names.size() ||
+                  jt.points[k-1].positions.size() != jt.joint_names.size()) {
+                finite_trajectory = false;
+                break;
+              }
+              for (size_t j = 0; j < jt.joint_names.size(); ++j) {
+                const double d = std::abs(jt.points[k].positions[j] -
+                                          jt.points[k-1].positions[j]);
+                if (!std::isfinite(d) || d > 0.50) finite_trajectory = false;
+                worst_step = std::max(worst_step, d);
+                per_joint[j] += d;
+                joint_l1 += d;
+              }
+            }
+            const auto & end_time = jt.points.back().time_from_start;
+            const double duration = end_time.sec + end_time.nanosec * 1e-9;
+            const auto worst_it = std::max_element(per_joint.begin(), per_joint.end());
+            const size_t worst_joint = static_cast<size_t>(
+                std::distance(per_joint.begin(), worst_it));
+            const double worst_joint_travel = *worst_it;
+            const bool valid = finite_trajectory && std::isfinite(duration) &&
+                duration > 0 && duration <= max_total_planned_duration_sec_ &&
+                joint_l1 <= transfer_l1_limit &&
+                worst_joint_travel <= transfer_per_joint_limit;
+            RCLCPP_INFO(get_logger(),
+                "FAKE PREAPPROACH yaw %zu/4 %s: L1=%.3f/%.3f rad, "
+                "largest joint=%s %.3f/%.3f rad, step=%.3f/0.500 rad, "
+                "duration=%.2f/%.2fs: %s",
+                candidate+1, method_name, joint_l1, transfer_l1_limit,
+                jt.joint_names[worst_joint].c_str(), worst_joint_travel,
+                transfer_per_joint_limit, worst_step, duration,
+                max_total_planned_duration_sec_, valid ? "VALID" : "REJECTED");
+            if (valid && joint_l1 < best_travel) {
+              best_travel = joint_l1;
+              best_orientation = trial_q;
+              best_shift = shift;
+              plans[0] = std::move(attempt);
+              chosen = candidate+1;
+              has_fake_preapproach_plan = true;
+            }
+          }
+        }
+        if (!has_fake_preapproach_plan) {
+          finishIncomplete(handle,
+              "No fake preapproach passed collision and finite transfer guards. "
+              "See per-joint diagnostics; change inspection/workcell posture, "
+              "do not disable collision validation.");
+          return;
+        }
+        RCLCPP_INFO(get_logger(),
+            "FAKE PREAPPROACH chose yaw %zu/4 with L1 %.3f rad (%.3f max)",
+            chosen, best_travel, transfer_l1_limit);
+        for (auto & pose : poses) {
+          pose.pose.position.x += best_shift.x();
+          pose.pose.position.y += best_shift.y();
+          pose.pose.position.z += best_shift.z();
+          pose.pose.orientation.x = best_orientation.x();
+          pose.pose.orientation.y = best_orientation.y();
+          pose.pose.orientation.z = best_orientation.z();
+          pose.pose.orientation.w = best_orientation.w();
+        }
+      }
+
       for (size_t i = 0; i < plans.size(); ++i) {
         if (interrupted(handle)) {
           finishIncomplete(handle, "Goal canceled while planning");
@@ -428,7 +675,7 @@ class MotionNode final : public rclcpp::Node {
         }
         publishPhase(handle, "PLANNING_" + names[i]);
         group->setStartState(*predicted);
-        if (i == 2) {
+        if (i == plans.size()-1) {
           // Retract to the EXACT pre-approach joint configuration from plan 0.
           // A second Cartesian pose goal can select a different IK branch,
           // even when the requested tool pose is identical. The previously
@@ -439,6 +686,30 @@ class MotionNode final : public rclcpp::Node {
               !group->setJointValueTarget(
                   pre_traj.joint_names, pre_traj.points.back().positions)) {
             finishIncomplete(handle, "Invalid pre-approach joint target for retract");
+            return;
+          }
+        } else if (i == 0 && has_fake_preapproach_plan) {
+          // Already planned with independently collision-checked pose sampling.
+          // Do not overwrite the selected trajectory with a random IK result.
+        } else if (i == 0 && robot_mode_ == "fake" && confirm_fake_hardware_) {
+          // FAKE HARDWARE ONLY: the first local IK result can place the
+          // upper arm through the simulated table. A joint-value goal fixes
+          // MoveIt to that one configuration, even when another collision-free
+          // IK solution may reach exactly the same tool pose.
+          //
+          // A pose goal lets MoveIt sample and collision-check alternative
+          // solutions. The trajectory is STILL subject to the per-joint,
+          // total-joint-travel and time limits below, BEFORE execution.
+          // Leave the measured real-robot goal and conservative local IK
+          // behaviour unchanged.
+          RCLCPP_INFO(get_logger(),
+              "FAKE PREAPPROACH: collision-aware pose-goal sampling at "
+              "[%.3f, %.3f, %.3f] m in %s (table/jaw/attached-brush "
+              "collision checks remain enabled)",
+              poses[i].pose.position.x, poses[i].pose.position.y,
+              poses[i].pose.position.z, base_frame_.c_str());
+          if (!group->setPoseTarget(poses[i].pose, pose_link_)) {
+            finishIncomplete(handle, "Unable to set fake PREAPPROACH pose goal");
             return;
           }
         } else {
@@ -495,7 +766,9 @@ class MotionNode final : public rclcpp::Node {
             return;
           }
         }
-        const auto code = group->plan(plans[i]);
+        moveit::core::MoveItErrorCode code(moveit::core::MoveItErrorCode::SUCCESS);
+        if (!(i == 0 && has_fake_preapproach_plan))
+          code = group->plan(plans[i]);
         group->clearPoseTargets();
         if (code != moveit::core::MoveItErrorCode::SUCCESS ||
             plans[i].trajectory_.joint_trajectory.points.empty()) {
@@ -562,14 +835,22 @@ class MotionNode final : public rclcpp::Node {
             nominal_seconds, total_nominal_duration_sec,
             joint_path_travel, net_joint_travel,
             joint_path_travel / std::max(net_joint_travel, 1e-6));
-        bool excessive_joint_travel = joint_path_travel > max_segment_joint_travel_rad_;
+        const double segment_l1_limit = (i == 0 && fake_transfer)
+            ? transfer_l1_limit : max_segment_joint_travel_rad_;
+        const double segment_per_joint_limit = (i == 0 && fake_transfer)
+            ? transfer_per_joint_limit : max_single_joint_travel_rad_;
+        bool excessive_joint_travel = joint_path_travel > segment_l1_limit;
         for (size_t j = 0; j < joint_count; ++j) {
-          RCLCPP_INFO(get_logger(), "  %s total travel: %.3f rad",
-                      trajectory.joint_names[j].c_str(), travel_per_joint[j]);
-          if (travel_per_joint[j] > max_single_joint_travel_rad_) {
+          RCLCPP_INFO(get_logger(), "  %s total travel: %.3f rad (limit %.3f)",
+                      trajectory.joint_names[j].c_str(), travel_per_joint[j],
+                      segment_per_joint_limit);
+          if (travel_per_joint[j] > segment_per_joint_limit) {
             excessive_joint_travel = true;
           }
         }
+        RCLCPP_INFO(get_logger(), "%s joint L1 %.3f/%.3f rad: %s",
+            names[i].c_str(), joint_path_travel, segment_l1_limit,
+            excessive_joint_travel ? "REJECT" : "PASS");
         if (excessive_joint_travel) {
           finishIncomplete(handle,
               "Rejected " + names[i] + " trajectory: excessive joint-space travel. "
@@ -587,7 +868,7 @@ class MotionNode final : public rclcpp::Node {
         finishIncomplete(handle, "Goal canceled before execution");
         return;
       }
-      if (!execute_fake_motion_) {
+      if (!(robot_mode_ == "fake" ? execute_fake_motion_ : execute_real_motion_)) {
         finishIncomplete(handle,
             "All three segments planned. PLAN-ONLY: no motion and no cleaning performed (expected result.success=false).");
         return;
@@ -598,6 +879,41 @@ class MotionNode final : public rclcpp::Node {
       for (size_t i = 0; i < plans.size(); ++i) {
         if (interrupted(handle)) {
           finishIncomplete(handle, "Goal canceled before segment " + names[i]);
+          return;
+        }
+        // All segments were planned from predicted states. Before each
+        // execution check that the ACTUAL controller state matches the start
+        // of this segment; otherwise a stale prediction is unsafe to run.
+        const auto actual = group->getCurrentState(5.0);
+        const auto & jt = plans[i].trajectory_.joint_trajectory;
+        if (!actual || jt.points.empty() || jt.joint_names.empty()) {
+          finishIncomplete(handle, "Joint state unavailable before " + names[i]);
+          return;
+        }
+        double worst_start_error = 0.0;
+        const auto & variable_names = actual->getVariableNames();
+        for (size_t j = 0; j < jt.joint_names.size(); ++j) {
+          if (j >= jt.points.front().positions.size() ||
+              std::find(variable_names.begin(), variable_names.end(),
+                        jt.joint_names[j]) == variable_names.end()) {
+            finishIncomplete(handle, "Trajectory joint mismatch at " + names[i]);
+            return;
+          }
+          const double error = std::abs(actual->getVariablePosition(jt.joint_names[j]) -
+                                        jt.points.front().positions[j]);
+          if (!std::isfinite(error)) {
+            finishIncomplete(handle, "Invalid joint-state error at " + names[i]);
+            return;
+          }
+          worst_start_error = std::max(worst_start_error, error);
+        }
+        RCLCPP_INFO(get_logger(), "%s actual/planned start max joint error=%.5f rad",
+                    names[i].c_str(),worst_start_error);
+        if (worst_start_error > 0.03) {
+          finishIncomplete(handle,
+              "Actual start joints differ from plan by " +
+              std::to_string(worst_start_error) + " rad before " + names[i] +
+              "; no stale trajectory executed");
           return;
         }
         RCLCPP_INFO(get_logger(), "Executing %s; expected trajectory duration %.2fs",
@@ -625,8 +941,16 @@ class MotionNode final : public rclcpp::Node {
         }
         publishPhase(handle, "EXECUTED_" + names[i]);
       }
-      finishIncomplete(handle,
+      if (mvp_hover_strokes_) {
+        auto result = std::make_shared<Action::Result>();
+        result->success = true; // Means successful no-contact MOTION only.
+        result->message = "Guarded hover strokes and retract complete. NO CONTACT or cleaning performed.";
+        busy_.store(false);
+        handle->succeed(result);
+      } else {
+        finishIncomplete(handle,
           "Fake-hardware pre-approach/hover/retract completed. NO cleaning or tool contact performed; TreatTarget remains incomplete.");
+      }
     } catch (const std::exception & e) {
       finishIncomplete(handle, std::string("Motion exception: ") + e.what());
     }
@@ -638,6 +962,14 @@ class MotionNode final : public rclcpp::Node {
   double min_confidence_, max_target_age_sec_, preapproach_distance_m_;
   double hover_distance_m_, max_first_move_m_, planning_time_sec_;
   double max_total_planned_duration_sec_;
+  bool mvp_hover_strokes_{false},execute_real_motion_{false};
+  bool confirm_real_calibration_{false},confirm_real_workcell_{false};
+  double stroke_half_length_m_{0.006};
+  std::vector<double> brush_tip_offset_tool_m_{0.0,0.0,0.0};
+  std::atomic<bool> scene_ready_{false};
+  std::atomic<bool> real_home_ready_{false};
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr real_home_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr scene_sub_;
   bool execute_fake_motion_{false};
   bool confirm_fake_hardware_{false};
   std::atomic<bool> busy_{false};
