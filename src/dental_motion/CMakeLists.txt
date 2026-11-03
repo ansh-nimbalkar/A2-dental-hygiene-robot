@@ -7,6 +7,7 @@ find_package(rclcpp_action REQUIRED)
 find_package(dental_interfaces REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(sensor_msgs REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
 find_package(moveit_ros_planning_interface REQUIRED)
@@ -25,7 +26,7 @@ ament_target_dependencies(motion_node
 add_executable(station_motion_node src/station_motion_node.cpp)
 target_compile_features(station_motion_node PUBLIC cxx_std_17)
 ament_target_dependencies(station_motion_node
-  rclcpp rclcpp_action dental_interfaces geometry_msgs std_msgs
+  rclcpp rclcpp_action dental_interfaces geometry_msgs std_msgs sensor_msgs
   tf2_ros moveit_ros_planning_interface)
 
 # Standalone MoveIt validation utility. Does not change TreatTarget action behaviour.

@@ -11,6 +11,7 @@
 #include <memory>
 #include <sstream>
 #include <limits>
+#include <iterator>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -19,6 +20,7 @@
 #include <vector>
 
 #include <Eigen/Geometry>
+#include <sensor_msgs/msg/joint_state.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/transform.hpp>
 #include <moveit/move_group_interface/move_group_interface.h>
@@ -56,6 +58,9 @@ public:
   }
   StationMotion():Node("station_motion",rclcpp::NodeOptions().automatically_declare_parameters_from_overrides(true)) {
     robot_mode_=param<std::string>("robot_mode","fake");
+    real_home_mode_=param<std::string>("real_home_mode","commissioned");
+    if(real_home_mode_!="commissioned" && real_home_mode_!="current_state")
+      throw std::invalid_argument("Unknown real_home_mode");
     base_=param<std::string>("robot_base_frame","base_link");
     tool_=param<std::string>("pose_link","tool0");
     camera_=param<std::string>("rgbd_optical_frame","rgbd_color_optical_frame");
@@ -103,6 +108,37 @@ public:
       }
       if(commissioned_home_joints_.size()!=6)
         throw std::invalid_argument("Commissioned home must contain exactly six UR5e joints");
+    }
+    // A current-state home is captured from fresh, stationary, *real* /joint_states
+    // on the first supervisor home action. That action NEVER commands movement.
+    // The stored joint vector remains fixed for the whole process lifetime.
+    if(robot_mode_=="real" && real_home_mode_=="current_state") {
+      joint_state_sub_=create_subscription<sensor_msgs::msg::JointState>(
+          "/joint_states",rclcpp::SensorDataQoS(),
+          [this](sensor_msgs::msg::JointState::ConstSharedPtr msg) {
+            static const std::array<std::string,6> names{{
+                "shoulder_pan_joint","shoulder_lift_joint","elbow_joint",
+                "wrist_1_joint","wrist_2_joint","wrist_3_joint"}};
+            if(msg->position.size()!=msg->name.size() || msg->header.stamp.sec==0)
+              return;
+            const rclcpp::Time stamp(msg->header.stamp,get_clock()->get_clock_type());
+            const double age=(now()-stamp).seconds();
+            if(!std::isfinite(age) || age < -0.2 || age > 0.5) return;
+            std::array<double,6> q{};
+            for(size_t i=0;i<names.size();++i) {
+              const auto it=std::find(msg->name.begin(),msg->name.end(),names[i]);
+              if(it==msg->name.end()) return;
+              const size_t j=static_cast<size_t>(std::distance(msg->name.begin(),it));
+              q[i]=msg->position[j];
+              if(!std::isfinite(q[i]) || std::abs(q[i])>2.0*M_PI) return;
+              if(msg->velocity.size()==msg->name.size() &&
+                  (!std::isfinite(msg->velocity[j]) || std::abs(msg->velocity[j])>0.02))
+                return;
+            }
+            std::lock_guard<std::mutex> lk(joint_samples_mutex_);
+            joint_samples_.push_back({std::chrono::steady_clock::now(),q});
+            if(joint_samples_.size()>12) joint_samples_.erase(joint_samples_.begin());
+          });
     }
     calibrated_=param<bool>("confirm_real_calibration",false);
     workcell_confirmed_=param<bool>("confirm_real_workcell",false);
@@ -158,6 +194,7 @@ public:
           cancel_.store(false);worker_=std::thread([this,h]{run(h);});});
     RCLCPP_INFO(get_logger(), "DENTAL_MVP_BUILD_ID=station_revisit_v4_20261103");
     RCLCPP_INFO(get_logger(), "DENTAL_REAL_HOME_V5_STATION");
+    RCLCPP_INFO(get_logger(), "DENTAL_CURRENT_STATE_HOME_V1 mode=%s",real_home_mode_.c_str());
     RCLCPP_INFO(get_logger(), "DENTAL_FAKE_APPROACH_LOOKAHEAD_V7 probe_enabled=%s",
         fake_probe_enabled_ ? "true" : "false");
     RCLCPP_WARN(get_logger(),"Station server ready: %s mode; execution=%s, no-contact",
@@ -196,8 +233,11 @@ private:
     const auto station=h->get_goal()->station;
     feedback(h,"VALIDATING_"+station);
     if(robot_mode_=="real") {
-      if(commissioned_home_joints_.size()!=6)
+      if(real_home_mode_=="commissioned" && commissioned_home_joints_.size()!=6)
         throw std::runtime_error("No commissioned real home joints; run read-only capture and approval first");
+      if(real_home_mode_=="current_state" && station=="inspect" &&
+          commissioned_home_joints_.size()!=6)
+        throw std::runtime_error("First current-state home has not been latched");
       if(station=="inspect" && !home_reached_)
         throw std::runtime_error("Real inspect locked until verified home-first station action completes");
       if(station=="home") {home_reached_=false;publishHomeReady(false);}
@@ -224,6 +264,55 @@ private:
                                       state->getGlobalLinkTransform(tool_);
     std::vector<double> current_joints;
     state->copyJointGroupPositions(jmg,current_joints);
+    if(robot_mode_=="real" && real_home_mode_=="current_state" &&
+        station=="home" && commissioned_home_joints_.empty()) {
+      // The first home action is an atomic reference capture, NOT a motion.
+      // Reject stale, moving or conflicting joint data before locking home.
+      if(!execute_real_ || !scene_ready_.load() || cancel_.load() || h->is_canceling())
+        throw std::runtime_error("Cannot latch current home: execution/scene/cancellation gate");
+      std::array<double,6> measured{};
+      {
+        std::lock_guard<std::mutex> lk(joint_samples_mutex_);
+        const auto now_steady=std::chrono::steady_clock::now();
+        if(joint_samples_.size()<6 ||
+            now_steady-joint_samples_.back().first>std::chrono::milliseconds(300) ||
+            now_steady-joint_samples_[joint_samples_.size()-6].first>
+                std::chrono::milliseconds(1000))
+          throw std::runtime_error("Cannot latch current home: insufficient fresh joint samples");
+        for(size_t i=0;i<6;++i) {
+          double low=joint_samples_.back().second[i];
+          double high=low;
+          for(size_t k=joint_samples_.size()-6;k<joint_samples_.size();++k) {
+            low=std::min(low,joint_samples_[k].second[i]);
+            high=std::max(high,joint_samples_[k].second[i]);
+          }
+          if(high-low>0.004)
+            throw std::runtime_error("Cannot latch current home: joint motion detected");
+          measured[i]=joint_samples_.back().second[i];
+        }
+      }
+      const std::array<std::string,6> names{{
+          "shoulder_pan_joint","shoulder_lift_joint","elbow_joint",
+          "wrist_1_joint","wrist_2_joint","wrist_3_joint"}};
+      for(size_t i=0;i<6;++i) {
+        const double moveit_joint=state->getVariablePosition(names[i]);
+        if(!std::isfinite(moveit_joint) || std::abs(moveit_joint-measured[i])>0.02)
+          throw std::runtime_error("Cannot latch current home: MoveIt and live joint states disagree");
+      }
+      if(current_joints.size()!=6 ||
+          !std::all_of(current_joints.begin(),current_joints.end(),
+                       [](double v){return std::isfinite(v) && std::abs(v)<=2.0*M_PI;}))
+        throw std::runtime_error("Cannot latch current home: invalid MoveIt joint vector");
+      commissioned_home_joints_=current_joints;
+      home_reached_=true;
+      publishHomeReady(true);
+      feedback(h,"CURRENT_STATE_HOME_LATCHED_NO_MOTION");
+      RCLCPP_WARN(get_logger(),
+          "[STATION] REAL CURRENT-STATE HOME captured from stationary live joints; "
+          "first HOME action issued NO robot trajectory");
+      done(h,true,"Captured stationary current UR5e joint state as home, no motion");
+      return;
+    }
     std::vector<geometry_msgs::msg::PoseStamped> fake_inspection_candidates;
     // Within one simulated MVP cycle, reinspection must reproduce the exact
     // joint configuration in which the FIRST inspection succeeded. Solving a
@@ -691,7 +780,7 @@ private:
     }
     done(h,true,"Reached "+station+" using verified no-contact MoveIt trajectory");
   }
-  std::string robot_mode_,base_,tool_,camera_,model_,group_name_;
+  std::string robot_mode_,base_,tool_,camera_,model_,group_name_,real_home_mode_;
   double inspection_height_{},max_first_move_{},max_tf_age_{},max_joint_travel_{},velocity_{};
   bool execute_fake_{false},confirm_fake_{false},execute_real_{false};
   bool fake_probe_enabled_{false};
@@ -714,6 +803,10 @@ private:
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr scene_sub_;
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr home_ready_pub_;
   std::vector<double> commissioned_home_joints_;
+  rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr joint_state_sub_;
+  std::mutex joint_samples_mutex_;
+  std::vector<std::pair<std::chrono::steady_clock::time_point,
+                        std::array<double,6>>> joint_samples_;
   bool home_reached_{false};
   rclcpp_action::Server<Action>::SharedPtr server_;
 };

@@ -24,11 +24,15 @@ def vec(x,n,label,positive=False):
 
 def check(args):
     root=Path(args.root).resolve()
-    home=load(args.home)
-    pose=vec(home.get('requested_tcp_xyz_m_rotation_vector_rad'),6,'pendant pose')
-    if any(abs(a-b)>1e-6 for a,b in zip(pose,HOME)):
-        raise ValueError('Requested home pose changed')
-    print('PASS requested pendant Base home reference (metres + rotation vector)')
+    if args.home_mode == 'commissioned':
+        home=load(args.home)
+        pose=vec(home.get('requested_tcp_xyz_m_rotation_vector_rad'),6,'pendant pose')
+        if any(abs(a-b)>1e-6 for a,b in zip(pose,HOME)):
+            raise ValueError('Requested home pose changed')
+        print('PASS requested pendant Base home reference (metres + rotation vector)')
+    else:
+        home=None
+        print('PASS current-state home requested: first station home action captures stationary live joints')
     cams=load(args.cameras)
     cell=load(args.workcell)
     perception=load(args.perception)
@@ -36,16 +40,19 @@ def check(args):
         print('PASS preview-only mode: live cameras may still require USB/SDK configuration')
         print('NOT APPROVED for any real robot motion')
         return
-    if home.get('approved_for_automatic_home_motion') is not True or home.get('robot_joint_names')!=JOINTS:
+    if args.home_mode == 'commissioned' and (home.get('approved_for_automatic_home_motion') is not True or home.get('robot_joint_names')!=JOINTS):
         raise ValueError('Commissioned home approval/joint order not recorded')
-    joints=vec(home.get('measured_joint_positions_rad'),6,'measured joints')
-    if any(abs(x)>2*math.pi for x in joints):raise ValueError('Home joint outside bounded range')
-    if (home.get('requested_pose_frame')!='base' or not home.get('verified_active_tcp')
-            or not home.get('verified_robot_kinematics') or not home.get('operator_verified_clearance')):
-        raise ValueError('Home not verified using real controller active TCP + robot kinematics')
-    if home.get('observed_tcp_position_error_m',1)>0.008 or home.get('observed_tcp_orientation_error_rad',1)>0.0873:
-        raise ValueError('Home captured TCP does not match requested pose')
-    print('PASS measured approved six-joint home')
+    if args.home_mode == 'commissioned':
+        joints=vec(home.get('measured_joint_positions_rad'),6,'measured joints')
+        if any(abs(x)>2*math.pi for x in joints):raise ValueError('Home joint outside bounded range')
+        if (home.get('requested_pose_frame')!='base' or not home.get('verified_active_tcp')
+                or not home.get('verified_robot_kinematics') or not home.get('operator_verified_clearance')):
+            raise ValueError('Home not verified using real controller active TCP + robot kinematics')
+        if home.get('observed_tcp_position_error_m',1)>0.008 or home.get('observed_tcp_orientation_error_rad',1)>0.0873:
+            raise ValueError('Home captured TCP does not match requested pose')
+        print('PASS measured approved six-joint home')
+    else:
+        print('PASS no old Cartesian home required; runtime enforces fresh stationary live joints and operator confirmation')
     if cams.get('calibrated') is not True:
         raise ValueError('Both cameras extrinsics not calibrated')
     for tag, p, c in (('overhead','base_link','overhead_cam_optical'),('wrist','tool0','rgbd_color_optical_frame')):
@@ -86,6 +93,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--root',default='.')
     p.add_argument('--mode',choices=['preview','execution'],default='preview')
+    p.add_argument('--home-mode',choices=['commissioned','current_state'],default='commissioned')
     p.add_argument('--home',default='calibration/home.real.yaml')
     p.add_argument('--cameras',default='calibration/cameras.real.yaml')
     p.add_argument('--workcell',default='calibration/workcell.real.yaml')

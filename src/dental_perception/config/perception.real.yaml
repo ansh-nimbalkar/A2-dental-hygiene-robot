@@ -37,7 +37,7 @@ model_localizer:
     model_pose_reference: camera
     model_frame: dental_model
     marker_layout_calibrated: false
-    aruco_dictionary: 16
+    aruco_dictionary: 5
     marker_size_m: 0.06
     marker_centres_xyz_m:
     - 0.0

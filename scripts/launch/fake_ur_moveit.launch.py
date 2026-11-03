@@ -85,6 +85,7 @@ def launch_setup(context, *args, **kwargs):
                         for axis in ("x","y","z")]
     robot_kinematics_file = LaunchConfiguration("robot_kinematics_file")
     real_home_csv = LaunchConfiguration("real_home_joint_positions_csv")
+    real_home_mode = LaunchConfiguration("real_home_mode")
     fake_probe_enabled = LaunchConfiguration("fake_treatment_probe_enabled")
 
     execute_fake_motion = LaunchConfiguration("execute_fake_motion")
@@ -373,6 +374,7 @@ def launch_setup(context, *args, **kwargs):
                      "confirm_real_workcell":ParameterValue(confirm_real_workcell,value_type=bool),
                      "velocity_scaling":ParameterValue(motion_velocity_scaling,value_type=float),
                      "real_home_joint_positions_csv":real_home_csv.perform(context),
+                     "real_home_mode":real_home_mode.perform(context),
                      "fake_treatment_probe_enabled":ParameterValue(fake_probe_enabled,value_type=bool),
                      "fake_treatment_probe_tooth_frame":"tooth_1",
                      "fake_treatment_probe_preapproach_m":0.15,
@@ -582,5 +584,6 @@ def generate_launch_description():
     )
 
     declared_arguments.append(DeclareLaunchArgument("real_home_joint_positions_csv", default_value=""))
+    declared_arguments.append(DeclareLaunchArgument("real_home_mode", default_value="commissioned"))
     declared_arguments.append(DeclareLaunchArgument("rviz_config_file", default_value=""))
     return LaunchDescription(declared_arguments + [OpaqueFunction(function=launch_setup)])

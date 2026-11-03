@@ -50,9 +50,12 @@ def _prepare(context, *args, **kwargs):
         raise RuntimeError('enable_real_cycle requires explicitly enabled, commissioned real motion')
 
     # Real motion never inherits synthetic camera TF or a mock workcell.
+    home_mode = get('real_home_mode').strip().lower()
+    if home_mode not in ('commissioned', 'current_state'):
+        raise RuntimeError('real_home_mode must be commissioned or current_state')
     home_file = get('home_config')
     home_csv = ''
-    if Path(home_file).is_file():
+    if home_mode == 'commissioned' and Path(home_file).is_file():
         home = _load_config(home_file, 'home configuration')
         if home.get('approved_for_automatic_home_motion') is True:
             if home.get('robot_joint_names') != JOINTS or home.get('requested_pose_frame') != 'base':
@@ -70,8 +73,10 @@ def _prepare(context, *args, **kwargs):
                 raise RuntimeError('Requested pendant home and measured controller TCP disagree')
             home_csv = ','.join(format(v,'.12g') for v in joints)
     if execute:
-        if not home_csv:
+        if home_mode == 'commissioned' and not home_csv:
             raise RuntimeError('Real movement locked: first capture & approve home from pendant; no fallback IK')
+        if home_mode == 'current_state' and not _true(get('confirm_current_state_home')):
+            raise RuntimeError('Current-state home requires explicit operator confirmation of stationary, clear start posture')
         if not all(_true(get(flag)) for flag in ('confirm_real_calibration','confirm_real_workcell')):
             raise RuntimeError('Real movement requires camera/tool and workcell operator confirmations')
         kin = Path(get('robot_kinematics_file'))
@@ -140,6 +145,7 @@ def generate_launch_description():
             'confirm_real_workcell':LaunchConfiguration('confirm_real_workcell'),
             'robot_kinematics_file':LaunchConfiguration('robot_kinematics_file'),
             'real_home_joint_positions_csv':LaunchConfiguration('real_home_joint_positions_csv'),
+            'real_home_mode':LaunchConfiguration('real_home_mode'),
             'brush_tip_offset_x_m':LaunchConfiguration('brush_tip_offset_x_m'),
             'brush_tip_offset_y_m':LaunchConfiguration('brush_tip_offset_y_m'),
             'brush_tip_offset_z_m':LaunchConfiguration('brush_tip_offset_z_m'),
@@ -161,6 +167,10 @@ def generate_launch_description():
             FindPackageShare('dental_perception'),'config','perception.real.yaml'])),
         DeclareLaunchArgument('workcell_config',default_value=str(here.parent.parent/'calibration'/'workcell.real.yaml')),
         DeclareLaunchArgument('home_config',default_value=str(here.parent.parent/'calibration'/'home.real.yaml')),
+        DeclareLaunchArgument('real_home_mode',default_value='commissioned',
+            description='commissioned: original approved-home YAML; current_state: latch live joints at first home action'),
+        DeclareLaunchArgument('confirm_current_state_home',default_value='false',
+            description='Operator confirms current robot posture is stationary and clear; NOT a workcell approval'),
         DeclareLaunchArgument('cameras_config',default_value=str(here.parent.parent/'calibration'/'cameras.real.yaml')),
         DeclareLaunchArgument('load_workcell',default_value='false'),
         DeclareLaunchArgument('real_home_joint_positions_csv',default_value=''),
