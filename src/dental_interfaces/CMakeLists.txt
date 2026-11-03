@@ -14,6 +14,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "action/RunCycle.action"
   "action/TreatTarget.action"
   "action/ChangeTool.action"
+  "action/MoveToStation.action"
   DEPENDENCIES std_msgs geometry_msgs
 )
 

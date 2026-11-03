@@ -1,0 +1,61 @@
+status: UNAPPROVED_CAPTURE_ONLY
+captured_utc: '2026-11-03T02:19:46.911390+00:00'
+robot_joint_names:
+- shoulder_pan_joint
+- shoulder_lift_joint
+- elbow_joint
+- wrist_1_joint
+- wrist_2_joint
+- wrist_3_joint
+measured_joint_positions_rad:
+- 9.068033250514418e-06
+- -1.3089798551848908
+- 1.5707953611956995
+- -1.8325702152647914
+- -1.5707891623126429
+- 2.902979395003058e-05
+measured_ros_base_link_to_tool0:
+  position_m:
+  - 0.5885384150309723
+  - 0.13329619676421361
+  - 0.37189923483955495
+  quaternion_xyzw:
+  - 0.7071084669856404
+  - -0.7071050952732364
+  - -6.728766073149766e-07
+  - 1.2465627910279722e-05
+requested_frame: base
+requested_in_pendant_reference_frame_to_active_tcp:
+  position_m:
+  - -0.58853
+  - -0.1333
+  - 0.227
+  quaternion_xyzw:
+  - 0.7071067467336629
+  - 0.7071067467336629
+  - 0.0
+  - 0.00031216577450448056
+requested_rotation_vector_rad:
+- 2.221
+- 2.221
+- 0.0
+active_tcp_name_at_capture: null
+operator_confirmed_base_frame_and_active_tcp: false
+tcp_frame_transform_verified: false
+planning_scene_verified: false
+robot_specific_kinematics_verified: false
+approved_for_automatic_home_motion: false
+notes: Read-only capture. Do not feed directly to a real motion node.
+observed_active_tcp_frame: tool0_controller
+observed_requestedframe_to_active_tcp:
+  position_m:
+  - -0.5884105714133774
+  - -0.1330696233266644
+  - 0.3331694356481434
+  quaternion_xyzw:
+  - 0.7077023045560676
+  - 0.7065098799997457
+  - -0.001112469636835798
+  - 2.8793361190341917e-07
+tcp_position_error_m: 0.10616975276623836
+tcp_angle_error_rad: 0.002860626398226371

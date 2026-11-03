@@ -71,6 +71,23 @@ def launch_setup(context, *args, **kwargs):
     smoke_execute = LaunchConfiguration("smoke_execute")
     smoke_dz = LaunchConfiguration("smoke_dz")
     launch_dental_motion = LaunchConfiguration("launch_dental_motion")
+    launch_station_motion = LaunchConfiguration("launch_station_motion")
+    mvp_hover = LaunchConfiguration("enable_mvp_hover_strokes")
+    robot_mode = LaunchConfiguration("robot_mode")
+    mode = robot_mode.perform(context)
+    if mode not in ("real", "fake"):
+        raise RuntimeError("robot_mode must be fake or real")
+    real_mode = mode == "real"
+    confirm_real_calibration = LaunchConfiguration("confirm_real_calibration")
+    confirm_real_workcell = LaunchConfiguration("confirm_real_workcell")
+    execute_real_motion = LaunchConfiguration("execute_real_motion")
+    brush_tip_offset = [float(LaunchConfiguration(f"brush_tip_offset_{axis}_m").perform(context))
+                        for axis in ("x","y","z")]
+    robot_kinematics_file = LaunchConfiguration("robot_kinematics_file")
+    real_home_csv = LaunchConfiguration("real_home_joint_positions_csv")
+    real_home_mode = LaunchConfiguration("real_home_mode")
+    fake_probe_enabled = LaunchConfiguration("fake_treatment_probe_enabled")
+
     execute_fake_motion = LaunchConfiguration("execute_fake_motion")
     confirm_fake_hardware = LaunchConfiguration("confirm_fake_hardware")
     motion_velocity_scaling = LaunchConfiguration("motion_velocity_scaling")
@@ -79,9 +96,9 @@ def launch_setup(context, *args, **kwargs):
     joint_limit_params = PathJoinSubstitution(
         [FindPackageShare(description_package), "config", ur_type, "joint_limits.yaml"]
     )
-    kinematics_params = PathJoinSubstitution(
-        [FindPackageShare(description_package), "config", ur_type, "default_kinematics.yaml"]
-    )
+    kinematics_params = (robot_kinematics_file if robot_kinematics_file.perform(context)
+                         else PathJoinSubstitution(
+                             [FindPackageShare(description_package), "config", ur_type, "default_kinematics.yaml"]))
     physical_params = PathJoinSubstitution(
         [FindPackageShare(description_package), "config", ur_type, "physical_parameters.yaml"]
     )
@@ -189,10 +206,10 @@ def launch_setup(context, *args, **kwargs):
     # Trajectory Execution Configuration
     controllers_yaml = load_yaml("ur_moveit_config", "config/controllers.yaml")
 
-    # Fake UR5e uses the unscaled joint trajectory controller.
-    # This configuration must only be used with fake hardware.
-    controllers_yaml["scaled_joint_trajectory_controller"]["default"] = False
-    controllers_yaml["joint_trajectory_controller"]["default"] = True
+    # Real UR driver normally uses scaled JTC, fake UR driver unscaled JTC.
+    # Verify the active controller against ros2 control list_controllers BEFORE execution.
+    controllers_yaml["scaled_joint_trajectory_controller"]["default"] = real_mode
+    controllers_yaml["joint_trajectory_controller"]["default"] = not real_mode
 
     moveit_controllers = {
         "moveit_simple_controller_manager": controllers_yaml,
@@ -242,9 +259,11 @@ def launch_setup(context, *args, **kwargs):
     )
 
     # rviz with moveit configuration
-    rviz_config_file = PathJoinSubstitution(
+    default_rviz_config = PathJoinSubstitution(
         [FindPackageShare(moveit_config_package), "rviz", "view_robot.rviz"]
     )
+    configured_rviz_path = LaunchConfiguration("rviz_config_file").perform(context)
+    rviz_config_file = configured_rviz_path if configured_rviz_path else default_rviz_config
     rviz_node = Node(
         package="rviz2",
         condition=IfCondition(launch_rviz),
@@ -295,7 +314,7 @@ def launch_setup(context, *args, **kwargs):
             robot_description_planning,
             {
                 "use_sim_time": use_sim_time,
-                "robot_mode": "fake",
+                "robot_mode": robot_mode,
                 "planning_group": "ur_manipulator",
                 "pose_link": "tool0",
                 "dz": ParameterValue(smoke_dz, value_type=float),
@@ -319,7 +338,7 @@ def launch_setup(context, *args, **kwargs):
             robot_description_planning,
             {
                 "use_sim_time": use_sim_time,
-                "robot_mode": "fake",
+                "robot_mode": robot_mode,
                 "planning_group": "ur_manipulator",
                 "robot_base_frame": "base_link",
                 "pose_link": "tool0",
@@ -327,16 +346,48 @@ def launch_setup(context, *args, **kwargs):
                 "confirm_fake_hardware": ParameterValue(confirm_fake_hardware, value_type=bool),
                 "fake_velocity_scaling": ParameterValue(motion_velocity_scaling, value_type=float),
                 "fake_acceleration_scaling": ParameterValue(motion_acceleration_scaling, value_type=float),
+                "enable_mvp_hover_strokes": ParameterValue(mvp_hover, value_type=bool),
+                "max_first_move_m": 0.35,
+                "preapproach_distance_m": 0.15,
+                "hover_distance_m": 0.09,
+                "max_total_planned_duration_sec": 120.0,
+                "execute_real_motion": ParameterValue(execute_real_motion,value_type=bool),
+                "confirm_real_calibration": ParameterValue(confirm_real_calibration,value_type=bool),
+                "confirm_real_workcell": ParameterValue(confirm_real_workcell,value_type=bool),
+                "brush_tip_offset_tool_m": brush_tip_offset,
             },
         ],
     )
+
+    station_motion_node = Node(
+        package="dental_motion", executable="station_motion_node", output="screen",
+        condition=IfCondition(launch_station_motion),
+        parameters=[robot_description,robot_description_semantic,
+                    robot_description_kinematics,robot_description_planning,
+                    {"robot_mode":robot_mode,"robot_base_frame":"base_link",
+                     "planning_group":"ur_manipulator","pose_link":"tool0",
+                     "rgbd_optical_frame":"rgbd_color_optical_frame",
+                     "execute_fake_motion":ParameterValue(execute_fake_motion,value_type=bool),
+                     "confirm_fake_hardware":ParameterValue(confirm_fake_hardware,value_type=bool),
+                     "execute_real_motion":ParameterValue(execute_real_motion,value_type=bool),
+                     "confirm_real_calibration":ParameterValue(confirm_real_calibration,value_type=bool),
+                     "confirm_real_workcell":ParameterValue(confirm_real_workcell,value_type=bool),
+                     "velocity_scaling":ParameterValue(motion_velocity_scaling,value_type=float),
+                     "real_home_joint_positions_csv":real_home_csv.perform(context),
+                     "real_home_mode":real_home_mode.perform(context),
+                     "fake_treatment_probe_enabled":ParameterValue(fake_probe_enabled,value_type=bool),
+                     "fake_treatment_probe_tooth_frame":"tooth_1",
+                     "fake_treatment_probe_preapproach_m":0.15,
+                     "fake_treatment_probe_first_move_m":0.35,
+                     "fake_treatment_probe_brush_offset_tool_m":brush_tip_offset}])
 
     # Give move_group a moment to expose its services and action servers.
     nodes_to_start = [
         move_group_node,
         rviz_node,
         servo_node,
-        TimerAction(period=3.0, actions=[motion_smoke_test_node, dental_motion_node]),
+        TimerAction(period=3.0, actions=[motion_smoke_test_node, dental_motion_node,
+                                        station_motion_node]),
     ]
 
     return nodes_to_start
@@ -482,10 +533,29 @@ def generate_launch_description():
         )
     )
 
+    # Multiple declarations require extend([...]); append() accepts one item.
+    declared_arguments.extend([
+        DeclareLaunchArgument("launch_station_motion",default_value="false"),
+        DeclareLaunchArgument("robot_mode",default_value="fake"),
+        DeclareLaunchArgument("robot_kinematics_file",default_value="",description="UR kinematic YAML, same as actual UR driver"),
+        DeclareLaunchArgument("enable_mvp_hover_strokes",default_value="false"),
+        DeclareLaunchArgument("execute_real_motion",default_value="false"),
+        DeclareLaunchArgument("brush_tip_offset_x_m",default_value="0.0"),
+        DeclareLaunchArgument("brush_tip_offset_y_m",default_value="0.0"),
+        DeclareLaunchArgument("brush_tip_offset_z_m",default_value="0.0"),
+        DeclareLaunchArgument("confirm_real_calibration",default_value="false"),
+        DeclareLaunchArgument("confirm_real_workcell",default_value="false"),
+    ])
     declared_arguments.append(
         DeclareLaunchArgument(
             "launch_dental_motion", default_value="false",
             description="Launch Increment 3 TreatTarget action server (fake-only positioning demo)?",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "fake_treatment_probe_enabled", default_value="false",
+            description="Fake mock-only treatment look-ahead during first inspection planning.",
         )
     )
     declared_arguments.append(
@@ -513,4 +583,7 @@ def generate_launch_description():
         )
     )
 
+    declared_arguments.append(DeclareLaunchArgument("real_home_joint_positions_csv", default_value=""))
+    declared_arguments.append(DeclareLaunchArgument("real_home_mode", default_value="commissioned"))
+    declared_arguments.append(DeclareLaunchArgument("rviz_config_file", default_value=""))
     return LaunchDescription(declared_arguments + [OpaqueFunction(function=launch_setup)])
