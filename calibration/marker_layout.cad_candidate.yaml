@@ -1,0 +1,13 @@
+# CAD-ONLY CANDIDATE — NOT COMMISSIONED, NEVER use as a real motion approval.
+# Jaw_model.stl bounds: X [-70,70] mm, Y [-50,50] mm, Z [0,31] mm.
+# Four pocket floors are near Z=9 mm. Pocket centres at X=+/-50, Y=+/-30 mm.
+# Assignment of marker ID to corner is inferred from the lab photograph;
+# its CAD axis orientation must be confirmed before use.
+# Marker dark-square width and canonical marker yaw are UNKNOWN.
+physically_measured: false
+marker_size_m: null
+marker_centres_xyz_m: [0.050, 0.030, 0.009,
+                      0.050, -0.030, 0.009,
+                      -0.050, 0.030, 0.009,
+                      -0.050, -0.030, 0.009]
+marker_yaw_rad: null
