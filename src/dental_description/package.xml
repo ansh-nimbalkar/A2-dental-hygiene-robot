@@ -1,0 +1,19 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>dental_description</name>
+  <version>0.1.0</version>
+  <description>
+    Workcell description and CAD assets for the dental hygiene robot.
+  </description>
+
+  <maintainer email="z5415892@ad.unsw.edu.au">
+    MTRN4231 Project Team
+  </maintainer>
+  <license>TODO</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

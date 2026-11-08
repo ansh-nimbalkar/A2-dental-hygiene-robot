@@ -1,0 +1,77 @@
+# MTRN4231 Dental Hygiene Robot
+# Simulation workcell configuration
+#
+# IMPORTANT:
+# All positions and dimensions are in metres.
+# This file contains provisional simulation geometry.
+# It is NOT calibrated for real robot execution.
+
+dental_workcell:
+  ros__parameters:
+
+    # General workcell settings
+    profile: "simulation"
+    calibrated: false
+    reference_frame: "base_link"
+
+    # Registry of objects managed by the workcell node.
+    object_ids:
+      - "tabletop"
+      - "jaw_model"
+      - "tool_rack"
+
+    objects:
+
+      # --------------------------------------------------
+      # Tabletop
+      # --------------------------------------------------
+      tabletop:
+        enabled: true
+        geometry_type: "box"
+
+        # X, Y, Z dimensions
+        dimensions_m: [1.20, 0.80, 0.06]
+
+        # Centre position relative to base_link
+        position_m: [0.40, 0.00, -0.08]
+
+        # Quaternion: x, y, z, w
+        orientation_xyzw: [0.0, 0.0, 0.0, 1.0]
+
+      # --------------------------------------------------
+      # Dental jaw model
+      # --------------------------------------------------
+      jaw_model:
+        tf_frame: "dental_model"
+        enabled: true
+        geometry_type: "mesh"
+
+        mesh_resource: "package://dental_description/meshes/Jaw_model.stl"
+
+        # Convert CAD millimetres to ROS metres.
+        mesh_scale: [0.001, 0.001, 0.001]
+
+        # Temporary simulation placement relative to base_link.
+        # The mesh origin is at the bottom centre of the jaw.
+        position_m: [0.55, 0.0, -0.05]
+
+        orientation_xyzw: [0.0, 0.0, 0.0, 1.0]
+
+      # --------------------------------------------------
+      # Tool rack
+      # --------------------------------------------------
+      tool_rack:
+        tf_frame: "tool_rack"
+        enabled: true
+        geometry_type: "mesh"
+
+        mesh_resource: "package://dental_description/meshes/Tool_rack.stl"
+
+        # Convert CAD millimetres to ROS metres.
+        mesh_scale: [0.001, 0.001, 0.001]
+
+        # Temporary simulation placement relative to base_link.
+        # The mesh origin is at the bottom centre of the rack.
+        position_m: [0.35, -0.23, -0.05]
+
+        orientation_xyzw: [0.0, 0.0, 0.0, 1.0]
