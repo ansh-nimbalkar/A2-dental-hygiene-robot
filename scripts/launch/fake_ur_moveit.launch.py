@@ -270,7 +270,36 @@ def launch_setup(context, *args, **kwargs):
         output="screen",
     )
 
-    nodes_to_start = [move_group_node, rviz_node, servo_node]
+
+    # Dental motion node: share the exact MoveIt robot configuration.
+    # This launch file is for fake hardware and plan-only testing.
+    dental_motion_node = Node(
+        package="dental_motion",
+        executable="motion_node",
+        name="motion",
+        output="screen",
+        condition=IfCondition(LaunchConfiguration("launch_dental_motion")),
+        parameters=[
+            robot_description,
+            robot_description_semantic,
+            robot_description_kinematics,
+            robot_description_planning,
+            {
+                "robot_mode": "fake",
+                "planning_group": "ur_manipulator",
+                "target_link": "tool0",
+                "use_sim_time": use_sim_time,
+            },
+        ],
+    )
+
+
+    nodes_to_start = [
+        move_group_node,
+        rviz_node,
+        servo_node,
+        dental_motion_node,
+    ]
 
     return nodes_to_start
 
@@ -395,6 +424,13 @@ def generate_launch_description():
     )
     declared_arguments.append(
         DeclareLaunchArgument("launch_servo", default_value="true", description="Launch Servo?")
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "launch_dental_motion",
+            default_value="false",
+            description="Launch the dental motion planning node",
+        )
     )
 
     return LaunchDescription(declared_arguments + [OpaqueFunction(function=launch_setup)])
