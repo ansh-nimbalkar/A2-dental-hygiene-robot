@@ -31,7 +31,7 @@ The system is intended to support repeatable testing of dental cleaning tools an
 - **Robot:** Universal Robots UR5e
 - **Middleware:** ROS 2 Humble
 - **Programming:** Python and C++
-- **Motion Planning:** MoveIt 2 (planned)
+- **Motion Planning:** MoveIt 2
 - **Perception:** Camera-based computer vision
 - **End Effector:** Custom cleaning-tool mechanism and controller
 
@@ -87,49 +87,45 @@ export ROS_DOMAIN_ID=50
 
 Set the domain ID in each terminal before launching ROS 2 nodes.
 
-### Running the UR5e
+### Integrated UR5e workflow
 
-**Fake UR5e — Terminal 1 (Driver)**
-
-```bash
-ros2 launch ur_robot_driver ur_control.launch.py \
-  ur_type:=ur5e \
-  robot_ip:=192.168.56.101 \
-  use_fake_hardware:=true \
-  initial_joint_controller:=joint_trajectory_controller \
-  launch_rviz:=false
-```
-
-**Fake UR5e — Terminal 2 (MoveIt + RViz)**
+Build the maintained packages and source the overlay:
 
 ```bash
-ros2 launch ./scripts/launch/fake_ur_moveit.launch.py \
-  ur_type:=ur5e \
-  launch_rviz:=true
+source scripts/source_ros.sh --underlays-only
+colcon build --symlink-install --packages-up-to dental_bringup
+source install/local_setup.bash
 ```
 
-The custom `fake_ur_moveit.launch.py` selects the correct trajectory controller for fake hardware. It was tested with our source-built UR driver configuration; compatibility should be checked with other installations.
-
-**Real UR5e**
-
-Use `use_fake_hardware:=false` and the actual robot IP when launching the driver. The physical robot uses `scaled_joint_trajectory_controller` and the original `ur_moveit_config` launch file.
-
-### Verification
-
-After launching the driver, check:
+Start the supervisor, motion planner, workcell, driver and RViz together.
+This fake command uses the agreed provisional mounting transform:
 
 ```bash
-ros2 control list_controllers
-ros2 topic echo /joint_states --once
+ros2 launch dental_bringup fake_workflow.launch.py \
+  mount_parent:=tool0 mount_xyz:="0 0 0.028" \
+  mount_rpy:="3.141592653589793 0 0"
 ```
 
-For fake hardware, confirm that `joint_trajectory_controller` is active and that MoveIt can successfully **Plan & Execute** a trajectory in RViz.
+Execution is disabled by default. `allow_fake_execution:=true` enables mock
+execution. Use `ROS_DOMAIN_ID=87` and `ROS_LOCALHOST_ONLY=1` in client terminals;
+`ros_domain_id` can select another unused domain.
+
+For the physical UR5e, use `real_workflow.launch.py` with the robot IP, matching
+robot calibration, measured mounting transform and a calibrated real workcell.
+`allow_real_execution` defaults to false. See the
+[workcell guide](docs/Important%20Markdowns/WORKCELL_CONFIGURATION.md) for the
+command, required inputs and verification limits. Real hardware is not started
+by the fake workflow. All maintained launch files are in `dental_bringup/launch`.
 
 ## Development Status
 
-**Initial setup — implementation in progress.**
+**Working supervisor, motion planning and integrated simulation workcell.**
 
-System modules, interfaces, dependencies, and launch instructions will be documented as development progresses.
+The supervisor forwards pose actions to MoveIt-based motion planning. Perception,
+target selection, treatment cycles and tool actuation remain incomplete.
+See [simulation workcell and end-effector configuration](docs/Important%20Markdowns/WORKCELL_CONFIGURATION.md)
+for the tabletop datum, jaw v8 tooth frames, safety boundaries, the combined-UR5e
+fake/real workflows, mounting requirements and the recorded verification results.
 
 ## Contributors
 

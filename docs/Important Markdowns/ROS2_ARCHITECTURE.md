@@ -1,6 +1,8 @@
-# ROS 2 initialization architecture (MTRN4231)
+# ROS 2 architecture (MTRN4231)
 
-**This is a C++ package / message / action / launch scaffold,**
+The supervisor, pose-motion planner and configured workcell form the working
+pipeline. Perception, target selection, treatment cycles and tool actuation
+retain their existing interfaces for subsequent increments.
 
 ## Package ownership (Tentative)
 
@@ -29,6 +31,8 @@
   **both transformed into** `header.frame_id` (typically `base_link`). Publish only
   after successful TF2 transform and validations.
 - `/dental/supervisor/run_cycle`: `dental_interfaces/action/RunCycle`.
+- `/dental/supervisor/move_to_pose`: `dental_interfaces/action/MoveToPose`;
+  forwards validated requests and feedback to `/dental/motion/move_to_pose`.
 - `/dental/motion/treat_target`: `dental_interfaces/action/TreatTarget`.
 - `/dental/tools/change_tool`: `dental_interfaces/action/ChangeTool`.
 
@@ -50,19 +54,25 @@
 
 ## Fake vs real UR5e
 
-The *existing* robot driver and MoveIt launch process remains separate from
-`ros2 launch dental_bringup nodes.launch.py robot_mode:=...`:
+`dental_bringup` owns the maintained workflow launch files. Both public entry
+points share `workflow.launch.py` and `moveit.launch.py` so the state publisher,
+MoveIt and motion node use the same attached UR5e/end-effector description.
 
-- Fake UR5e: `use_fake_hardware:=true` with `joint_trajectory_controller`,
-  paired with existing `scripts/launch/fake_ur_moveit.launch.py` adapted
-  to use that controller.
-- Real UR5e: driver connected to real robot and controller configured for its
-  MoveIt adapter (existing setup uses `scaled_joint_trajectory_controller`).
-  Calibrate the real robot and tools before any later execution; current
-  `dental_motion` rejects all action requests.
-- For a fully virtual camera pipeline, add a camera-capable simulation and
-  publish `sensor_msgs/Image` and `CameraInfo` on the configured real topics.
-  Otherwise a physical RGB-D camera can be used with either fake or real UR5e.
+- `fake_workflow.launch.py`: mock hardware, unscaled trajectory controller and
+  the uncalibrated simulation workcell.
+- `real_workflow.launch.py`: physical hardware plugin, scaled trajectory
+  controller, extracted robot calibration, measured mounting transform and a
+  separate calibrated real workcell supplied by the operator.
+- Both launch the supervisor and workcell. Execution is disabled by default at
+  the supervisor, motion node and MoveIt. The real motion controller is also
+  inactive until the launch execution flag is enabled.
+- Perception, target selection, treatment cycles and tool actuation remain
+  incomplete; their existing package/action interfaces are retained. The
+  previous generic `nodes.launch.py` and standalone `scripts/launch` files
+  have been removed.
+
+See [WORKCELL_CONFIGURATION.md](WORKCELL_CONFIGURATION.md) for commands,
+calibration requirements and the limits of fake/offline validation.
 
 ## Branch workflow (tentative)
 
