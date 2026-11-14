@@ -14,6 +14,8 @@ find_package(dental_interfaces REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(moveit_msgs REQUIRED)
 find_package(moveit_ros_planning_interface REQUIRED)
+find_package(controller_manager_msgs REQUIRED)
+find_package(moveit_core REQUIRED)
 
 # Motion planning node
 add_executable(motion_node
@@ -29,6 +31,8 @@ ament_target_dependencies(motion_node
   geometry_msgs
   moveit_msgs
   moveit_ros_planning_interface
+  controller_manager_msgs
+  moveit_core
 )
 
 install(

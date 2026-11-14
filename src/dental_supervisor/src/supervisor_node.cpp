@@ -20,6 +20,8 @@ class SupervisorNode : public rclcpp::Node {
       rclcpp_action::ServerGoalHandle<RunCycle>;
 
   SupervisorNode() : Node("supervisor") {
+    declare_parameter<bool>("allow_execution_requests", false);
+
     // Client used to communicate with the motion-planning node.
     motion_client_ = rclcpp_action::create_client<MoveAction>(
         this, "/dental/motion/move_to_pose");
@@ -33,10 +35,13 @@ class SupervisorNode : public rclcpp::Node {
             const rclcpp_action::GoalUUID &,
             std::shared_ptr<const MoveAction::Goal> goal) {
           // Plan-only until execution safeguards are implemented.
-          if (goal->execute) {
+          if (goal->execute &&
+              !get_parameter("allow_execution_requests").as_bool()) {
             RCLCPP_WARN(
                 get_logger(),
-                "Supervisor rejected execution request");
+                "Supervisor rejected execution request: "
+                "execution permission disabled");
+
             return rclcpp_action::GoalResponse::REJECT;
           }
 

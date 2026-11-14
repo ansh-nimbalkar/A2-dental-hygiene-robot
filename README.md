@@ -31,7 +31,7 @@ The system is intended to support repeatable testing of dental cleaning tools an
 - **Robot:** Universal Robots UR5e
 - **Middleware:** ROS 2 Humble
 - **Programming:** Python and C++
-- **Motion Planning:** MoveIt 2 (planned)
+- **Motion Planning:** MoveIt 2
 - **Perception:** Camera-based computer vision
 - **End Effector:** Custom cleaning-tool mechanism and controller
 
@@ -127,9 +127,13 @@ For fake hardware, confirm that `joint_trajectory_controller` is active and that
 
 ## Development Status
 
-**Initial setup — implementation in progress.**
+**Modular pose-motion foundation — integration in progress.**
 
-System modules, interfaces, dependencies, and launch instructions will be documented as development progresses.
+The supervisor forwards pose actions to MoveIt-based motion planning. Perception,
+target selection, treatment cycles and tool actuation remain incomplete.
+See [simulation workcell and end-effector configuration](docs/Important%20Markdowns/WORKCELL_CONFIGURATION.md)
+for safety boundaries, jaw v8, the standalone locked-assembly URDF preview and
+the remaining verification steps.
 
 ## Contributors
 

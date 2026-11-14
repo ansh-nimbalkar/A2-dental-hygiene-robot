@@ -289,6 +289,10 @@ def launch_setup(context, *args, **kwargs):
                 "planning_group": "ur_manipulator",
                 "target_link": "tool0",
                 "use_sim_time": use_sim_time,
+                "allow_fake_execution": ParameterValue(
+                    LaunchConfiguration("allow_fake_execution"),
+                    value_type=bool,
+                ),
             },
         ],
     )
@@ -432,5 +436,12 @@ def generate_launch_description():
             description="Launch the dental motion planning node",
         )
     )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "allow_fake_execution",
+            default_value="false",
+            description="Allow execution on verified mock hardware",
+        )
+    )   
 
     return LaunchDescription(declared_arguments + [OpaqueFunction(function=launch_setup)])

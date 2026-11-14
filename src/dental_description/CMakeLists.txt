@@ -15,4 +15,10 @@ install(
   DESTINATION share/${PROJECT_NAME}/config
 )
 
+# Standalone locked-assembly preview and reusable end-effector macros.
+install(
+  DIRECTORY urdf launch rviz
+  DESTINATION share/${PROJECT_NAME}
+)
+
 ament_package()
