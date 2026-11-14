@@ -132,7 +132,7 @@ For fake hardware, confirm that `joint_trajectory_controller` is active and that
 The supervisor forwards pose actions to MoveIt-based motion planning. Perception,
 target selection, treatment cycles and tool actuation remain incomplete.
 See [simulation workcell and end-effector configuration](docs/Important%20Markdowns/WORKCELL_CONFIGURATION.md)
-for safety boundaries, jaw v8, the standalone locked-assembly URDF preview and
+for safety boundaries, jaw v8, the reusable locked-assembly URDF and
 the remaining verification steps.
 
 ## Contributors

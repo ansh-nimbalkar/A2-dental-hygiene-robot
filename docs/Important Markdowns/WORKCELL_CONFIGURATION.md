@@ -44,9 +44,9 @@ the configured scale remains 0.001. Its bounds are approximately
 188 x 231.703 x 26 mm; the local bottom is Z=0.
 
 The object ID, `dental_model` TF, pose and orientation are preserved. The model
-therefore rests on the existing simulated tabletop at Z=-0.05 m. The previous
-`meshes/Jaw_model.stl` remains available for historical comparison. Existing
-target coordinates must be rechecked against the larger model.
+therefore rests on the existing simulated tabletop at Z=-0.05 m. The unused
+previous jaw mesh has been removed; its historical version is available in Git.
+Existing target coordinates must be rechecked against the larger model.
 
 ## End-effector CAD recovery
 
@@ -77,19 +77,9 @@ bounding-box centre. Their axes are parallel to the CAD origin. These are
 geometry reference frames, not measured servo axes, a flange mounting frame,
 or a brush TCP. Servo motion, inertia and contact dynamics are not modelled.
 
-Build and display the standalone preview from a ROS-configured terminal:
-
-```bash
-colcon build --symlink-install --packages-select dental_description
-source install/local_setup.bash
-ros2 launch dental_description end_effector_preview.launch.py
-```
-
-This launch starts a namespaced robot-state publisher and optional RViz. It
-starts no UR driver, controller, MoveIt server or motion action client. To omit
-RViz, pass `launch_rviz:=false`. The fixed frame is `dental_ee_cad_origin` and the
-description topic is `/dental_ee_preview/robot_description`. Toggle RobotModel's
-collision display to inspect the collision meshes.
+The standalone preview launch, RViz configuration and preview Xacro were removed
+after visual verification in RViz was reported by the user. Keep the reusable
+assembly macro and meshes for integration into the complete robot model.
 
 For later UR5e integration, `mounted_dental_end_effector` requires explicit
 `parent`, `prefix`, `mount_xyz` and `mount_rpy` arguments. Use the installed UR
@@ -127,17 +117,19 @@ Verified on 14 November 2026:
 
 - `dental_description` builds and installs successfully with colcon.
 - The native ROS YAML parser accepts the configuration.
-- Xacro expansion and `check_urdf` pass for the installed standalone model;
+- Xacro expansion and `check_urdf` passed for the then-installed standalone model;
   it has 13 links and 12 fixed joints, with all 12 visual/collision resources
   present in the installed package.
 - All 12 exported meshes load with Assimp. The maximum signed-volume error
   against the STEP solids is approximately 0.445%; the source hash matches.
 - The mounting macro preserves an explicit non-zero transform and rejects a
-  missing mounting transform. The installed preview launch's `--show-args`
-  check passes without starting nodes.
+  missing mounting transform. The former preview launch's `--show-args`
+  check passed without starting nodes.
 
 No ROS nodes, RViz GUI, robot controllers or motion goals were started during
-these checks. Fake MoveIt validation is still pending.
+those automated checks. The user subsequently reported visual verification in
+RViz. Fake MoveIt validation with the assembled UR5e is still pending the
+mounting STEP files and the resulting flange-to-CAD transform.
 
 Before accepting the new workcell in fake mode:
 

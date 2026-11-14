@@ -15,9 +15,9 @@ install(
   DESTINATION share/${PROJECT_NAME}/config
 )
 
-# Standalone locked-assembly preview and reusable end-effector macros.
+# Reusable end-effector macros for the complete robot description.
 install(
-  DIRECTORY urdf launch rviz
+  DIRECTORY urdf
   DESTINATION share/${PROJECT_NAME}
 )
 
