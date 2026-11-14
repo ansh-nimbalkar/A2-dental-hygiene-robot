@@ -1,0 +1,173 @@
+<?xml version="1.0"?>
+<!--
+  MTRN4231 Autonomous Oral Hygiene Product Tester: v7 end effector on the UR5e.
+
+  tool0 -> ee_mount  (camera plate + lab housing, from cam_mount.step and CustomEndEffectorHousing.step)
+        -> ee_base   (v7 lid top face, dovetail centre; from EE_v7_assembly_LOCK_with_tool.step)
+        -> ee_face   (face plate, on the tool axis)
+        -> tool_link (rigid brush tool top, locked)
+        -> tcp       (bristle tips: plan to this frame)
+  ee_mount -> camera_mount -> camera_link
+
+  Every frame uses the tool0 convention: Z points straight out of the flange.
+  Lengths in metres. Things to check on the robot are the properties marked CHECK.
+-->
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro">
+
+  <!-- ===== Lab parts (from the STEP files) ===== -->
+  <xacro:property name="cam_plate_t"   value="0.005"/>
+  <xacro:property name="housing_t"     value="0.023"/>
+  <xacro:property name="mount_face_z"  value="${cam_plate_t + housing_t}"/>   <!-- 0.028, housing outer face -->
+
+  <!-- ===== v7 end effector placement =====
+       The housing file has a flat outer face, so the lid's dovetail wide face is
+       taken to sit flat on it, centred on the two housing screw holes, sliding along tool0 Y.
+       CHECK: flange face to lid top face. 38 mm with this assumption. If the real
+       housing has a recessed slot the dovetail sinks into, set dovetail_sink to the slot depth. -->
+  <xacro:property name="dovetail_h"    value="0.0098"/>
+  <xacro:property name="dovetail_sink" value="0.0"/>
+  <xacro:property name="lid_top_z"     value="${mount_face_z + dovetail_h - dovetail_sink}"/>
+  <!-- CHECK: which way the servo end points. 0 puts the tool axis at -Y; pi puts it at +Y. -->
+  <xacro:property name="ee_yaw"        value="0.0"/>
+
+  <!-- From the v7 assembly (lid top face = 0) -->
+  <xacro:property name="tool_axis_y"   value="-0.00985"/>
+  <xacro:property name="ee_face_d"     value="0.078"/>
+  <xacro:property name="tool_top_d"    value="0.079"/>
+  <xacro:property name="brush_foot_d"  value="0.161"/>
+  <xacro:property name="bristle_len"   value="0.011"/>   <!-- CHECK: measure your cut brush head -->
+
+  <!-- ===== Camera ===== -->
+  <!-- CHECK: which way the camera arm points (sign of cam_x) -->
+  <xacro:property name="cam_x"         value="-0.100"/>
+  <xacro:property name="cam_y"         value="0.0"/>
+
+  <xacro:property name="m"             value="package://oral_tester_description/meshes"/>
+  <xacro:property name="mm"            value="0.001 0.001 0.001"/>
+
+  <xacro:macro name="part" params="file colour">
+    <visual>
+      <geometry><mesh filename="${m}/${file}.stl" scale="${mm}"/></geometry>
+      <material name="${colour}"/>
+    </visual>
+  </xacro:macro>
+
+  <xacro:macro name="oral_tester_ee" params="parent:=tool0 prefix:=''">
+
+    <material name="petg_white"><color rgba="0.93 0.93 0.9 1"/></material>
+    <material name="servo_black"><color rgba="0.12 0.12 0.14 1"/></material>
+    <material name="metal"><color rgba="0.7 0.72 0.75 1"/></material>
+    <material name="key_orange"><color rgba="0.95 0.55 0.15 1"/></material>
+    <material name="tool_blue"><color rgba="0.24 0.5 0.77 1"/></material>
+    <material name="mount_orange"><color rgba="0.91 0.64 0.24 1"/></material>
+    <material name="housing_grey"><color rgba="0.55 0.6 0.69 1"/></material>
+    <material name="bristle"><color rgba="1 1 1 1"/></material>
+
+    <!-- Camera plate + lab housing; meshes are already in the tool0 frame -->
+    <joint name="${prefix}ee_mount_joint" type="fixed">
+      <parent link="${parent}"/>
+      <child link="${prefix}ee_mount"/>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+    </joint>
+    <link name="${prefix}ee_mount">
+      <xacro:part file="camera_mount_plate" colour="mount_orange"/>
+      <xacro:part file="lab_housing" colour="housing_grey"/>
+      <collision>
+        <origin xyz="-0.0375 0 ${cam_plate_t/2}"/>
+        <geometry><box size="0.150 0.090 ${cam_plate_t}"/></geometry>
+      </collision>
+      <collision>
+        <origin xyz="0 0.00275 ${cam_plate_t + housing_t/2}"/>
+        <geometry><box size="0.075 0.0805 ${housing_t}"/></geometry>
+      </collision>
+      <inertial>
+        <origin xyz="-0.02 0 0.014"/>
+        <mass value="0.25"/>
+        <inertia ixx="2e-4" ixy="0" ixz="0" iyy="3e-4" iyz="0" izz="4e-4"/>
+      </inertial>
+    </link>
+
+    <!-- v7 end effector body: lid, frame, servo, cup, face plate, horn, coupler, shim, key, cables -->
+    <joint name="${prefix}ee_base_joint" type="fixed">
+      <parent link="${prefix}ee_mount"/>
+      <child link="${prefix}ee_base"/>
+      <origin xyz="0 0 ${lid_top_z}" rpy="0 0 ${ee_yaw}"/>
+    </joint>
+    <link name="${prefix}ee_base">
+      <xacro:part file="ee_lid" colour="petg_white"/>
+      <xacro:part file="ee_frame" colour="petg_white"/>
+      <xacro:part file="ee_cup" colour="petg_white"/>
+      <xacro:part file="ee_face_plate" colour="petg_white"/>
+      <xacro:part file="ee_servo" colour="servo_black"/>
+      <xacro:part file="ee_horn" colour="metal"/>
+      <xacro:part file="ee_coupler" colour="petg_white"/>
+      <xacro:part file="ee_shim" colour="petg_white"/>
+      <xacro:part file="ee_key" colour="key_orange"/>
+      <xacro:part file="ee_cable_px" colour="servo_black"/>
+      <xacro:part file="ee_cable_nx" colour="servo_black"/>
+      <collision>
+        <geometry><mesh filename="${m}/ee_body_collision.stl" scale="${mm}"/></geometry>
+      </collision>
+      <inertial>
+        <origin xyz="0 ${tool_axis_y} 0.035"/>
+        <mass value="0.16"/>   <!-- about 90 g printed + 60 g servo -->
+        <inertia ixx="1.5e-4" ixy="0" ixz="0" iyy="1.5e-4" iyz="0" izz="1.5e-4"/>
+      </inertial>
+    </link>
+
+    <joint name="${prefix}ee_face_joint" type="fixed">
+      <parent link="${prefix}ee_base"/>
+      <child link="${prefix}ee_face"/>
+      <origin xyz="0 ${tool_axis_y} ${ee_face_d}" rpy="0 0 0"/>
+    </joint>
+    <link name="${prefix}ee_face"/>
+
+    <!-- Rigid tool, as locked. When parked, detach it in the planning scene. -->
+    <joint name="${prefix}tool_joint" type="fixed">
+      <parent link="${prefix}ee_face"/>
+      <child link="${prefix}tool_link"/>
+      <origin xyz="0 0 ${tool_top_d - ee_face_d}" rpy="0 0 0"/>
+    </joint>
+    <link name="${prefix}tool_link">
+      <xacro:part file="ee_tool" colour="tool_blue"/>
+      <!-- Cut brush head glued into the 30.4 x 13.4 foot pocket; visual only, it is meant to touch -->
+      <visual>
+        <origin xyz="0 0 ${brush_foot_d - tool_top_d + bristle_len/2}"/>
+        <geometry><box size="0.0134 0.0304 ${bristle_len}"/></geometry>
+        <material name="bristle"/>
+      </visual>
+      <collision>
+        <geometry><mesh filename="${m}/ee_tool_collision.stl" scale="${mm}"/></geometry>
+      </collision>
+      <inertial>
+        <origin xyz="0 0 0.03"/>
+        <mass value="0.04"/>
+        <inertia ixx="3e-5" ixy="0" ixz="0" iyy="3e-5" iyz="0" izz="3e-5"/>
+      </inertial>
+    </link>
+
+    <joint name="${prefix}tcp_joint" type="fixed">
+      <parent link="${prefix}tool_link"/>
+      <child link="${prefix}tcp"/>
+      <origin xyz="0 0 ${brush_foot_d - tool_top_d + bristle_len}" rpy="0 0 0"/>
+    </joint>
+    <link name="${prefix}tcp"/>
+
+    <!-- Camera on the tool side of the plate arm -->
+    <joint name="${prefix}camera_mount_joint" type="fixed">
+      <parent link="${prefix}ee_mount"/>
+      <child link="${prefix}camera_mount"/>
+      <origin xyz="${cam_x} ${cam_y} ${cam_plate_t}" rpy="0 0 0"/>
+    </joint>
+    <link name="${prefix}camera_mount"/>
+
+    <!-- ROS camera convention (X forward, along the tool). Hand-eye calibration replaces this. -->
+    <joint name="${prefix}camera_joint" type="fixed">
+      <parent link="${prefix}camera_mount"/>
+      <child link="${prefix}camera_link"/>
+      <origin xyz="0 0 0.0125" rpy="0 ${-pi/2} 0"/>
+    </joint>
+    <link name="${prefix}camera_link"/>
+
+  </xacro:macro>
+</robot>
