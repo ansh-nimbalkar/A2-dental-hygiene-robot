@@ -19,6 +19,9 @@ dental_workcell:
       - "tabletop"
       - "jaw_model"
       - "tool_rack"
+      - "rear_safety_plane"
+      - "right_safety_plane"
+      - "ceiling"
 
     objects:
 
@@ -46,7 +49,7 @@ dental_workcell:
         enabled: true
         geometry_type: "mesh"
 
-        mesh_resource: "package://dental_description/meshes/Jaw_model.stl"
+        mesh_resource: "package://dental_description/meshes/Jaw_model_v8.stl"
 
         # Convert CAD millimetres to ROS metres.
         mesh_scale: [0.001, 0.001, 0.001]
@@ -55,6 +58,39 @@ dental_workcell:
         # The mesh origin is at the bottom centre of the jaw.
         position_m: [0.55, 0.0, -0.05]
 
+        orientation_xyzw: [0.0, 0.0, 0.0, 1.0]
+
+      # --------------------------------------------------
+      # Provisional safety boundaries (simulation only)
+      # --------------------------------------------------
+      # Use the MoveIt tips' thin-box approach and axis convention:
+      # rear = -Y, right = -X in base_link. This convention and all
+      # dimensions below must be measured before modelling the lab cell.
+      # The tabletop spans X=[-0.20, 1.00], Y=[-0.40, 0.40].
+      # Wall inner faces coincide with its negative edges; both walls
+      # span Z=[-0.11, 1.49]. Their thickness extends away from the table.
+      # Keep disabled objects in object_ids so the node can remove them.
+      rear_safety_plane:
+        enabled: true
+        geometry_type: "box"
+        dimensions_m: [1.24, 0.04, 1.60]
+        position_m: [0.38, -0.42, 0.69]
+        orientation_xyzw: [0.0, 0.0, 0.0, 1.0]
+
+      right_safety_plane:
+        enabled: true
+        geometry_type: "box"
+        dimensions_m: [0.04, 0.84, 1.60]
+        position_m: [-0.22, -0.02, 0.69]
+        orientation_xyzw: [0.0, 0.0, 0.0, 1.0]
+
+      # Optional extra boundary; the course requires table, rear and right.
+      # Its lower face meets the wall tops at Z=1.49 m when enabled.
+      ceiling:
+        enabled: false
+        geometry_type: "box"
+        dimensions_m: [1.24, 0.84, 0.04]
+        position_m: [0.38, -0.02, 1.51]
         orientation_xyzw: [0.0, 0.0, 0.0, 1.0]
 
       # --------------------------------------------------
