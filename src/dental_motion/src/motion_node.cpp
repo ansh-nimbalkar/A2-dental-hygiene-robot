@@ -1,19 +1,22 @@
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <exception>
 #include <future>
 #include <memory>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "moveit_msgs/msg/display_trajectory.hpp"
+#include "moveit_msgs/srv/get_position_ik.hpp"
+#include "moveit_msgs/srv/get_planning_scene.hpp"
 
 #include "controller_manager_msgs/srv/list_hardware_components.hpp"
 #include "controller_manager_msgs/srv/list_controllers.hpp"
-#include "moveit/planning_scene_interface/planning_scene_interface.h"
 
 #include "moveit/robot_state/conversions.h"
 #include "moveit/robot_trajectory/robot_trajectory.h"
@@ -97,9 +100,6 @@ class MotionNode : public rclcpp::Node {
     if (!has_parameter("planning_group")) {
       declare_parameter<std::string>("planning_group", "ur_manipulator");
     }
-    if (!has_parameter("robot_base_frame")) {
-      declare_parameter<std::string>("robot_base_frame", "base_link");
-    }
     if (!has_parameter("target_link")) {
       declare_parameter<std::string>("target_link", "tool0");
     }
@@ -116,7 +116,7 @@ class MotionNode : public rclcpp::Node {
     }
     if (!has_parameter("planner_id")) {
       declare_parameter<std::string>(
-          "planner_id", "TRRTkConfigDefault");
+          "planner_id", "RRTConnectkConfigDefault");
     }
     if (!has_parameter("planning_mode")) {
       declare_parameter<std::string>("planning_mode", "ompl");
@@ -250,6 +250,142 @@ class MotionNode : public rclcpp::Node {
     goal_handle->publish_feedback(feedback);
   }
 
+  bool set_seeded_joint_target(
+      const geometry_msgs::msg::PoseStamped &target, std::string &reason) {
+    const auto state = move_group_->getCurrentState(2.0);
+    if (!state) {
+      reason = "Current robot state unavailable for IK";
+      return false;
+    }
+    // Use the same snapshot for the IK seed and the planning start state.
+    // Resolve workcell/tooth frames in MoveIt's scene, and require an exact,
+    // collision-free IK solution before fixing the joint-space endpoint.
+    move_group_->setStartState(*state);
+    using IK = moveit_msgs::srv::GetPositionIK;
+    auto client = create_client<IK>("/compute_ik");
+    if (!client->wait_for_service(std::chrono::seconds(2))) {
+      reason = "MoveIt IK service unavailable";
+      return false;
+    }
+    auto request = std::make_shared<IK::Request>();
+    auto &ik = request->ik_request;
+    ik.group_name = planning_group_;
+    ik.ik_link_name = target_link_;
+    ik.pose_stamped = target;
+    ik.avoid_collisions = true;
+    // This Humble IK service reads timeout.sec; fractional seconds are ignored.
+    ik.timeout.sec = 1;
+    const auto *group = state->getJointModelGroup(planning_group_);
+    std::vector<double> start_positions;
+    state->copyJointGroupPositions(group, start_positions);
+    std::vector<double> best_positions;
+    double best_cost = std::numeric_limits<double>::infinity();
+    // Prefer solutions within 1.75 rad (~100 degrees) of every start joint.
+    // This is an IK search preference, not a trajectory or execution limit.
+    // Search the full joint limits only if the nearby search finds no solution.
+    for (const bool prefer_nearby : {true, false}) {
+      ik.constraints.joint_constraints.clear();
+      if (prefer_nearby) {
+        for (std::size_t i = 0; i < start_positions.size(); ++i) {
+          moveit_msgs::msg::JointConstraint constraint;
+          constraint.joint_name = group->getVariableNames()[i];
+          constraint.position = start_positions[i];
+          constraint.tolerance_above = 1.75;
+          constraint.tolerance_below = 1.75;
+          constraint.weight = 1.0;
+          ik.constraints.joint_constraints.push_back(constraint);
+        }
+      }
+      // The fake driver's straight-elbow initial pose is singular. Small seed
+      // perturbations expose nearby branches without changing the actual start.
+      for (const double offset : {0.0, 0.05, -0.05}) {
+        moveit::core::RobotState seed(*state);
+        auto seed_positions = start_positions;
+        for (auto &position : seed_positions) {
+          position += offset;
+        }
+        seed.setJointGroupPositions(group, seed_positions);
+        seed.enforceBounds(group);
+        moveit::core::robotStateToRobotStateMsg(seed, ik.robot_state);
+        auto future = client->async_send_request(request);
+        if (future.wait_for(std::chrono::seconds(3)) != std::future_status::ready) {
+          client->remove_pending_request(future);
+          reason = "MoveIt IK query timed out";
+          return false;
+        }
+        const auto response = future.get();
+        if (response->error_code.val != moveit_msgs::msg::MoveItErrorCodes::SUCCESS) {
+          reason = "MoveIt IK failed (code " +
+                   std::to_string(response->error_code.val) + ")";
+          if (response->error_code.val != moveit_msgs::msg::MoveItErrorCodes::NO_IK_SOLUTION) {
+            return false;
+          }
+          continue;
+        }
+        moveit::core::RobotState candidate(*state);
+        moveit::core::robotStateMsgToRobotState(response->solution, candidate);
+        if (!candidate.satisfiesBounds(group)) {
+          continue;
+        }
+        std::vector<double> positions;
+        candidate.copyJointGroupPositions(group, positions);
+        const auto &variables = group->getVariableNames();
+        constexpr double full_turn = 2.0 * 3.141592653589793;
+        for (std::size_t i = 0; i < positions.size(); ++i) {
+          const auto *joint = state->getRobotModel()->getJointOfVariable(variables[i]);
+          if (joint->getType() != moveit::core::JointModel::REVOLUTE) {
+            continue;
+          }
+          const auto &bounds = joint->getVariableBounds(variables[i]);
+          double nearest = start_positions[i] +
+                           std::remainder(positions[i] - start_positions[i], full_turn);
+          if (bounds.position_bounded_) {
+            if (nearest < bounds.min_position_) {
+              nearest += full_turn;
+            } else if (nearest > bounds.max_position_) {
+              nearest -= full_turn;
+            }
+          }
+          if (!bounds.position_bounded_ ||
+              (nearest >= bounds.min_position_ && nearest <= bounds.max_position_)) {
+            positions[i] = nearest;
+          }
+        }
+        // Equivalent revolute-joint goals have identical geometry. Choose their
+        // closest in-bounds representation BEFORE planning; never wrap a planned
+        // trajectory or the raw-angle execution guard to disguise a revolution.
+        candidate.setJointGroupPositions(group, positions);
+        if (!candidate.satisfiesBounds(group)) {
+          continue;
+        }
+        double cost = 0.0;
+        for (std::size_t i = 0; i < positions.size(); ++i) {
+          // Score raw angles: a full revolution must remain expensive.
+          const double delta = positions[i] - start_positions[i];
+          cost += delta * delta;
+        }
+        if (cost < best_cost) {
+          best_cost = cost;
+          best_positions = std::move(positions);
+        }
+      }
+      if (!best_positions.empty()) {
+        break;
+      }
+    }
+    if (best_positions.empty()) {
+      if (reason.empty()) {
+        reason = "No valid IK joint target";
+      }
+      return false;
+    }
+    if (!move_group_->setJointValueTarget(best_positions)) {
+      reason = "MoveIt rejected the IK joint target";
+      return false;
+    }
+    return true;
+  }
+
   bool execution_ready(std::string &reason) {
     using HardwareService =
         controller_manager_msgs::srv::ListHardwareComponents;
@@ -369,22 +505,32 @@ class MotionNode : public rclcpp::Node {
       return false;
     }
 
-    // Simulation uses our configured collision workcell.
-    // Real commissioning will initially use a manually verified
-    // clear workspace. The physical planning scene comes later.
-    if (fake) {
-      moveit::planning_interface::PlanningSceneInterface scene;
-
-      const std::vector<std::string> required_objects{
-          "tabletop", "jaw_model", "tool_rack"};
-
-      const auto objects = scene.getObjects(required_objects);
-
-      for (const auto &id : required_objects) {
-        if (objects.find(id) == objects.end()) {
-          reason = "Required simulation object missing: " + id;
-          return false;
-        }
+    // Both modes require the integrated workcell, including safety boundaries.
+    // Bound the reply wait just as the workcell loader does at startup.
+    using Scene = moveit_msgs::srv::GetPlanningScene;
+    auto scene_client = create_client<Scene>("/get_planning_scene");
+    if (!scene_client->wait_for_service(std::chrono::seconds(2))) {
+      reason = "Planning scene service unavailable";
+      return false;
+    }
+    auto scene_request = std::make_shared<Scene::Request>();
+    scene_request->components.components =
+        moveit_msgs::msg::PlanningSceneComponents::WORLD_OBJECT_NAMES;
+    auto scene_future = scene_client->async_send_request(scene_request);
+    if (scene_future.wait_for(std::chrono::seconds(3)) != std::future_status::ready) {
+      scene_client->remove_pending_request(scene_future);
+      reason = "Planning scene query timed out";
+      return false;
+    }
+    const auto scene_response = scene_future.get();
+    for (const auto &required : {"tabletop", "jaw_model", "tool_rack",
+                                  "rear_safety_plane", "right_safety_plane"}) {
+      const auto &objects = scene_response->scene.world.collision_objects;
+      if (std::none_of(objects.begin(), objects.end(), [&](const auto &object) {
+            return object.id == required;
+          })) {
+        reason = std::string("Required workcell object missing: ") + required;
+        return false;
       }
     }
 
@@ -476,9 +622,7 @@ class MotionNode : public rclcpp::Node {
             planner_id.c_str());
 
         move_group_->setStartStateToCurrentState();
-        if (!move_group_->setPoseTarget(target, target_link_)) {
-          planning_error = "MoveIt could not set the pose target";
-        } else {
+        if (set_seeded_joint_target(target, planning_error)) {
           planning_success =
               (move_group_->plan(plan) ==
                moveit::core::MoveItErrorCode::SUCCESS);

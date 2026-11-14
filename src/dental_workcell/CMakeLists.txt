@@ -6,7 +6,6 @@ find_package(rclcpp REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(shape_msgs REQUIRED)
 find_package(moveit_msgs REQUIRED)
-find_package(moveit_ros_planning_interface REQUIRED)
 find_package(geometric_shapes REQUIRED)
 find_package(tf2_ros REQUIRED)
 
@@ -21,7 +20,8 @@ ament_target_dependencies(workcell_node
   geometry_msgs
   shape_msgs
   moveit_msgs
-  moveit_ros_planning_interface
+  geometric_shapes
+  tf2_ros
 )
 
 install(

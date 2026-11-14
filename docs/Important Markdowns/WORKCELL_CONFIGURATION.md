@@ -1,147 +1,244 @@
-# Simulation workcell and locked end-effector model
+# Integrated UR5e workflow
 
-`src/dental_description/config/workcell.sim.yaml` remains a provisional,
-uncalibrated `base_link` configuration. The workcell node supports only this
-simulation profile. The UR5e driver, MoveIt, workcell node and supervisor still
-have separate startup responsibilities.
+The current milestone is supervisor-mediated pose planning with the attached
+locked end effector and configured workcell. Perception, target selection,
+cleaning cycles and tool actuation remain separate, incomplete modules.
 
-## Safety boundaries
+## Maintained launch files
 
-The rear and right boundaries use thin collision boxes, following the approach
-in *MoveIt! Tips and Tricks*. Their coordinates come from the existing
-simulation tabletop, rather than the guide's UR10e example. The user selected
-the guide's provisional axis convention: rear is -Y and right is -X in
-`base_link`. These labels/axes are not measurements of the physical lab cell.
+All supported launch files live in `src/dental_bringup/launch/`:
 
-| Object ID | Enabled | Dimensions XYZ (m) | Centre XYZ in base_link (m) |
-| --- | --- | --- | --- |
-| `tabletop` | yes | 1.20, 0.80, 0.06 | 0.40, 0.00, -0.08 |
-| `rear_safety_plane` | yes | 1.24, 0.04, 1.60 | 0.38, -0.42, 0.69 |
-| `right_safety_plane` | yes | 0.04, 0.84, 1.60 | -0.22, -0.02, 0.69 |
-| `ceiling` | no | 1.24, 0.84, 0.04 | 0.38, -0.02, 1.51 |
+| File | Purpose |
+| --- | --- |
+| `fake_workflow.launch.py` | Public entry point for mock hardware |
+| `real_workflow.launch.py` | Public entry point for the physical UR5e |
+| `workflow.launch.py` | Shared model generation, driver, supervisor and workcell startup |
+| `moveit.launch.py` | Shared MoveIt, RViz and motion-node configuration |
 
-The tabletop spans X=[-0.20, 1.00], Y=[-0.40, 0.40], Z=[-0.11, -0.05].
-The walls' inner faces meet its negative X/Y edges, with wall thickness outside
-the table area. The walls extend up to Z=1.49 m. The optional ceiling's lower
-face is at that height. The course's three required planes are table, rear and
-right; the ceiling is an extra configurable object.
+The workflow renders one UR5e/end-effector model into a temporary directory.
+The driver/state publisher, MoveIt and motion node read the same file and receive
+identical robot descriptions. The temporary model is removed on shutdown. If
+the workcell process exits, the workflow shuts down. Configuration loads once
+at startup; restart after changing geometry. Run only one workflow per domain.
 
-Each object has an independent `enabled` flag, pose and dimensions. Keep its ID
-in `object_ids` when disabling it: the node removes disabled registered objects
-from an existing scene. It cannot remove an old ID that has been dropped from
-the registry. Configuration is read at startup; restart the workcell node after
-changing YAML. Avoid running two workcell publishers concurrently.
+The retired `scripts/launch` files and generic `nodes.launch.py` are removed.
+Servo, warehouse-database configuration and historical pose-goal comparison
+code are not part of this pose workflow. The CAD mesh exporter remains useful
+for maintaining collision geometry; it is not a preview/test launcher.
 
-These finite boxes model obstacles for MoveIt collision checking. Their extent,
-start-state clearance and trajectory behaviour still require fake validation.
-Node startup checks IDs/presence, rather than comparing returned geometry.
+## Build and fake workflow
 
-## Jaw v8
+```bash
+source scripts/source_ros.sh --underlays-only
+colcon build --symlink-install --packages-up-to dental_bringup
+source install/local_setup.bash
+ros2 launch dental_bringup fake_workflow.launch.py \
+  mount_parent:=tool0 mount_xyz:="0 0 0.028" \
+  mount_rpy:="3.141592653589793 0 0"
+```
 
-The `jaw_model` object now uses the packaged `meshes/Jaw_model_v8.stl`, copied
-unchanged from `docs/Jaw_model_v8.stl`. Its CAD coordinates are millimetres and
-the configured scale remains 0.001. Its bounds are approximately
-188 x 231.703 x 26 mm; the local bottom is Z=0.
+This uses the previously agreed **simulation-only** mounting assumption:
+`flange -> 5 mm camera plate -> 23 mm housing -> integrated male dovetail ->
+dental assembly`. The body extends along tool0 +Z. Seating depth and clocking
+are assumptions; the 28 mm transform is not physical calibration. Camera and
+receiver collision meshes are not included in the current assembly model.
 
-The object ID, `dental_model` TF, pose and orientation are preserved. The model
-therefore rests on the existing simulated tabletop at Z=-0.05 m. The unused
-previous jaw mesh has been removed; its historical version is available in Git.
-Existing target coordinates must be rechecked against the larger model.
+The default is localhost ROS domain 87. Set `ros_domain_id` to another unused
+domain when necessary. In every client terminal:
 
-## End-effector CAD recovery
+```bash
+source scripts/source_ros.sh
+export ROS_DOMAIN_ID=87 ROS_LOCALHOST_ONLY=1
+```
 
-The two renamed files in `docs/` contained only CRLF when inspected. Their full
-contents were recovered from commit `c92ffba` and written under the intended
-current filenames using normal file copies. Git history, index and refs were
-not modified:
+Add a TF display in RViz to show tooth axes/names. Keep fixed frame `world`,
+planning-scene topic `/monitored_planning_scene`, and Scene Geometry enabled.
+Wait for `Workcell synchronised: 5 enabled, 1 disabled, frame=base_link`.
+A frame-navigation check places **tool0** 500 mm above a crown, pointing +Z
+towards it; this is not a contact/cleaning pose:
 
-| Current file | Original path in c92ffba | Bytes |
-| --- | --- | ---: |
-| `docs/End_effector_CAD_model.step` | `docs/EE_v7_assembly_LOCK_with_tool.step` | 4,304,024 |
-| `docs/end_effector_parts_for_printing.stl` | `docs/HUB_1_EndEffector_parts.stl` | 3,144,484 |
+```bash
+ros2 action send_goal /dental/supervisor/move_to_pose dental_interfaces/action/MoveToPose \
+  "{target_pose: {header: {frame_id: tooth_05}, pose: {position: {x: 0.0, y: 0.0, z: 0.5}, orientation: {x: 1.0, y: 0.0, z: 0.0, w: 0.0}}}, execute: false}" \
+  --feedback
+ros2 run tf2_ros tf2_echo base_link tooth_05
+```
 
-The STEP is the EE_v7 assembly in its locked pose, with 12 named solids:
-lid, frame, cup, face_plate, servo, cable_px, cable_nx, horn, coupler, shim, key
-and tool. The printing STL is not used as an assembled collision model.
+Execution defaults to false at the supervisor, motion node **and MoveIt**, so
+RViz's execute action is disabled too. `allow_fake_execution:=true` enables
+execution on verified `mock_components/GenericSystem` hardware through
+`joint_trajectory_controller`. Plan-only requests do not update current joints.
 
-## End-effector URDF and frames
+## Physical UR5e entry point
 
-`urdf/dental_end_effector.urdf.xacro` provides a rigid assembly macro. Its root
-`dental_ee_cad_origin` contains visual and collision geometry for all 12 solids.
-The solids stay in their original assembled CAD coordinates, scaled from mm
-to m. They belong to one rigid collision link; touching internal components
-do not become separate self-collision pairs.
+The real workflow requires the actual robot IP, calibration extracted from
+that robot, a measured parent-to-assembly transform and a separate measured
+workcell file. The existing `calibration/ur5e_kinematics.yaml` contains a UR
+calibration hash; its match to the connected arm must be confirmed in the lab.
+No measured real workcell or mounting transform is supplied by this milestone.
 
-Twelve fixed children, named `dental_ee_<part>_cad_frame`, mark each solid's CAD
-bounding-box centre. Their axes are parallel to the CAD origin. These are
-geometry reference frames, not measured servo axes, a flange mounting frame,
-or a brush TCP. Servo motion, inertia and contact dynamics are not modelled.
+The following placeholders must be replaced with measured values and paths;
+the command is for onsite use, not an automated test:
 
-The standalone preview launch, RViz configuration and preview Xacro were removed
-after visual verification in RViz was reported by the user. Keep the reusable
-assembly macro and meshes for integration into the complete robot model.
+```bash
+ros2 launch dental_bringup real_workflow.launch.py \
+  robot_ip:=ROBOT_IPV4 \
+  kinematics_params_file:=/absolute/path/to/matching_ur5e_kinematics.yaml \
+  workcell_config:=/absolute/path/to/measured_workcell.yaml \
+  mount_parent:=tool0 mount_xyz:="X Y Z" mount_rpy:="ROLL PITCH YAW" \
+  allow_real_execution:=false
+```
 
-For later UR5e integration, `mounted_dental_end_effector` requires explicit
-`parent`, `prefix`, `mount_xyz` and `mount_rpy` arguments. Use the installed UR
-description's `flange` attachment frame and a verified flange-to-CAD transform.
-Add a separately verified TCP transform before making it a motion target.
-The current fake/real launches and `tool0` target remain unchanged. Adding the
-model to the complete robot description, consistently across state publishing
-and MoveIt, is a separate integration step. An end effector must move with the
-robot; it is not added as a stationary workcell obstacle.
+The real workcell uses the same `dental_workcell.ros__parameters` schema as the
+simulation YAML, but must have `profile: real`, `calibrated: true`,
+`reference_frame: base_link`, measured object placements and enabled table,
+jaw, rack, rear and right boundaries. Merely changing the profile labels does
+not calibrate the geometry. Both the launcher and C++ loader reject profile/mode
+mismatches. Do not reuse the simulation placements on the physical robot.
 
-## Re-exporting the assembly
+The real model selects `ur_robot_driver/URPositionHardwareInterface`, includes
+the calibration hash, external-control script and RTDE recipes, and selects
+only `scaled_joint_trajectory_controller` in MoveIt. Dashboard autostart,
+headless mode and tool communication are disabled. With the default execution
+flag, MoveIt execution is disabled and the real motion controller stays inactive.
+After onsite model/scene checks, relaunching with `allow_real_execution:=true`
+enables the application/MoveIt gates and activates the scaled controller.
+The pendant must have the External Control program configured and running.
 
-The runtime uses packaged STL files and requires no CAD conversion library.
-The optional export tool `scripts/cad/export_end_effector_meshes.py` uses Gmsh
-4.14.1 and NumPy. Run it only in an environment containing those export tools:
+The scaled controller follows the pendant's speed scaling. MoveIt's execution
+**duration** monitoring is disabled for that controller as recommended by the
+[UR MoveIt configuration documentation](https://docs.universal-robots.com/Universal_Robots_ROS2_Documentation/doc/ur_robot_driver/ur_moveit_config/doc/index.html).
+See also the [driver startup instructions](https://docs.universal-robots.com/Universal_Robots_ROS2_Documentation/doc/ur_robot_driver/ur_robot_driver/doc/usage/startup.html)
+for calibration and controller checks.
+
+Offline configuration and mock tests cannot establish successful physical
+execution. The adapter collision geometry, actual mounting/TCP calibration and
+supervised attached-arm execution still require lab validation.
+
+## Simulation geometry and tooth frames
+
+`src/dental_description/config/workcell.sim.yaml` is explicitly uncalibrated.
+The tabletop top is `base_link` Z=0; its 60 mm thickness puts its centre at
+Z=-0.03 m. Jaw and rack bottoms both sit at Z=0. Rear=-Y and right=-X follow the
+provisional convention selected from *MoveIt! Tips and Tricks*.
+
+| Object | Dimensions XYZ (m) | Centre XYZ (m) |
+| --- | --- | --- |
+| tabletop | 1.20, 0.80, 0.06 | 0.40, 0.00, -0.03 |
+| rear_safety_plane | 1.24, 0.04, 1.60 | 0.38, -0.42, 0.74 |
+| right_safety_plane | 0.04, 0.84, 1.60 | -0.22, -0.02, 0.74 |
+| ceiling (disabled) | 1.24, 0.84, 0.04 | 0.38, -0.02, 1.56 |
+
+The tabletop spans X=[-0.20,1.00], Y=[-0.40,0.40], Z=[-0.06,0.00]. Wall
+inner faces meet its negative edges and extend to Z=1.54 m. Objects have stable
+IDs, independent enable flags and configurable poses/dimensions. Keep disabled
+IDs in `object_ids` so the loader can remove stale objects. Unmanaged objects
+are preserved. Get/ApplyPlanningScene replies have bounded waits and retries.
+
+The jaw uses the unchanged v8 STL, scaled from millimetres by 0.001. Bounds are
+188 x 231.703 x 26 mm, with local bottom Z=0. `dental_model` is placed at
+(0.55,0,0) m; the rack at (0.35,-0.23,0) m. The STEP is one fused solid with
+ten modeled teeth, each with a 6 x 6 mm planar crown at local Z=26 mm.
+
+`tooth_01` through `tooth_10` are children of `dental_model`, at crown centres.
++Z points outward; +X follows the CAD face tangent. IDs run from negative to
+positive CAD X and are not anatomical/FDI numbers. These are CAD landmarks,
+not calibrated brush contact poses. Positions below are local to the jaw:
+
+| Frame | CAD X (mm) | CAD Y (mm) | CAD Z (mm) | Yaw (degrees) |
+| --- | ---: | ---: | ---: | ---: |
+| `tooth_01` | -57.5718 | -12.6233 | 26.0 | 50.8625 |
+| `tooth_02` | -47.6470 | -1.8653 | 26.0 | 43.3072 |
+| `tooth_03` | -35.9300 | 7.3446 | 26.0 | 32.4153 |
+| `tooth_04` | -22.2168 | 13.8526 | 26.0 | 17.9504 |
+| `tooth_05` | -7.3308 | 16.6422 | 26.0 | 3.9287 |
+| `tooth_06` | 7.3308 | 16.6422 | 26.0 | -3.9287 |
+| `tooth_07` | 22.2168 | 13.8526 | 26.0 | -17.9504 |
+| `tooth_08` | 35.9300 | 7.3446 | 26.0 | -32.4153 |
+| `tooth_09` | 47.6470 | -1.8653 | 26.0 | -43.3072 |
+| `tooth_10` | 57.5718 | -12.6233 | 26.0 | -50.8625 |
+
+Optional per-object `frame_ids` / `frames` YAML entries are relative to its
+`tf_frame`, independently of mesh scale. Duplicate/root-cycle/invalid poses
+fail before scene changes. Enabled frames publish at 10 Hz after scene
+verification; disabling the jaw stops its landmark publication. Expect twelve
+workcell transforms: jaw, rack and ten teeth.
+
+## End-effector geometry maintenance
+
+`urdf/ur5e_dental.urdf.xacro` composes the UR5e and the locked EE_v7 assembly.
+The assembly has twelve named visual/collision solids in one rigid collision
+link. Fixed part-centre frames are CAD references, not servo axes or measured
+TCPs. The STEP source and export settings are recorded in
+`meshes/end_effector_v7/manifest.json`.
+
+To regenerate packaged meshes after a reviewed CAD change, use an environment
+with Gmsh 4.14.1 and NumPy and run:
 
 ```bash
 python3 scripts/cad/export_end_effector_meshes.py
 ```
 
-It preserves millimetre CAD coordinates, checks the expected solid names, and
-compares each exported mesh's signed volume with its STEP solid before writing.
-`meshes/end_effector_v7/manifest.json` records source SHA256, tessellation
-settings, bounds, frame centres and volume errors. If the STEP changes, review
-the URDF frame origins as well as re-exporting meshes.
+The runtime does not require those export tools. Recheck part frames, mount
+transform and collision geometry when CAD changes. The printing STL is not
+an assembled collision model; no preview launch/RViz files are maintained.
 
-## Verification and remaining fake checks
+## Planning and execution behaviour
 
-Static checks validate YAML arrays/quaternions, mesh contents/scale, table-edge
-alignment, preserved TF names, Xacro expansion, the URDF tree and mesh resources.
-These checks do not establish a collision-free robot start state or successful
-MoveIt trajectories.
+Both modes use RRTConnect and a collision-free IK joint goal seeded from the
+same current-state snapshot used for planning. The IK search first prefers
+endpoints within 1.75 rad of every starting joint, then searches full joint
+limits only if no nearby solution is found. Three nearby seeds handle the fake
+startup singularity; candidates are ranked by squared raw joint change.
+Equivalent revolute-joint goals are expressed near current angles within actual
+joint limits before planning. Returned trajectories and guards are never
+wrapped. This improves endpoint locality without guaranteeing shortest paths
+or straight TCP motion. The old pose-goal comparison mode has been removed.
 
-Verified on 14 November 2026:
+Execution preflight checks permission, active hardware plugin, active expected
+controller and all five required scene object IDs in both modes, using bounded
+service waits. Fake planning uses 10% velocity/acceleration scaling; real mode
+uses 5% and retains the 0.35 rad (~20 degree) raw per-joint excursion guard.
+That guard applies to supervisor/motion requests, including plan-only requests;
+RViz goals go directly to MoveIt and do not pass through the dental supervisor's
+guard. Cartesian planning remains a separate mode with collision checking,
+2 mm interpolation, full-path acceptance and 3% timing scales.
 
-- `dental_description` builds and installs successfully with colcon.
-- The native ROS YAML parser accepts the configuration.
-- Xacro expansion and `check_urdf` passed for the then-installed standalone model;
-  it has 13 links and 12 fixed joints, with all 12 visual/collision resources
-  present in the installed package.
-- All 12 exported meshes load with Assimp. The maximum signed-volume error
-  against the STEP solids is approximately 0.445%; the source hash matches.
-- The mounting macro preserves an explicit non-zero transform and rejects a
-  missing mounting transform. The former preview launch's `--show-args`
-  check passed without starting nodes.
+## Verification and remaining work
 
-No ROS nodes, RViz GUI, robot controllers or motion goals were started during
-those automated checks. The user subsequently reported visual verification in
-RViz. Fake MoveIt validation with the assembled UR5e is still pending the
-mounting STEP files and the resulting flange-to-CAD transform.
+The cleanup milestone passed these checks (15 November 2026):
 
-Before accepting the new workcell in fake mode:
+- Build of description, workcell, motion, supervisor and bringup packages.
+- Full fake workflow: identical attached robot descriptions, active mock
+  hardware/controller, five correct scene objects, twelve workcell TFs and a
+  collision-free initial state. All ten 500 mm tooth hover goals planned through
+  the supervisor; all 716 returned waypoints were independently collision-checked.
+  FK endpoint errors were below 0.080 mm and 0.000207 rad. Invalid targets/modes,
+  unreachable poses and disabled execution were rejected; recovery succeeded.
+- The default MoveIt execute action was blocked as well as the supervisor gate.
+  With mock execution enabled, two small supervised movements completed and
+  joint-state movement was observed. Removing a required boundary blocked
+  execution; restoring it allowed execution again.
+- A real-mode motion node on the verified mock stack rejected an excessive
+  joint excursion and refused execution because the hardware plugin was mock.
+- Offline expansion checked fake/real configurations with execution both off
+  and on, controller selection, identical models, real calibration hash and
+  driver resource paths. Invalid mounts, absent calibration and use of the
+  simulation workcell in real mode failed before nodes started.
+- The C++ real-profile loader applied a synthetic real profile to a mock scene
+  service, published twelve frames, and rejected mismatched mode, uncalibrated
+  real data and a disabled required boundary. This validates profile handling,
+  not physical calibration.
 
-1. Use one fake driver/MoveIt pair and one workcell node with this YAML.
-2. Inspect `/get_planning_scene`: five enabled IDs should exist; `ceiling`
-   should be absent. Compare primitive dimensions, frames, poses and jaw mesh.
-3. Inspect the full robot start state for collision against both walls and jaw v8.
-4. Recheck representative plan-only goals and a deliberately obstructed target.
-5. Preserve the known Cartesian failure as a baseline; geometry changes can
-   change planning outcomes, and must not be used to conceal a motion failure.
-6. Verify disabling/re-enabling a boundary across workcell-node restarts while
-   MoveIt stays running, so stale-object removal is exercised.
+Temporary test scripts/results remain outside the repository under
+`/tmp/dental-milestone/`. Earlier CAD checks matched every tooth frame to its
+actual 6 x 6 mm crown face in the runtime STL. Physical execution of the current
+attached model remains unverified.
 
-Physical measurements, mounting/TCP calibration, complete robot integration and
-supervised hardware validation remain outstanding.
+Known limits remain: a 350 mm hover with the historical quaternion produced
+awkward IK branches/OMPL failures, while 500 mm hover goals validate frame
+navigation only. Earlier Cartesian paths completed only 14.222% or 0% and were
+correctly rejected. Neither issue is resolved by the successful OMPL hover
+checks. Staged approaches, brush TCP/contact orientation, receiver/camera
+collision meshes, perception, tool actuation and treatment cycles remain work
+for subsequent increments.

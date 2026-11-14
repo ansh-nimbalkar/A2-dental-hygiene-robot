@@ -35,8 +35,8 @@ dental_workcell:
         # X, Y, Z dimensions
         dimensions_m: [1.20, 0.80, 0.06]
 
-        # Centre position relative to base_link
-        position_m: [0.40, 0.00, -0.08]
+        # Centre below the mounting datum: top face is base_link Z=0.
+        position_m: [0.40, 0.00, -0.03]
 
         # Quaternion: x, y, z, w
         orientation_xyzw: [0.0, 0.0, 0.0, 1.0]
@@ -56,9 +56,46 @@ dental_workcell:
 
         # Temporary simulation placement relative to base_link.
         # The mesh origin is at the bottom centre of the jaw.
-        position_m: [0.55, 0.0, -0.05]
+        position_m: [0.55, 0.0, 0.0]
 
         orientation_xyzw: [0.0, 0.0, 0.0, 1.0]
+
+        # CAD-derived crown centres, from Jaw_model_v8.step (ten teeth).
+        # Geometric order: negative CAD X to positive CAD X; not FDI numbers.
+        # +Z is the outward crown normal; +X follows the crown CAD tangent.
+        # These landmarks are not calibrated brush/TCP contact targets.
+        frame_ids: ["tooth_01", "tooth_02", "tooth_03", "tooth_04", "tooth_05", "tooth_06", "tooth_07", "tooth_08", "tooth_09", "tooth_10"]
+        frames:
+          tooth_01:
+            position_m: [-0.0575717651, -0.0126233317, 0.0260000000]
+            orientation_xyzw: [0.0000000000, 0.0000000000, 0.4294278391, 0.9031011743]
+          tooth_02:
+            position_m: [-0.0476469830, -0.0018652972, 0.0260000000]
+            orientation_xyzw: [0.0000000000, 0.0000000000, 0.3689945712, 0.9294315502]
+          tooth_03:
+            position_m: [-0.0359300007, 0.0073445988, 0.0260000000]
+            orientation_xyzw: [0.0000000000, 0.0000000000, 0.2791191092, 0.9602564881]
+          tooth_04:
+            position_m: [-0.0222168340, 0.0138526338, 0.0260000000]
+            orientation_xyzw: [0.0000000000, 0.0000000000, 0.1560068897, 0.9877559670]
+          tooth_05:
+            position_m: [-0.0073308244, 0.0166421550, 0.0260000000]
+            orientation_xyzw: [0.0000000000, 0.0000000000, 0.0342775319, 0.9994123527]
+          tooth_06:
+            position_m: [0.0073308244, 0.0166421550, 0.0260000000]
+            orientation_xyzw: [0.0000000000, 0.0000000000, -0.0342775319, 0.9994123527]
+          tooth_07:
+            position_m: [0.0222168340, 0.0138526338, 0.0260000000]
+            orientation_xyzw: [0.0000000000, 0.0000000000, -0.1560068897, 0.9877559670]
+          tooth_08:
+            position_m: [0.0359300007, 0.0073445988, 0.0260000000]
+            orientation_xyzw: [0.0000000000, 0.0000000000, -0.2791191092, 0.9602564881]
+          tooth_09:
+            position_m: [0.0476469830, -0.0018652972, 0.0260000000]
+            orientation_xyzw: [0.0000000000, 0.0000000000, -0.3689945712, 0.9294315502]
+          tooth_10:
+            position_m: [0.0575717651, -0.0126233317, 0.0260000000]
+            orientation_xyzw: [0.0000000000, 0.0000000000, -0.4294278391, 0.9031011743]
 
       # --------------------------------------------------
       # Provisional safety boundaries (simulation only)
@@ -68,29 +105,29 @@ dental_workcell:
       # dimensions below must be measured before modelling the lab cell.
       # The tabletop spans X=[-0.20, 1.00], Y=[-0.40, 0.40].
       # Wall inner faces coincide with its negative edges; both walls
-      # span Z=[-0.11, 1.49]. Their thickness extends away from the table.
+      # span Z=[-0.06, 1.54]. Their thickness extends away from the table.
       # Keep disabled objects in object_ids so the node can remove them.
       rear_safety_plane:
         enabled: true
         geometry_type: "box"
         dimensions_m: [1.24, 0.04, 1.60]
-        position_m: [0.38, -0.42, 0.69]
+        position_m: [0.38, -0.42, 0.74]
         orientation_xyzw: [0.0, 0.0, 0.0, 1.0]
 
       right_safety_plane:
         enabled: true
         geometry_type: "box"
         dimensions_m: [0.04, 0.84, 1.60]
-        position_m: [-0.22, -0.02, 0.69]
+        position_m: [-0.22, -0.02, 0.74]
         orientation_xyzw: [0.0, 0.0, 0.0, 1.0]
 
       # Optional extra boundary; the course requires table, rear and right.
-      # Its lower face meets the wall tops at Z=1.49 m when enabled.
+      # Its lower face meets the wall tops at Z=1.54 m when enabled.
       ceiling:
         enabled: false
         geometry_type: "box"
         dimensions_m: [1.24, 0.84, 0.04]
-        position_m: [0.38, -0.02, 1.51]
+        position_m: [0.38, -0.02, 1.56]
         orientation_xyzw: [0.0, 0.0, 0.0, 1.0]
 
       # --------------------------------------------------
@@ -108,6 +145,6 @@ dental_workcell:
 
         # Temporary simulation placement relative to base_link.
         # The mesh origin is at the bottom centre of the rack.
-        position_m: [0.35, -0.23, -0.05]
+        position_m: [0.35, -0.23, 0.0]
 
         orientation_xyzw: [0.0, 0.0, 0.0, 1.0]

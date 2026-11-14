@@ -18,9 +18,9 @@
 #include "shape_msgs/msg/mesh.hpp"
 
 #include "geometry_msgs/msg/pose.hpp"
-#include "moveit/planning_scene_interface/planning_scene_interface.h"
 #include "moveit_msgs/msg/collision_object.hpp"
 #include "moveit_msgs/srv/apply_planning_scene.hpp"
+#include "moveit_msgs/srv/get_planning_scene.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "shape_msgs/msg/solid_primitive.hpp"
 
@@ -28,6 +28,9 @@ using namespace std::chrono_literals;
 
 class WorkcellNode : public rclcpp::Node {
  public:
+  using GetScene = moveit_msgs::srv::GetPlanningScene;
+  using ApplyScene = moveit_msgs::srv::ApplyPlanningScene;
+
   WorkcellNode()
       : Node(
             "dental_workcell",
@@ -40,10 +43,11 @@ class WorkcellNode : public rclcpp::Node {
     const auto calibrated = get_parameter("calibrated").as_bool();
     const auto frame = get_parameter("reference_frame").as_string();
 
-    // Real-robot geometry is not yet calibrated.
-    if (profile != "simulation" || calibrated) {
+    const auto mode = get_parameter_or<std::string>("robot_mode", "fake");
+    if (!((mode == "fake" && profile == "simulation" && !calibrated) ||
+          (mode == "real" && profile == "real" && calibrated))) {
       throw std::runtime_error(
-          "Only uncalibrated simulation profiles are supported");
+          "Workcell profile/calibration must match robot_mode: " + mode);
     }
 
     if (frame.empty()) {
@@ -102,6 +106,12 @@ class WorkcellNode : public rclcpp::Node {
       // Both the collision geometry and TF use the same YAML pose.
       const auto child_frame =
           get_parameter_or<std::string>(prefix + "tf_frame", "");
+      const auto frame_ids = get_parameter_or<std::vector<std::string>>(
+          prefix + "frame_ids", std::vector<std::string>{});
+
+      if (child_frame.empty() && !frame_ids.empty()) {
+        throw std::runtime_error("Child frames require an object tf_frame: " + id);
+      }
 
       if (!child_frame.empty()) {
         // Avoid cycles and duplicate child-frame ownership.
@@ -124,24 +134,53 @@ class WorkcellNode : public rclcpp::Node {
         transform.transform.rotation = pose.orientation;
 
         configured_transforms.push_back(transform);
+
+        // Landmarks are relative to the object's CAD frame, so they follow
+        // its configured placement without duplicating world coordinates.
+        for (const auto &landmark : frame_ids) {
+          if (landmark.empty() || landmark == frame ||
+              !seen_tf_frames.insert(landmark).second) {
+            throw std::runtime_error(
+                "Invalid or duplicate workcell TF frame: " + landmark);
+          }
+          const auto landmark_pose =
+              read_pose(prefix + "frames." + landmark + ".", landmark);
+          geometry_msgs::msg::TransformStamped landmark_transform;
+          landmark_transform.header.frame_id = child_frame;
+          landmark_transform.child_frame_id = landmark;
+          landmark_transform.transform.translation.x = landmark_pose.position.x;
+          landmark_transform.transform.translation.y = landmark_pose.position.y;
+          landmark_transform.transform.translation.z = landmark_pose.position.z;
+          landmark_transform.transform.rotation = landmark_pose.orientation;
+          configured_transforms.push_back(landmark_transform);
+        }
       }
     }
 
-    // Ensure the MoveIt planning scene service is available.
-    auto client =
-        create_client<moveit_msgs::srv::ApplyPlanningScene>(
-            "/apply_planning_scene");
-
-    if (!client->wait_for_service(10s)) {
-      throw std::runtime_error(
-          "MoveIt planning scene service is unavailable");
+    if (mode == "real") {
+      for (const auto &required : {"tabletop", "jaw_model", "tool_rack",
+                                    "rear_safety_plane", "right_safety_plane"}) {
+        if (std::find(enabled_ids.begin(), enabled_ids.end(), required) == enabled_ids.end()) {
+          throw std::runtime_error(std::string("Required real workcell object disabled/missing: ") + required);
+        }
+      }
     }
 
-    moveit::planning_interface::PlanningSceneInterface scene;
+    // Keep scene RPCs on this node and bound every reply wait. A lost
+    // startup response must not leave the workcell silently blocked forever.
+    auto get_scene = create_client<GetScene>("/get_planning_scene");
+    auto apply_scene = create_client<ApplyScene>("/apply_planning_scene");
+    RCLCPP_INFO(get_logger(), "Waiting for MoveIt planning scene services");
+    if (!get_scene->wait_for_service(10s) ||
+        !apply_scene->wait_for_service(10s)) {
+      throw std::runtime_error(
+          "MoveIt planning scene services are unavailable");
+    }
 
     // Query the current scene before constructing removals.
-    // This avoids attempting to remove objects that do not exist.
-    const auto existing = scene.getObjects(object_ids);
+    // Only IDs are required here; avoid transferring full mesh geometry.
+    RCLCPP_INFO(get_logger(), "Reading existing collision object IDs");
+    const auto existing = registered_ids(get_scene);
 
     for (const auto &id : disabled_ids) {
       if (existing.find(id) == existing.end()) {
@@ -165,13 +204,20 @@ class WorkcellNode : public rclcpp::Node {
     }
 
     // Apply additions, replacements and removals in one request.
-    if (!changes.empty() && !scene.applyCollisionObjects(changes)) {
-      throw std::runtime_error(
-          "Failed to synchronise MoveIt collision objects");
+    if (!changes.empty()) {
+      auto request = std::make_shared<ApplyScene::Request>();
+      request->scene.is_diff = true;
+      request->scene.robot_state.is_diff = true;
+      request->scene.world.collision_objects = changes;
+      RCLCPP_INFO(get_logger(), "Applying %zu workcell object change(s)", changes.size());
+      if (!request_scene<ApplyScene>(apply_scene, request, "ApplyPlanningScene")->success) {
+        throw std::runtime_error("MoveIt rejected the workcell collision objects");
+      }
     }
 
     // Verify the resulting planning scene.
-    const auto registered = scene.getObjects(object_ids);
+    RCLCPP_INFO(get_logger(), "Verifying workcell collision object IDs");
+    const auto registered = registered_ids(get_scene);
 
     for (const auto &id : enabled_ids) {
       if (registered.find(id) == registered.end()) {
@@ -229,6 +275,47 @@ class WorkcellNode : public rclcpp::Node {
   }
 
  private:
+  template <typename Service>
+  typename Service::Response::SharedPtr request_scene(
+      const typename rclcpp::Client<Service>::SharedPtr &client,
+      const typename Service::Request::SharedPtr &request,
+      const std::string &operation) {
+    constexpr int attempts = 3;
+    for (int attempt = 1; attempt <= attempts && rclcpp::ok(); ++attempt) {
+      auto future = client->async_send_request(request);
+      const auto status = rclcpp::spin_until_future_complete(
+          shared_from_this(), future, 5s);
+      if (status == rclcpp::FutureReturnCode::SUCCESS) {
+        const auto response = future.get();
+        if (!response) {
+          throw std::runtime_error(operation + " returned no response");
+        }
+        return response;
+      }
+      client->remove_pending_request(future);
+      if (status == rclcpp::FutureReturnCode::INTERRUPTED) {
+        throw std::runtime_error(operation + " interrupted");
+      }
+      RCLCPP_WARN(
+          get_logger(), "%s reply timed out (attempt %d/%d)",
+          operation.c_str(), attempt, attempts);
+    }
+    throw std::runtime_error(operation + " failed after bounded retries");
+  }
+
+  std::unordered_set<std::string> registered_ids(
+      const rclcpp::Client<GetScene>::SharedPtr &client) {
+    auto request = std::make_shared<GetScene::Request>();
+    request->components.components = request->components.WORLD_OBJECT_NAMES;
+    const auto response = request_scene<GetScene>(
+        client, request, "GetPlanningScene");
+    std::unordered_set<std::string> ids;
+    for (const auto &object : response->scene.world.collision_objects) {
+      ids.insert(object.id);
+    }
+    return ids;
+  }
+
   std::vector<double> read_array(
       const std::string &name,
       const std::size_t expected_size) {

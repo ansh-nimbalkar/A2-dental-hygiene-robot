@@ -34,7 +34,7 @@ class SupervisorNode : public rclcpp::Node {
         [this](
             const rclcpp_action::GoalUUID &,
             std::shared_ptr<const MoveAction::Goal> goal) {
-          // Plan-only until execution safeguards are implemented.
+          // Execution requires explicit launch permission.
           if (goal->execute &&
               !get_parameter("allow_execution_requests").as_bool()) {
             RCLCPP_WARN(
@@ -99,7 +99,8 @@ class SupervisorNode : public rclcpp::Node {
 
     RCLCPP_INFO(
         get_logger(),
-        "Supervisor ready (plan-only motion forwarding)");
+        "Supervisor ready (execution requests %s)",
+        get_parameter("allow_execution_requests").as_bool() ? "enabled" : "disabled");
   }
 
  private:
