@@ -30,7 +30,7 @@ class PerceptionNode : public rclcpp::Node {
         "camera_info_topic", "/camera/color/camera_info");
 
     rgb_depth_tolerance_s_ = declare_parameter<double>("rgb_depth_tolerance_s", 0.05);
-    
+
     // These are actual sensor input endpoints. They do NOT generate test data.
     rgb_sub_ = create_subscription<sensor_msgs::msg::Image>(
         rgb_topic, rclcpp::SensorDataQoS(),
@@ -64,6 +64,14 @@ class PerceptionNode : public rclcpp::Node {
                 rclcpp::Time depth_time(latest_depth_->header.stamp);
                 double gap = std::abs((rgb_time - depth_time).seconds());
                 RCLCPP_INFO(get_logger(),"gap pair: %.3f s (%s)", gap, gap<=rgb_depth_tolerance_s_ ? "ok" : "too far");
+
+                std::string why;
+                if (pair_is_usable(why)) {
+                    RCLCPP_INFO(get_logger(), "pair usable");
+                } else {
+                    RCLCPP_WARN(get_logger(), "pair not usable: %s", why.c_str());
+                }
+
             }
         }
     );
@@ -102,7 +110,43 @@ class PerceptionNode : public rclcpp::Node {
   rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr camera_info_sub_;
   rclcpp::Publisher<dental_interfaces::msg::DentalFindingArray>::SharedPtr findings_pub_;
   rclcpp_action::Server<Inspect>::SharedPtr inspect_server_;
+
+
+//helper func usable depth and rbg & camera info
+bool pair_is_usable(std::string & why)
+{
+    if (!latest_rgb_ || !latest_depth_ || !latest_camera_info_) {
+    why = "missing colour, depth or camera_info";
+    return false;
+  }
+    if (latest_rgb_->width != latest_depth_->width ||
+        latest_rgb_->height != latest_depth_->height) {
+    why = "colour and depth sizes differ (is align_depth enabled?)";
+    return false;
+  }  //lecture 5 (16UC1 to get to metres), 32FC1 (in metres)
+    if (latest_depth_->encoding != "16UC1" &&
+        latest_depth_->encoding != "32FC1") {
+    why = "unsupported depth encoding: " + latest_depth_->encoding;
+    return false;
+  }
+
+  if (latest_rgb_->header.frame_id.empty() ||
+      latest_rgb_->header.frame_id != latest_depth_->header.frame_id) {
+    why = "colour and depth frame_ids differ or are empty";
+    return false;
+  }
+
+if (latest_camera_info_->width != latest_rgb_->width ||
+    latest_camera_info_->height != latest_rgb_->height ||
+    latest_camera_info_->k[0] <= 0.0 ||
+    latest_camera_info_->k[4] <= 0.0) {                       
+    why = "camera_info doesn't match the image or has no focal length";
+    return false;
+  }
+  return true;
+}
 };
+
 
 int main(int argc, char ** argv) {
   rclcpp::init(argc, argv);
