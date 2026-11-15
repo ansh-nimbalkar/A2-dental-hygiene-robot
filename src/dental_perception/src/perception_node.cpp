@@ -14,12 +14,13 @@
 #include <tf2_ros/transform_listener.h>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
 #include <chrono>
+#include <cmath>
 
 class PerceptionNode : public rclcpp::Node {
  public:
   using Inspect = dental_interfaces::action::InspectTeeth;
   using GoalHandle = rclcpp_action::ServerGoalHandle<Inspect>;
-
+  
   PerceptionNode() : Node("perception") {
     const auto rgb_topic = declare_parameter<std::string>(
         "rgb_topic", "/camera/color/image_raw");
@@ -28,6 +29,8 @@ class PerceptionNode : public rclcpp::Node {
     const auto camera_info_topic = declare_parameter<std::string>(
         "camera_info_topic", "/camera/color/camera_info");
 
+    rgb_depth_tolerance_s_ = declare_parameter<double>("rgb_depth_tolerance_s", 0.05);
+    
     // These are actual sensor input endpoints. They do NOT generate test data.
     rgb_sub_ = create_subscription<sensor_msgs::msg::Image>(
         rgb_topic, rclcpp::SensorDataQoS(),
@@ -53,9 +56,15 @@ class PerceptionNode : public rclcpp::Node {
         std::chrono::seconds(2),
         [this]() {
             RCLCPP_INFO(get_logger(), "rgb: %s, depth: %s, info: %s", 
-            latest_rgb_ ? "yes" : "no", 
-            latest_depth_ ? "yes" : "no", 
-            latest_camera_info_ ? "yes" : "no");
+                latest_rgb_ ? "yes" : "no", 
+                latest_depth_ ? "yes" : "no", 
+                latest_camera_info_ ? "yes" : "no");
+            if (latest_rgb_ && latest_depth_){
+                rclcpp::Time rgb_time(latest_rgb_->header.stamp);
+                rclcpp::Time depth_time(latest_depth_->header.stamp);
+                double gap = std::abs((rgb_time - depth_time).seconds());
+                RCLCPP_INFO(get_logger(),"gap pair: %.3f s (%s)", gap, gap<=rgb_depth_tolerance_s_ ? "ok" : "too far");
+            }
         }
     );
 
@@ -74,6 +83,7 @@ class PerceptionNode : public rclcpp::Node {
           return rclcpp_action::CancelResponse::REJECT;
         },
         [](const std::shared_ptr<GoalHandle>) {});
+        
     RCLCPP_INFO(get_logger(),
         "Perception scaffold ready; expecting camera topics. No detections are generated.");
   }
@@ -84,7 +94,9 @@ class PerceptionNode : public rclcpp::Node {
   sensor_msgs::msg::Image::ConstSharedPtr latest_rgb_;
   sensor_msgs::msg::Image::ConstSharedPtr latest_depth_;
   sensor_msgs::msg::CameraInfo::ConstSharedPtr latest_camera_info_;
+  
   rclcpp::TimerBase::SharedPtr status_timer_;
+  double rgb_depth_tolerance_s_;
 
   rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr depth_sub_;
   rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr camera_info_sub_;
