@@ -1,0 +1,31 @@
+
+# Request a target pose for the configured robot tool link.
+# The pose is expressed relative to target_pose.header.frame_id.
+# Position is in metres; orientation is a unit quaternion.
+
+geometry_msgs/PoseStamped target_pose
+
+# false: Plan only.
+# true: Plan and request execution (subject to safety checks).
+bool execute
+
+---
+# Result
+
+# True if the requested operation completed successfully.
+bool success
+
+# True if a valid trajectory was generated.
+bool planned
+
+# True only if trajectory execution succeeded.
+bool executed
+
+# Description of the outcome or error.
+string message
+
+---
+# Feedback
+
+# Current phase: VALIDATING, TRANSFORMING, PLANNING, EXECUTING.
+string phase

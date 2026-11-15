@@ -1,0 +1,135 @@
+# Dental Hygiene Product Tester
+
+**MTRN4231 — Robotics Group Project**
+
+## Overview
+
+This project aims to develop a vision-guided autonomous robotic system for automated dental hygiene product testing using a Universal Robots UR5e robotic arm and a 3D-printed dental model.
+
+The system is intended to support repeatable testing of dental cleaning tools and procedures by identifying simulated plaque or staining, planning appropriate cleaning actions, executing them using a robotic end effector, and evaluating the results through visual re-inspection.
+
+## Proposed System Workflow
+
+1. **Inspect:** Capture images of the dental model using a camera.
+2. **Detect:** Identify and localise simulated plaque or staining.
+3. **Plan:** Select the appropriate cleaning tool and generate a collision-free robotic trajectory.
+4. **Execute:** Position the UR5e and perform the cleaning operation.
+5. **Verify:** Re-inspect the treated region and evaluate cleaning performance.
+6. **Repeat:** Apply additional cleaning where required.
+
+## Key Objectives
+
+- Develop a ROS 2-based modular robotic control system.
+- Integrate camera-based detection and localisation.
+- Implement robotic motion planning using the UR5e.
+- Develop and control a custom end-effector/tool-changing mechanism.
+- Incorporate visual feedback and closed-loop cleaning correction.
+- Quantitatively evaluate cleaning performance, including cleaning efficiency.
+
+## Technology Stack
+
+- **Robot:** Universal Robots UR5e
+- **Middleware:** ROS 2 Humble
+- **Programming:** Python and C++
+- **Motion Planning:** MoveIt 2
+- **Perception:** Camera-based computer vision
+- **End Effector:** Custom cleaning-tool mechanism and controller
+
+## Repository Structure
+
+- `src/` — ROS 2 packages for perception, planning, control, interfaces and launch files.
+- `firmware/end_effector/` — Microcontroller software for the custom end effector.
+- `docs/` — System architecture, hardware design, calibration and testing documentation.
+
+## ROS 2 Environment Setup
+
+### Prerequisites
+
+This project uses **Ubuntu 22.04 with ROS 2 Humble**. The following dependencies are required:
+
+- ROS 2 Humble
+- MoveIt 2
+- Universal Robots ROS 2 Driver (`ur_robot_driver`, `ur_moveit_config`)
+- RViz 2 and `ros2_control`
+- Colcon build tools
+
+MoveIt 2 and the UR driver may be installed from source in separate workspaces.
+
+### Workspace Configuration
+
+Before running the project, source ROS 2 and any required dependency workspaces:
+
+```bash
+source /opt/ros/humble/setup.bash
+source /path/to/ws_moveit2/install/local_setup.bash
+source /path/to/ws_ur_driver/install/local_setup.bash
+```
+
+Replace the paths with the locations of your own installations. **Source MoveIt before the UR driver** when using this workspace arrangement.
+
+Verify that the packages are available:
+
+```bash
+ros2 pkg prefix moveit_ros_planning_interface
+ros2 pkg prefix ur_robot_driver
+ros2 pkg prefix ur_moveit_config
+```
+
+The `scripts/source_ros.sh` file provides an example of a working environment configuration. It is specific to Ansh's development machine and is not required for other setups.
+
+### ROS Domain ID
+
+ROS 2 uses `ROS_DOMAIN_ID=50` to separate communication between independent ROS systems.
+
+```bash
+export ROS_DOMAIN_ID=50
+```
+
+Set the domain ID in each terminal before launching ROS 2 nodes.
+
+### Integrated UR5e workflow
+
+Build the maintained packages and source the overlay:
+
+```bash
+source scripts/source_ros.sh --underlays-only
+colcon build --symlink-install --packages-up-to dental_bringup
+source install/local_setup.bash
+```
+
+Start the supervisor, motion planner, workcell, driver and RViz together.
+This fake command uses the agreed provisional mounting transform:
+
+```bash
+ros2 launch dental_bringup fake_workflow.launch.py \
+  mount_parent:=tool0 mount_xyz:="0 0 0.028" \
+  mount_rpy:="3.141592653589793 0 0"
+```
+
+Execution is disabled by default. `allow_fake_execution:=true` enables mock
+execution. Use `ROS_DOMAIN_ID=87` and `ROS_LOCALHOST_ONLY=1` in client terminals;
+`ros_domain_id` can select another unused domain.
+
+For the physical UR5e, use `real_workflow.launch.py` with the robot IP, matching
+robot calibration, measured mounting transform and a calibrated real workcell.
+`allow_real_execution` defaults to false. See the
+[workcell guide](docs/Important%20Markdowns/WORKCELL_CONFIGURATION.md) for the
+command, required inputs and verification limits. Real hardware is not started
+by the fake workflow. All maintained launch files are in `dental_bringup/launch`.
+
+## Development Status
+
+**Working supervisor, motion planning and integrated simulation workcell.**
+
+The supervisor forwards pose actions to MoveIt-based motion planning. Perception,
+target selection, treatment cycles and tool actuation remain incomplete.
+See [simulation workcell and end-effector configuration](docs/Important%20Markdowns/WORKCELL_CONFIGURATION.md)
+for the tabletop datum, jaw v8 tooth frames, safety boundaries, the combined-UR5e
+fake/real workflows, mounting requirements and the recorded verification results.
+
+## Contributors
+
+Ansh Nimbalkar
+David Hong
+Charchit Bhatnagar
+Pradheep

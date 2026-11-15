@@ -1,0 +1,78 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro">
+  <!-- EE_v7 locked STEP assembly. Mesh coordinates are CAD millimetres.
+       CAD origin/part centres are not calibrated flange or TCP frames. -->
+  <xacro:macro name="dental_ee_part_geometry" params="prefix part rgba">
+    <visual name="${prefix}${part}_visual">
+      <geometry>
+        <mesh filename="package://dental_description/meshes/end_effector_v7/${part}.stl"
+              scale="0.001 0.001 0.001"/>
+      </geometry>
+      <material name="${prefix}${part}_material">
+        <color rgba="${rgba}"/>
+      </material>
+    </visual>
+    <collision name="${prefix}${part}_collision">
+      <geometry>
+        <mesh filename="package://dental_description/meshes/end_effector_v7/${part}.stl"
+              scale="0.001 0.001 0.001"/>
+      </geometry>
+    </collision>
+  </xacro:macro>
+
+  <!-- Reference frames at CAD bounding-box centres, with axes parallel to
+       the assembly CAD axes. These are not servo axes or contact points. -->
+  <xacro:macro name="dental_ee_part_frame" params="prefix part xyz">
+    <link name="${prefix}${part}_cad_frame"/>
+    <joint name="${prefix}${part}_cad_joint" type="fixed">
+      <parent link="${prefix}cad_origin"/>
+      <child link="${prefix}${part}_cad_frame"/>
+      <origin xyz="${xyz}" rpy="0 0 0"/>
+    </joint>
+  </xacro:macro>
+
+  <xacro:macro name="dental_end_effector" params="prefix:=dental_ee_">
+    <!-- One rigid link owns the complete locked assembly collision model.
+         Frame-only children do not create collisions between touching parts.
+         No mass/inertia or moving-joint limits have been inferred from CAD. -->
+    <link name="${prefix}cad_origin">
+      <xacro:dental_ee_part_geometry prefix="${prefix}" part="lid" rgba="0.72 0.75 0.80 1"/>
+      <xacro:dental_ee_part_geometry prefix="${prefix}" part="frame" rgba="0.60 0.64 0.70 1"/>
+      <xacro:dental_ee_part_geometry prefix="${prefix}" part="cup" rgba="0.72 0.75 0.80 1"/>
+      <xacro:dental_ee_part_geometry prefix="${prefix}" part="face_plate" rgba="0.60 0.64 0.70 1"/>
+      <xacro:dental_ee_part_geometry prefix="${prefix}" part="servo" rgba="0.15 0.25 0.50 1"/>
+      <xacro:dental_ee_part_geometry prefix="${prefix}" part="cable_px" rgba="0.15 0.15 0.15 1"/>
+      <xacro:dental_ee_part_geometry prefix="${prefix}" part="cable_nx" rgba="0.15 0.15 0.15 1"/>
+      <xacro:dental_ee_part_geometry prefix="${prefix}" part="horn" rgba="0.90 0.75 0.30 1"/>
+      <xacro:dental_ee_part_geometry prefix="${prefix}" part="coupler" rgba="0.75 0.65 0.35 1"/>
+      <xacro:dental_ee_part_geometry prefix="${prefix}" part="shim" rgba="0.80 0.80 0.85 1"/>
+      <xacro:dental_ee_part_geometry prefix="${prefix}" part="key" rgba="0.90 0.50 0.20 1"/>
+      <xacro:dental_ee_part_geometry prefix="${prefix}" part="tool" rgba="0.25 0.70 0.65 1"/>
+    </link>
+
+    <xacro:dental_ee_part_frame prefix="${prefix}" part="lid" xyz="0 0 0.0009"/>
+    <xacro:dental_ee_part_frame prefix="${prefix}" part="frame" xyz="-0.00855 0 -0.02775"/>
+    <xacro:dental_ee_part_frame prefix="${prefix}" part="cup" xyz="-0.00985 0.00264089917 -0.05825"/>
+    <xacro:dental_ee_part_frame prefix="${prefix}" part="face_plate" xyz="-0.00985 0 -0.07458578644"/>
+    <xacro:dental_ee_part_frame prefix="${prefix}" part="servo" xyz="0 0 -0.0322"/>
+    <xacro:dental_ee_part_frame prefix="${prefix}" part="cable_px" xyz="0.0325 0 -0.017"/>
+    <xacro:dental_ee_part_frame prefix="${prefix}" part="cable_nx" xyz="-0.0325 0 -0.017"/>
+    <xacro:dental_ee_part_frame prefix="${prefix}" part="horn" xyz="-0.00985 0.00995528770 -0.0534"/>
+    <xacro:dental_ee_part_frame prefix="${prefix}" part="coupler" xyz="-0.01059082381 0.00845931255 -0.0605"/>
+    <xacro:dental_ee_part_frame prefix="${prefix}" part="shim" xyz="-0.01086856451 0.00938172290 -0.0555"/>
+    <xacro:dental_ee_part_frame prefix="${prefix}" part="key" xyz="-0.00985 0 -0.0809"/>
+    <xacro:dental_ee_part_frame prefix="${prefix}" part="tool" xyz="-0.00985 0 -0.12"/>
+  </xacro:macro>
+
+  <!-- Mounting requires an explicitly supplied flange-to-CAD transform.
+       The current UR5e/MoveIt launches do not instantiate this macro. -->
+  <xacro:macro name="mounted_dental_end_effector"
+               params="parent prefix mount_xyz mount_rpy">
+    <xacro:dental_end_effector prefix="${prefix}"/>
+    <joint name="${prefix}mount_joint" type="fixed">
+      <parent link="${parent}"/>
+      <child link="${prefix}cad_origin"/>
+      <origin xyz="${mount_xyz}" rpy="${mount_rpy}"/>
+    </joint>
+  </xacro:macro>
+</robot>

@@ -1,0 +1,132 @@
+# Copyright (c) 2021 PickNik, Inc.
+#
+# Redistribution and use in source and binary forms, with or without
+# modification, are permitted provided that the following conditions are met:
+#
+#    * Redistributions of source code must retain the above copyright
+#      notice, this list of conditions and the following disclaimer.
+#
+#    * Redistributions in binary form must reproduce the above copyright
+#      notice, this list of conditions and the following disclaimer in the
+#      documentation and/or other materials provided with the distribution.
+#
+#    * Neither the name of the {copyright_holder} nor the names of its
+#      contributors may be used to endorse or promote products derived from
+#      this software without specific prior written permission.
+#
+# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+# AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+# IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+# ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+# LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+# CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+# SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+# INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+# CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+# ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+# POSSIBILITY OF SUCH DAMAGE.
+
+#
+# Author: Denis Stogl
+
+"""MoveIt and dental motion using the workflow's already expanded robot model."""
+
+from pathlib import Path
+import xml.etree.ElementTree as ET
+
+from ament_index_python.packages import get_package_share_directory
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument, OpaqueFunction
+from launch.conditions import IfCondition
+from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
+import xacro
+import yaml
+
+
+def _setup(context):
+    mode = LaunchConfiguration("robot_mode").perform(context)
+    fake = mode == "fake"
+    # Use the same Xacro reader as ur_control, including its XML banner and
+    # whitespace, so all consumers receive an identical robot_description.
+    model = xacro.process_file(
+        LaunchConfiguration("robot_description_file").perform(context),
+    ).toprettyxml(indent="  ")
+    plugin = ET.fromstring(model).findtext("ros2_control/hardware/plugin")
+    expected = "mock_components/GenericSystem" if fake else "ur_robot_driver/URPositionHardwareInterface"
+    if plugin != expected:
+        raise RuntimeError(f"{mode} mode requires hardware plugin {expected}")
+    share = Path(get_package_share_directory("ur_moveit_config"))
+
+    def config(name):
+        with (share / "config" / name).open() as stream:
+            return yaml.safe_load(stream)
+
+    description = {"robot_description": ParameterValue(model, value_type=str)}
+    semantic = {"robot_description_semantic": xacro.process_file(
+        str(share / "srdf/ur.srdf.xacro"), mappings={"name": "ur", "prefix": ""},
+    ).toxml()}
+    kinematics = str(share / "config/kinematics.yaml")
+    planning = {"robot_description_planning": config("joint_limits.yaml")}
+    pipeline = {"move_group": {
+        "planning_plugin": "ompl_interface/OMPLPlanner",
+        "request_adapters": " ".join([
+            "default_planner_request_adapters/AddTimeOptimalParameterization",
+            "default_planner_request_adapters/FixWorkspaceBounds",
+            "default_planner_request_adapters/FixStartStateBounds",
+            "default_planner_request_adapters/FixStartStateCollision",
+            "default_planner_request_adapters/FixStartStatePathConstraints",
+        ]),
+        "start_state_max_bounds_error": 0.1,
+        **config("ompl_planning.yaml"),
+    }}
+    controller = "joint_trajectory_controller" if fake else "scaled_joint_trajectory_controller"
+    controller_config = config("controllers.yaml")[controller]
+    controller_config["default"] = True
+    allow_execution = ParameterValue(LaunchConfiguration("allow_execution"), value_type=bool)
+    shared = [description, semantic, kinematics, planning, {"use_sim_time": False}]
+    return [
+        Node(
+            package="moveit_ros_move_group", executable="move_group", output="screen",
+            parameters=shared + [pipeline, {
+                "publish_robot_description_semantic": True,
+                "allow_trajectory_execution": allow_execution,
+                "moveit_controller_manager": "moveit_simple_controller_manager/MoveItSimpleControllerManager",
+                "moveit_simple_controller_manager": {
+                    "controller_names": [controller], controller: controller_config,
+                },
+                "moveit_manage_controllers": False,
+                "trajectory_execution.allowed_execution_duration_scaling": 1.2,
+                "trajectory_execution.allowed_goal_duration_margin": 0.5,
+                "trajectory_execution.allowed_start_tolerance": 0.01,
+                "trajectory_execution.execution_duration_monitoring": fake,
+                "publish_planning_scene": True, "publish_geometry_updates": True,
+                "publish_state_updates": True, "publish_transforms_updates": True,
+            }],
+        ),
+        Node(
+            package="rviz2", executable="rviz2", name="rviz2_moveit", output="log",
+            condition=IfCondition(LaunchConfiguration("launch_rviz")),
+            arguments=["-d", str(share / "rviz/view_robot.rviz")],
+            parameters=shared + [pipeline],
+        ),
+        Node(
+            package="dental_motion", executable="motion_node", name="motion", output="screen",
+            parameters=shared + [{
+                "robot_mode": mode, "planning_group": "ur_manipulator", "target_link": "tool0",
+                "allow_fake_execution": allow_execution if fake else False,
+                "allow_real_execution": False if fake else allow_execution,
+            }],
+        ),
+    ]
+
+
+def generate_launch_description():
+    return LaunchDescription([
+        DeclareLaunchArgument("robot_description_file", description="Expanded UR5e and dental assembly URDF"),
+        DeclareLaunchArgument("robot_mode", choices=["fake", "real"]),
+        DeclareLaunchArgument("allow_execution", default_value="false", choices=["true", "false"]),
+        DeclareLaunchArgument("launch_rviz", default_value="true", choices=["true", "false"]),
+        OpaqueFunction(function=_setup),
+    ])

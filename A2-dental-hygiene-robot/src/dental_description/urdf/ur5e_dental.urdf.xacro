@@ -1,0 +1,19 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="ur">
+  <xacro:arg name="name" default="ur5e"/>
+  <xacro:arg name="ur_type" default="ur5e"/>
+  <xacro:arg name="use_fake_hardware" default="true"/>
+  <!-- Empty defaults deliberately fail URDF validation until a mount is supplied. -->
+  <xacro:arg name="mount_parent" default=""/>
+  <xacro:arg name="mount_xyz" default=""/>
+  <xacro:arg name="mount_rpy" default=""/>
+
+  <xacro:include filename="$(find ur_description)/urdf/ur.urdf.xacro"/>
+  <xacro:include filename="dental_end_effector.urdf.xacro"/>
+
+  <!-- The supplied transform includes all adapters between the named UR frame
+       and the EE_v7 CAD origin. It is not the brush TCP transform. -->
+  <xacro:mounted_dental_end_effector
+      parent="$(arg mount_parent)" prefix="dental_ee_"
+      mount_xyz="$(arg mount_xyz)" mount_rpy="$(arg mount_rpy)"/>
+</robot>
