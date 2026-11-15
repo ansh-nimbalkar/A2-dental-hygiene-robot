@@ -13,6 +13,7 @@
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_listener.h>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
+#include <chrono>
 
 class PerceptionNode : public rclcpp::Node {
  public:
@@ -31,16 +32,32 @@ class PerceptionNode : public rclcpp::Node {
     rgb_sub_ = create_subscription<sensor_msgs::msg::Image>(
         rgb_topic, rclcpp::SensorDataQoS(),
         [this](sensor_msgs::msg::Image::ConstSharedPtr msg) {
-          (void)msg;
+          latest_rgb_ = msg;
           // TODO(perception): synchronize RGB, depth and camera intrinsics,
           // detect issues, estimate metric 3D points/normals, publish findings.
         });
+
     depth_sub_ = create_subscription<sensor_msgs::msg::Image>(
         depth_topic, rclcpp::SensorDataQoS(),
-        [this](sensor_msgs::msg::Image::ConstSharedPtr msg) { (void)msg; });
+        [this](sensor_msgs::msg::Image::ConstSharedPtr msg) { 
+            latest_depth_ = msg; 
+        });
+
     camera_info_sub_ = create_subscription<sensor_msgs::msg::CameraInfo>(
         camera_info_topic, rclcpp::SensorDataQoS(),
-        [this](sensor_msgs::msg::CameraInfo::ConstSharedPtr msg) { (void)msg; });
+        [this](sensor_msgs::msg::CameraInfo::ConstSharedPtr msg) { 
+            latest_camera_info_ = msg; 
+        });
+
+    status_timer_ = create_wall_timer(
+        std::chrono::seconds(2),
+        [this]() {
+            RCLCPP_INFO(get_logger(), "rgb: %s, depth: %s, info: %s", 
+            latest_rgb_ ? "yes" : "no", 
+            latest_depth_ ? "yes" : "no", 
+            latest_camera_info_ ? "yes" : "no");
+        }
+    );
 
     findings_pub_ = create_publisher<dental_interfaces::msg::DentalFindingArray>(
         "/dental/perception/findings", rclcpp::QoS(10));
@@ -63,6 +80,12 @@ class PerceptionNode : public rclcpp::Node {
 
  private:
   rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr rgb_sub_;
+  
+  sensor_msgs::msg::Image::ConstSharedPtr latest_rgb_;
+  sensor_msgs::msg::Image::ConstSharedPtr latest_depth_;
+  sensor_msgs::msg::CameraInfo::ConstSharedPtr latest_camera_info_;
+  rclcpp::TimerBase::SharedPtr status_timer_;
+
   rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr depth_sub_;
   rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr camera_info_sub_;
   rclcpp::Publisher<dental_interfaces::msg::DentalFindingArray>::SharedPtr findings_pub_;
