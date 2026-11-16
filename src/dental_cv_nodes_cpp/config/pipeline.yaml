@@ -1,0 +1,22 @@
+# ROS 2 Humble — C++-only perception nodes.
+# The two camera DRIVERS must be started separately; replace example topics with discovered actual topics.
+overhead_marker_node:
+  ros__parameters:
+    image_topic: /overhead/image_raw
+    aruco_dictionary: DICT_5X5_50
+
+rgbd_blemish_node:
+  ros__parameters:
+    rgb_topic: /camera/camera/color/image_raw
+    depth_topic: /camera/camera/aligned_depth_to_color/image_raw
+    camera_info_topic: /camera/camera/color/camera_info
+    aruco_dictionary: DICT_5X5_50
+    roi_mode: aruco_board_or_manual
+    board_roi_unit_xyxy: [0.25, 0.28, 0.75, 0.72]
+    roi_xywh_norm: [0.41, 0.37, 0.15, 0.28]
+    dark_threshold: 85
+    min_area_px: 25
+    max_area_px: 10000
+    sync_max_delta_sec: 0.035
+    min_depth_m: 0.10
+    max_depth_m: 3.0

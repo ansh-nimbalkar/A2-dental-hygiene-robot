@@ -1,0 +1,15 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>dental_cv_nodes_cpp</name>
+  <version>0.2.0</version>
+  <description>Independent ROS 2 C++ OpenCV 5x5 ArUco overhead localisation and wrist RGB-D blemish detection; no actions or robot commands.</description>
+  <maintainer email="team@example.invalid">MTRN4231 Dental Robotics Team</maintainer>
+  <license>Apache-2.0</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>rclcpp</depend>
+  <depend>sensor_msgs</depend>
+  <depend>std_msgs</depend>
+  <depend>cv_bridge</depend>
+  <exec_depend>ros2launch</exec_depend>
+  <export><build_type>ament_cmake</build_type></export>
+</package>
