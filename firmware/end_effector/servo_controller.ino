@@ -4,7 +4,7 @@
 
 #include <Servo.h>
 
-const int SERVO_PIN = 9;               // change to the pin your servo signal is on
+const int SERVO_PIN = 3;               // change to the pin your servo signal is on
 const unsigned long SETTLE_MS = 800;   // time for the servo to reach position
 const int START_ANGLE = 90;
 
