@@ -32,6 +32,7 @@ def _vector(context, name):
 def _setup(context):
     mode = LaunchConfiguration("robot_mode").perform(context)
     fake = mode == "fake"
+    provisional = LaunchConfiguration("allow_provisional_workcell").perform(context) == "true"
     parent = LaunchConfiguration("mount_parent").perform(context)
     if parent not in ("flange", "tool0"):
         raise RuntimeError("mount_parent must be flange or tool0")
@@ -53,7 +54,10 @@ def _setup(context):
     with open(workcell_path) as stream:
         config = yaml.safe_load(stream)["dental_workcell"]["ros__parameters"]
     expected_profile = "simulation" if fake else "real"
-    if config.get("profile") != expected_profile or config.get("calibrated") is not (not fake):
+    profile_matches = config.get("profile") == expected_profile and config.get("calibrated") is (not fake)
+    provisional_matches = (not fake and provisional and
+                           config.get("profile") == "simulation" and config.get("calibrated") is False)
+    if not (profile_matches or provisional_matches):
         raise RuntimeError(f"{mode} mode requires profile={expected_profile}, calibrated={not fake}")
     if config.get("reference_frame") != "base_link":
         raise RuntimeError("The integrated UR5e workcell must use reference_frame=base_link")
@@ -89,7 +93,7 @@ def _setup(context):
     allow_execution = LaunchConfiguration("allow_fake_execution" if fake else "allow_real_execution")
     workcell = Node(
         package="dental_workcell", executable="workcell_node", output="screen",
-        parameters=[workcell_path, {"robot_mode": mode}],
+        parameters=[workcell_path, {"robot_mode": mode, "allow_provisional_workcell": provisional}],
     )
 
     def cleanup(_context):
@@ -142,6 +146,8 @@ def generate_launch_description():
         DeclareLaunchArgument("workcell_config", default_value=""),
         DeclareLaunchArgument("allow_fake_execution", default_value="false", choices=["true", "false"]),
         DeclareLaunchArgument("allow_real_execution", default_value="false", choices=["true", "false"]),
+        DeclareLaunchArgument("allow_provisional_workcell", default_value="false", choices=["true", "false"],
+                              description="Commissioning opt-in: use uncalibrated simulation geometry on the real arm"),
         DeclareLaunchArgument("launch_rviz", default_value="true", choices=["true", "false"]),
         DeclareLaunchArgument("ros_domain_id", default_value="87"),
         SetEnvironmentVariable("ROS_DOMAIN_ID", LaunchConfiguration("ros_domain_id")),

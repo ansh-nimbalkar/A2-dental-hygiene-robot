@@ -44,10 +44,17 @@ class WorkcellNode : public rclcpp::Node {
     const auto frame = get_parameter("reference_frame").as_string();
 
     const auto mode = get_parameter_or<std::string>("robot_mode", "fake");
+    const bool provisional = mode == "real" && profile == "simulation" && !calibrated &&
+        get_parameter_or<bool>("allow_provisional_workcell", false);
     if (!((mode == "fake" && profile == "simulation" && !calibrated) ||
-          (mode == "real" && profile == "real" && calibrated))) {
+          (mode == "real" && profile == "real" && calibrated) || provisional)) {
       throw std::runtime_error(
           "Workcell profile/calibration must match robot_mode: " + mode);
+    }
+    if (provisional) {
+      RCLCPP_WARN(get_logger(),
+          "Commissioning with UNCALIBRATED simulation workcell on real hardware; "
+          "profile and calibrated=false are preserved");
     }
 
     if (frame.empty()) {

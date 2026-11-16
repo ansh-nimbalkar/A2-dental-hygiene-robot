@@ -94,7 +94,15 @@ simulation YAML, but must have `profile: real`, `calibrated: true`,
 `reference_frame: base_link`, measured object placements and enabled table,
 jaw, rack, rear and right boundaries. Merely changing the profile labels does
 not calibrate the geometry. Both the launcher and C++ loader reject profile/mode
-mismatches. Do not reuse the simulation placements on the physical robot.
+mismatches by default.
+
+For operator-supervised commissioning with the explicitly accepted provisional
+placements, `allow_provisional_workcell:=true` permits `workcell.sim.yaml` on the
+real arm. Its `profile: simulation` and `calibrated: false` remain unchanged, and
+the loader logs the uncalibrated state. Real hardware/controller checks, execution
+permissions and the 0.35 rad excursion guard remain active. This opt-in supports
+small clear-space motion tests; it does not establish physical tooth/contact
+coordinates or accurate fixture collision geometry.
 
 The real model selects `ur_robot_driver/URPositionHardwareInterface`, includes
 the calibration hash, external-control script and RTDE recipes, and selects
