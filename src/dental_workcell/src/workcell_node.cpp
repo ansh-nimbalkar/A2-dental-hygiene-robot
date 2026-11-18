@@ -310,7 +310,6 @@ class WorkcellNode : public rclcpp::Node {
     message.pose=current_jaw_pose_;jaw_pose_pub_->publish(message);localized_=true;
   }
   void invalidate_tracking() {
-    if(jaw_locked_)lock_fault_=true;
     jaw_candidates_.clear();
     ++tracking_generation_;
     health(false);
@@ -318,12 +317,6 @@ class WorkcellNode : public rclcpp::Node {
   void setup_localization(const std::string &frame,
                          const rclcpp::Client<ApplyScene>::SharedPtr &client) {
     localization_frame_=frame;runtime_apply_=client;
-    jaw_secured_=get_parameter_or<bool>("jaw_secured",false);
-    maximum_occlusion_s_=get_parameter_or<double>("maximum_occlusion_s",30.);
-    if(!std::isfinite(maximum_occlusion_s_) || maximum_occlusion_s_<=0 || maximum_occlusion_s_>60)
-      throw std::runtime_error("maximum_occlusion_s must be in (0,60]");
-    if(jaw_secured_)RCLCPP_WARN(get_logger(),"Secured-jaw mode: marker occlusion allowed for at most %.1f s while scene is locked",
-                               maximum_occlusion_s_);
     const auto jaw_frame=get_parameter("objects.jaw_model.tf_frame").as_string();
     auto it=std::find_if(workcell_transforms_.begin(),workcell_transforms_.end(),
         [&](const auto &t){return t.child_frame_id==jaw_frame;});
@@ -342,6 +335,10 @@ class WorkcellNode : public rclcpp::Node {
         "/dental/workcell/jaw_pose",rclcpp::QoS(1).transient_local());
     stable_pub_=create_publisher<std_msgs::msg::Bool>(
         "/dental/workcell/jaw_stable",rclcpp::QoS(1).transient_local());
+    locked_pub_=create_publisher<std_msgs::msg::Bool>(
+        "/dental/workcell/jaw_locked",rclcpp::QoS(1).transient_local());
+    std_msgs::msg::Bool initial_mode;initial_mode.data=false;locked_pub_->publish(initial_mode);
+    localization_started_=std::chrono::steady_clock::now();
     health(false);
     jaw_lock_service_=create_service<std_srvs::srv::SetBool>("/dental/workcell/lock_jaw",
         [this](const std_srvs::srv::SetBool::Request::SharedPtr request,
@@ -350,8 +347,13 @@ class WorkcellNode : public rclcpp::Node {
             response->success=false;response->message="Wait for a verified, stable jaw scene update";return;
           }
           jaw_locked_=request->data;response->success=true;
-          if(!jaw_locked_){jaw_candidates_.clear();lock_fault_=false;occluded_=false;}
-          response->message=jaw_locked_?"Jaw scene locked for cycle":"Jaw localisation updates enabled";
+          jaw_candidates_.clear();
+          if(!jaw_locked_){
+            localization_started_=std::chrono::steady_clock::now();
+            last_jaw_stamp_=now().nanoseconds();  // Reject observations captured before localisation resumed.
+          }
+          std_msgs::msg::Bool mode;mode.data=jaw_locked_;locked_pub_->publish(mode);
+          response->message=jaw_locked_?"Saved jaw pose held for cycle; localisation paused":"Live jaw localisation enabled";
         });
     jaw_subscription_=create_subscription<geometry_msgs::msg::PoseWithCovarianceStamped>(
         "/dental/perception/jaw_pose",10,
@@ -363,23 +365,16 @@ class WorkcellNode : public rclcpp::Node {
     tracking_subscription_=create_subscription<dental_interfaces::msg::JawTracking>(
         "/dental/perception/jaw_tracking",10,
         [this](dental_interfaces::msg::JawTracking::ConstSharedPtr message){
+          if(jaw_locked_)return;
+          if(rclcpp::Time(message->header.stamp).nanoseconds()<=last_jaw_stamp_)return;
           const double age=(now()-rclcpp::Time(message->header.stamp)).seconds();
           if(message->header.frame_id!=localization_frame_ || age<-.1 || age>.7 ||
-             message->state==message->INVALID || message->state>message->INVALID){
-            invalidate_tracking();return;
-          }
-          last_tracking_status_=std::chrono::steady_clock::now();
-          if(message->state!=message->OCCLUDED)return;
-          if(!jaw_secured_ || !jaw_locked_ || !stable_ || lock_fault_){invalidate_tracking();return;}
-          if(!occluded_){
-            occluded_=true;occlusion_started_=last_tracking_status_;jaw_candidates_.clear();
-          }
-          jaw_candidates_.clear();
+             message->state!=message->TRACKING)invalidate_tracking();
         });
     update_watchdog_=create_wall_timer(std::chrono::milliseconds(100),[this](){
       const auto current=std::chrono::steady_clock::now();
-      if(stable_ && ((current-(occluded_?last_tracking_status_:last_valid_sample_)>1500ms) ||
-          (occluded_ && std::chrono::duration<double>(current-occlusion_started_).count()>maximum_occlusion_s_))) {
+      if(!jaw_locked_ && stable_ &&
+          current-std::max(last_valid_sample_,localization_started_)>1500ms) {
         invalidate_tracking();
         RCLCPP_WARN(get_logger(),"Jaw tracking lost; scene frozen until settled reacquisition");
       }
@@ -391,6 +386,7 @@ class WorkcellNode : public rclcpp::Node {
     });
   }
   void update_jaw(const geometry_msgs::msg::PoseWithCovarianceStamped &message) {
+    if(jaw_locked_)return;  // The accepted scene is the cycle snapshot, not a live tracking interlock.
     const double age=(now()-rclcpp::Time(message.header.stamp)).seconds();
     if(message.header.frame_id!=localization_frame_ || age<-.1 || age>1.5 ||
        rclcpp::Time(message.header.stamp).nanoseconds()==0)
@@ -437,22 +433,6 @@ class WorkcellNode : public rclcpp::Node {
     if(rclcpp::Time(message.header.stamp).nanoseconds()<=last_jaw_stamp_)return;
     last_jaw_stamp_=rclcpp::Time(message.header.stamp).nanoseconds();
     last_valid_sample_=received;
-    if(jaw_locked_){
-      if(occluded_ && std::chrono::duration<double>(received-occlusion_started_).count()>maximum_occlusion_s_)
-        invalidate_tracking();
-      if(pose_distance(pose,current_jaw_pose_)>.003 || pose_angle(pose,current_jaw_pose_)>.02)
-        invalidate_tracking();
-      if(lock_fault_ || !stable_)return;
-      if(occluded_){
-        geometry_msgs::msg::PoseStamped sample;sample.header=message.header;sample.pose=pose;
-        jaw_candidates_.push_back(sample);
-        if(jaw_candidates_.size()<3 ||
-           (rclcpp::Time(message.header.stamp)-rclcpp::Time(jaw_candidates_.front().header.stamp)).seconds()<.8)return;
-        occluded_=false;jaw_candidates_.clear();
-      }
-      acknowledge(message.header.stamp);
-      return;
-    }
     if(updating_jaw_){
       if(pose_distance(pose,pending_jaw_pose_)>.002 || pose_angle(pose,pending_jaw_pose_)>.01)invalidate_tracking();
       return;
@@ -738,15 +718,13 @@ class WorkcellNode : public rclcpp::Node {
   uint64_t tracking_generation_=0;
   int64_t last_jaw_stamp_=0;
   bool updating_jaw_=false,jaw_locked_=false,localized_=false,stable_=false;
-  bool jaw_secured_=false,lock_fault_=false,occluded_=false;
-  double maximum_occlusion_s_=30.;
-  std::chrono::steady_clock::time_point last_tracking_status_,occlusion_started_;
+  std::chrono::steady_clock::time_point localization_started_;
   std::chrono::steady_clock::time_point last_valid_sample_;
   int64_t pending_update_id_=0;
   std::chrono::steady_clock::time_point update_deadline_;
   rclcpp::Client<ApplyScene>::SharedPtr runtime_apply_;
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr jaw_pose_pub_;
-  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr stable_pub_;
+  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr stable_pub_,locked_pub_;
   rclcpp::Subscription<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr jaw_subscription_;
   rclcpp::Subscription<dental_interfaces::msg::JawTracking>::SharedPtr tracking_subscription_;
   rclcpp::Service<std_srvs::srv::SetBool>::SharedPtr jaw_lock_service_;

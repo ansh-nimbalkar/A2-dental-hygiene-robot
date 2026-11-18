@@ -117,9 +117,7 @@ def _setup(context):
     workcell = Node(
         package="dental_workcell", executable="workcell_node", output="screen",
         parameters=[workcell_path, {"robot_mode": mode, "allow_provisional_workcell": provisional,
-                                   "enable_localization": enable_perception,
-                                   "jaw_secured": ParameterValue(LaunchConfiguration("jaw_secured"), value_type=bool),
-                                   "maximum_occlusion_s": 30.0}],
+                                   "enable_localization": enable_perception}],
     )
 
     def cleanup(_context):
@@ -172,8 +170,6 @@ def generate_launch_description():
         DeclareLaunchArgument("tool_geometry_file", default_value=str(Path(get_package_share_directory("dental_description")) / "config/tool_geometry.yaml")),
         DeclareLaunchArgument("enable_perception", default_value="false", choices=["true", "false"]),
         DeclareLaunchArgument("reliable_images", default_value="false", choices=["true", "false"]),
-        DeclareLaunchArgument("jaw_secured", default_value="true", choices=["true", "false"],
-                              description="Physically secured fixture: permit bounded marker occlusion in a locked cycle"),
         DeclareLaunchArgument("launch_perception_nodes", default_value="true", choices=["true", "false"],
                               description="False permits separately launched perception while keeping jaw localisation enabled"),
         DeclareLaunchArgument("perception_config", default_value=str(Path(get_package_share_directory("dental_perception")) / "config/perception.yaml")),

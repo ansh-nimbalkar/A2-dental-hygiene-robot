@@ -25,7 +25,7 @@ ros2 action send_goal /dental/supervisor/run_cycle \
 ```
 
 Expected phases: MOVING_TO_OVERVIEW, LOCALISING_JAW, MOVING_TO_INSPECTION,
-REACQUIRING_JAW, INSPECTING, APPROACHING_tooth_05, NONCONTACT_tooth_05,
+INSPECTING, APPROACHING_tooth_05, NONCONTACT_tooth_05,
 RETRACTING, RETURNING_TO_INSPECTION. The default persistent stain stays present,
 so three visits end with an unresolved tooth_05 result. This is expected because
 the simulation does not erase ink. Use scenario:=clean for immediate success.
@@ -137,28 +137,39 @@ unstable, then updates after three consistent observations spanning 0.8 seconds.
 Watch the mesh and tooth TF move together after MoveIt acknowledges the update.
 Small changes inside 2 mm / 0.01 rad do not repeatedly move the scene.
 
-## Secured fixture and autonomous execution
+## Localisation and cycle modes
 
-The operator confirmed that the jaw will be secured for each near-tooth pass.
-Integrated launches therefore default to jaw_secured:=true. The scene is frozen
-during a cycle. While markers are outside the camera's field of view, fresh valid
-RGB-D/TF must continue and the frozen interval cannot exceed 30 seconds. Repeated
-occlusion images never extend this deadline. Any visible displacement beyond
-3 mm / 0.02 rad, failed visible-marker depth/layout/TF checks, missing stream or deadline expiry stops
-the cycle and cancels its current motion. A displacement cannot be detected while
-all markers are invisible: securing the fixture is a required physical condition.
-During a blind transit, a fresh depth image may legitimately contain only out-of-range
-returns as the camera turns away from the table. Such images never produce a jaw
-pose or inspection finding. Visible marker surfaces and all inspected crowns must
-still pass their depth checks; a missing/stale depth stream always stops the cycle.
+Overview runs live ArUco localisation and requires a fresh accepted four-marker
+jaw pose. The supervisor then holds that pose for the entire cycle, including
+returning to inspection and reinspecting blemishes. ArUco processing pauses while
+the pose is held; markers leaving view, tracking warnings and camera stream loss
+do not cancel an in-progress motion or expire the saved pose. There is no
+30-second blind-pass timer or strict tracking mode.
 
-Use jaw_secured:=false for the strict visibility-loss stop. The camera's lateral
-offset can make that mode abort near-tooth motion even with a stationary jaw.
+The jaw is assumed fixed during the cycle. Even visible marker changes do not
+change the active collision scene or interrupt treatment. Live localisation
+resumes automatically after the cycle; subsequent physical changes are then
+reflected in the mesh and tooth TF. Reinspection needs fresh registered RGB-D
+and valid tooth-surface depth, without another ArUco acquisition. A failed
+inspection stops subsequent treatment goals and never reports a clean jaw.
 
-Returning to inspection requires settled marker reacquisition and a fresh workcell
-acknowledgement before another inspection. Live updates are enabled between
-cycles. Do not move the jaw during a cycle. If a stop is unconfirmed, the scene
-remains locked and new cycles are rejected until the fault is resolved.
+For demonstrations while idle, use the existing mode service:
+
+```bash
+# Enable live localisation and move the jaw/marker assembly within camera view.
+ros2 service call /dental/workcell/lock_jaw std_srvs/srv/SetBool '{data: false}'
+
+# Hold the currently accepted pose (requires an already localised, stable scene).
+ros2 service call /dental/workcell/lock_jaw std_srvs/srv/SetBool '{data: true}'
+
+# true = saved pose held; false = live localisation enabled.
+ros2 topic echo /dental/workcell/jaw_locked --once
+```
+
+The localisation overlay labels a held pose with CYCLE: USING SAVED JAW POSE.
+The supervisor controls these modes automatically during RunCycle. Existing
+collision checks, planning limits, motion timeouts and explicit cancellation
+remain active. An unconfirmed motion stop retains the lock and blocks new cycles.
 
 Real autonomous execution keeps the existing gates:
 - tool geometry brush.calibrated=true,
@@ -191,8 +202,8 @@ Overview is the camera optical centre at base_link [0.55, 0.0, 0.55] m, looking
 down, with a one-second settling delay. Change supervisor.overview_position_m
 in the shared perception YAML when an actual lab overview pose is selected.
 Inspection stays 0.35 m above the crowns; approach 60 mm, near gap 10 mm, maximum
-three attempts. A 30-second occlusion timeout can stop a slow real motion; it
-must be tested at the intended speed rather than bypassed after an abort.
+three attempts. Marker visibility is required for initial localisation, not
+continuous motion or reinspection.
 The existing real joint-excursion and speed limits also remain in force. Start
 from a clear pose near overview; an arbitrary starting configuration may be
 rejected by those guards. The one overview view covers the configured jaw area,

@@ -39,12 +39,13 @@ actuation remains incomplete; see [PERCEPTION_HANDOFF.md](PERCEPTION_HANDOFF.md)
 - `/dental/perception/jaw_pose` -> workcell ApplyPlanningScene ->
   `/dental/workcell/jaw_pose`: acknowledged pose; tooth TF follows accepted geometry.
 - `/dental/perception/jaw_tracking`: `dental_interfaces/msg/JawTracking`;
-  timestamped TRACKING/OCCLUDED/INVALID state and visible marker count. Both
+  timestamped TRACKING/OCCLUDED/INVALID state and visible marker count while
+  localisation is enabled. Both
   localisation and blemish findings use the wrist RealSense's registered RGB-D.
-- `/dental/workcell/lock_jaw`: freezes scene pose for a cycle; stability monitoring
-  freezes MoveIt geometry during a pass. A visible shift or invalid RGB-D/TF
-  cancels active motion. The confirmed secured fixture permits at most 30 seconds
-  of marker occlusion; fresh settled observations are required on return.
+- `/dental/workcell/lock_jaw`: selects live localisation (false) or holds the
+  accepted scene pose for a cycle (true). `/dental/workcell/jaw_locked` reports
+  this mode. ArUco localisation pauses while held; marker/camera visibility is
+  not a motion interlock. Inspections still require fresh registered RGB-D.
 - `/dental/supervisor/move_to_pose`: `dental_interfaces/action/MoveToPose`;
   forwards validated requests and feedback to `/dental/motion/move_to_pose`.
 - `/dental/motion/treat_target`: `dental_interfaces/action/TreatTarget`.

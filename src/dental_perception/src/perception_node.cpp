@@ -148,6 +148,9 @@ public:
         [this](geometry_msgs::msg::PoseStamped::ConstSharedPtr message) {
           std::lock_guard<std::mutex> lock(mutex_); accepted_jaw_ = *message;
         });
+    locked_sub_=create_subscription<std_msgs::msg::Bool>(
+        "/dental/workcell/jaw_locked",rclcpp::QoS(1).transient_local(),
+        [this](std_msgs::msg::Bool::ConstSharedPtr message){jaw_locked_=message->data;});
     stable_sub_ = create_subscription<std_msgs::msg::Bool>(
         "/dental/workcell/jaw_stable", rclcpp::QoS(1).transient_local(),
         [this](std_msgs::msg::Bool::ConstSharedPtr message) {
@@ -276,6 +279,18 @@ private:
       std::lock_guard<std::mutex> lock(mutex_);
       accepted=accepted_jaw_;
       if (!image && !rgb_.empty()) image=rgb_.back();
+    }
+    if(jaw_locked_){
+      // A cycle uses the accepted jaw pose. ArUco visibility is irrelevant until localisation resumes.
+      if(image && fresh(image->header)){
+        try{
+          auto held=cv_bridge::toCvShare(image,"bgr8")->image.clone();
+          cv::putText(held,"CYCLE: USING SAVED JAW POSE",{8,20},
+                      cv::FONT_HERSHEY_SIMPLEX,.45,cv::Scalar(0,160,0),1);
+          localisation_overlay_pub_->publish(*cv_bridge::CvImage(image->header,"bgr8",held).toImageMsg());
+        }catch(const std::exception &e){RCLCPP_DEBUG(get_logger(),"Cycle overlay: %s",e.what());}
+      }
+      return;
     }
     if (frame.rgb && stamp(frame.rgb->header)==last_localisation_image_) return;
     cv::Mat overlay;
@@ -548,6 +563,7 @@ private:
   bool layout_verified_, allow_assumed_layout_;
   double marker_size_, max_reprojection_, jaw_yaw_offset_, table_height_, jaw_depth_tolerance_;
   std::atomic<bool> scene_stable_{false};
+  std::atomic<bool> jaw_locked_{false};
   std::mutex findings_mutex_;
   uint64_t scene_epoch_=0;
   geometry_msgs::msg::PoseStamped accepted_jaw_;
@@ -573,7 +589,7 @@ private:
       jaw_pub_;
   rclcpp::Publisher<dental_interfaces::msg::JawTracking>::SharedPtr tracking_pub_;
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr accepted_jaw_sub_;
-  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr stable_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr stable_sub_,locked_sub_;
   rclcpp::TimerBase::SharedPtr localisation_timer_;
   rclcpp_action::Server<Inspect>::SharedPtr inspect_server_;
 };

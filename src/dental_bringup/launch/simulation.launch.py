@@ -29,8 +29,6 @@ def generate_launch_description():
         DeclareLaunchArgument("scenario", default_value="persistent", choices=["persistent", "clean"]),
         DeclareLaunchArgument("launch_rviz", default_value="true", choices=["true", "false"]),
         DeclareLaunchArgument("allow_fake_execution", default_value="false", choices=["true", "false"]),
-        DeclareLaunchArgument("jaw_secured", default_value="true", choices=["true", "false"],
-                              description="Synthetic jaw is fixed; false exercises strict visibility interlock"),
         DeclareLaunchArgument("perception_config", default_value=str(Path(get_package_share_directory("dental_perception")) / "config/perception.yaml")),
         DeclareLaunchArgument("workcell_config", default_value=str(description / "config/workcell.sim.yaml")),
         DeclareLaunchArgument("tool_geometry_file", default_value=str(description / "config/tool_geometry.yaml")),
@@ -45,7 +43,6 @@ def generate_launch_description():
             launch_arguments={
                 "enable_perception": "true",
                 "reliable_images": "true",
-                "jaw_secured": LaunchConfiguration("jaw_secured"),
                 "perception_config": LaunchConfiguration("perception_config"),
                 "allow_fake_execution": LaunchConfiguration("allow_fake_execution"),
                 "launch_rviz": LaunchConfiguration("launch_rviz"),

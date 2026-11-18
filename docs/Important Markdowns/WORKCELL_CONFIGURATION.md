@@ -182,17 +182,18 @@ The wrist localisation overlay redraws the current frame, shows accepted scene a
 stable, and otherwise labels rejection/reacquisition. Old blemish markers clear
 when stability is lost.
 
-All four markers move rigidly with the jaw. When unlocked, moving it invalidates
-the scene until the replacement pose settles. When locked for a cycle, a shift
-over 3 mm / 0.02 rad invalidates the cycle without moving the frozen scene. The
-supervisor cancels its active motion goal; the motion node repeatedly requests
-MoveIt stop until the cancelled execution returns. The jaw unlocks only after a
-terminal motion result. An unconfirmed stop leaves it locked and blocks new cycles.
-The operator-confirmed secured-fixture mode allows up to 30 seconds of marker
-occlusion while locked, with fresh RGB-D/TF continuing. It never permits an invalid
-measurement or visible shift. Set jaw_secured:=false for strict visibility loss.
-The supervisor starts at the configured overview, requires four markers there,
-and requires fresh settled observations after each return to inspection.
+All four markers move rigidly with the jaw. In live localisation mode, moving
+it invalidates the current tracking until the replacement pose settles. The
+supervisor enables this mode at overview, acquires all four markers and locks
+the accepted scene before inspection/treatment. While locked, localisation is
+paused and the saved mesh/TF pose stays fixed without any marker-visibility timer
+or heartbeat requirement. Marker observations do not alter or cancel a cycle.
+The jaw is assumed fixed during that cycle; physical changes are incorporated
+when live localisation resumes afterward. Each inspection still needs fresh
+registered RGB-D, independently of ArUco visibility. The jaw unlocks only after
+a terminal motion result. An unconfirmed stop leaves it locked and blocks new cycles.
+The existing lock_jaw service and jaw_locked topic expose these modes for idle
+localisation demonstrations; see the perception runbook.
 
 | Frame | CAD X (mm) | CAD Y (mm) | CAD Z (mm) | Yaw (degrees) |
 | --- | ---: | ---: | ---: | ---: |

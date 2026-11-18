@@ -57,6 +57,7 @@ class Fixture(SyntheticCameras):
         self.scenario, self.fail_next = "clean", False
         self.applied, self.stable, self.red, self.findings = None, False, [], None
         self.tracking = None
+        self.locked,self.release_hold=False,False
         self.localisation_preview, self.inspection_preview = None, None
         self.scene_moves, self.hold_next, self.holding, self.cancel_seen = 0, False, False, False
         # Keep assertions/clients separate from the camera's mutually exclusive rendering callback.
@@ -68,6 +69,8 @@ class Fixture(SyntheticCameras):
                      self.monitor.create_subscription(MarkerArray, "/dental/perception/blemishes", lambda m: setattr(self, "red", m.markers), qos, callback_group=self.monitor_group),
                      self.monitor.create_subscription(DentalFindingArray, "/dental/perception/findings", lambda m: setattr(self, "findings", m), 10, callback_group=self.monitor_group)]
         self.subs.extend([
+            self.monitor.create_subscription(Bool,"/dental/workcell/jaw_locked",
+                lambda m:setattr(self,"locked",m.data),qos,callback_group=self.monitor_group),
             self.monitor.create_subscription(JawTracking, "/dental/perception/jaw_tracking",
                                      lambda m: setattr(self, "tracking", m), 10, callback_group=self.monitor_group),
             self.monitor.create_subscription(Image, "/dental/perception/localisation_overlay",
@@ -112,17 +115,18 @@ class Fixture(SyntheticCameras):
             result.message = "Injected planning failure"
             goal.abort(); return result
         if self.hold_next and len(self.moves)>1:
-            self.hold_next, self.holding = False, True
-            deadline = time.monotonic()+12
-            while not goal.is_cancel_requested and time.monotonic() < deadline:
+            self.hold_next, self.holding, self.release_hold = False, True, False
+            deadline = time.monotonic()+60
+            while rclpy.ok() and not goal.is_cancel_requested and not self.release_hold and time.monotonic() < deadline:
                 time.sleep(.02)
             self.holding = False
             if goal.is_cancel_requested:
                 self.cancel_seen = True
                 result.message = "Held mock motion cancelled"
                 goal.canceled(); return result
-            result.message = "Held mock motion was not cancelled"
-            goal.abort(); return result
+            if not self.release_hold:
+                result.message = "Held mock motion timed out"
+                goal.abort(); return result
         p = goal.request.target_pose.pose
         desired = matrix([p.position.x, p.position.y, p.position.z],
                          [p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w])
@@ -213,13 +217,12 @@ def main():
         if args.moveit:
             workflow = start("workflow", ["ros2", "launch", "dental_bringup", "fake_workflow.launch.py",
                   "enable_perception:=true", "allow_fake_execution:="+str(not args.execution_disabled).lower(),
-                  "launch_rviz:="+str(args.rviz).lower(), "ros_domain_id:=96", "jaw_secured:=true", "reliable_images:=true"])
+                  "launch_rviz:="+str(args.rviz).lower(), "ros_domain_id:=96", "reliable_images:=true"])
         else:
             perception=start("perception", ["ros2", "run", "dental_perception", "perception_node", "--ros-args", "-p", "reliable_images:=true"])
             start("targets", ["ros2", "run", "dental_target_manager", "target_manager_node"])
-            workcell=start("workcell", ["ros2", "run", "dental_workcell", "workcell_node", "--ros-args", "--params-file",
-                 str(DESCRIPTION/"config/workcell.sim.yaml"), "-p", "enable_localization:=true", "-p", "jaw_secured:=true",
-                 "-p", "maximum_occlusion_s:=3.0"])
+            start("workcell", ["ros2", "run", "dental_workcell", "workcell_node", "--ros-args", "--params-file",
+                 str(DESCRIPTION/"config/workcell.sim.yaml"), "-p", "enable_localization:=true"])
             supervisor = start("supervisor", ["ros2", "run", "dental_supervisor", "supervisor_node", "--ros-args", "-p", "allow_execution_requests:=true"])
         cycle = ActionClient(node.monitor, RunCycle, "/dental/supervisor/run_cycle")
         assert cycle.wait_for_server(timeout_sec=60), "Supervisor unavailable"
@@ -430,65 +433,50 @@ def main():
             assert abs(node.applied.pose.position.z)<1e-10
             print("PASS: stationary submillimetre noise does not move the scene; jaw stays on table",flush=True)
             lock_jaw(True)
-            frozen_x = node.scene["jaw_model"].pose.position.x
-            node.jaw[0, 3] += .01
+            eventually(lambda:node.locked)
+            frozen_x=node.scene["jaw_model"].pose.position.x
+            node.jaw[0,3]+=.01
             time.sleep(1.5)
-            assert not node.stable and node.scene["jaw_model"].pose.position.x == frozen_x
-            assert not any(m.action==m.ADD for m in node.red), "Stale blemishes remain after jaw moved"
+            assert node.stable and node.scene["jaw_model"].pose.position.x==frozen_x
             lock_jaw(False)
-            eventually(lambda:node.stable and abs(node.applied.pose.position.x-.55)<.003)
-            node.jaw[0, 3] -= .01
+            eventually(lambda:not node.locked and node.stable and abs(node.applied.pose.position.x-.55)<.003)
+            node.jaw[0,3]-=.01
             eventually(lambda:node.stable and abs(node.applied.pose.position.x-.54)<.003)
-            lock_jaw(True); node.send_markers = False; time.sleep(1.5)
-            assert node.stable, "Secured fixture should allow short marker occlusion"
-            time.sleep(2.5)
-            assert not node.stable, "Repeated occlusion must not extend the deadline"
-            lock_jaw(False); node.send_markers = True
-            eventually(lambda:node.stable)
-            print("PASS: locked jaw shift/tracking loss invalidates stability without moving frozen geometry; unlock recovers", flush=True)
+            print("PASS: cycle snapshot ignores observations; live localisation updates the jaw after unlock",flush=True)
+
             node.send_markers=False
             eventually(lambda:not node.stable)
-            node.send_markers=True
-            eventually(lambda:node.stable)
-            print("PASS: tracking loss also invalidates an unlocked scene; settled reacquisition recovers",flush=True)
-            lock_jaw(True);node.send_depth=False
-            eventually(lambda:not node.stable,seconds=3)
-            node.send_depth=True;time.sleep(1.5)
-            assert not node.stable,"A locked camera fault must stay latched until cycle unlock"
-            lock_jaw(False);eventually(lambda:node.stable)
-            print("PASS: secured fixture never excuses RGB-D loss; locked faults remain latched",flush=True)
+            node.send_markers=True;eventually(lambda:node.stable)
             render=node.render
             def out_of_range(camera_from_base):
                 colour,depth=render(camera_from_base);depth[:]=np.nan
                 return colour,depth
-            lock_jaw(True);node.render=out_of_range
+            node.render=out_of_range
             eventually(lambda:not node.stable,seconds=3)
-            node.render=render;lock_jaw(False);eventually(lambda:node.stable)
-            lock_jaw(True);node.send_markers=False;node.render=out_of_range
-            time.sleep(1.2)
-            assert node.stable,"Fresh out-of-range images may coast only with an occluded secured fixture"
-            node.render=render;node.send_markers=True
-            eventually(lambda:node.applied is not None and node.stable and node.tracking.state==JawTracking.TRACKING)
-            lock_jaw(False);eventually(lambda:node.stable)
-            print("PASS: visible markers with bad depth stop; blind fresh out-of-range transit is bounded and reacquires",flush=True)
-            markers=node.markers[:]
-            lock_jaw(True);node.markers=markers[:2];time.sleep(1.)
-            assert node.stable,"Valid partial visibility may use the bounded secured-fixture interval"
-            node.jaw[0,3]+=.01
-            eventually(lambda:not node.stable,seconds=3)
-            node.jaw[0,3]-=.01;node.markers=markers;lock_jaw(False)
-            eventually(lambda:node.stable)
-            print("PASS: two visible markers still detect jaw displacement during a frozen pass",flush=True)
-            node.hold_next,node.scenario,node.moves=True,"persistent",[]
-            held=wait(cycle.send_goal_async(RunCycle.Goal(execute=True)))
-            eventually(lambda:node.holding)
-            node.jaw[0,3]+=.01
-            cancelled=wait(held.get_result_async(),12).result
-            assert not cancelled.success and node.cancel_seen and len(node.moves)==2, cancelled
-            eventually(lambda:node.stable and abs(node.applied.pose.position.x-.55)<.003)
-            node.jaw[0,3]-=.01
-            eventually(lambda:node.stable and abs(node.applied.pose.position.x-.54)<.003)
-            print("PASS: jaw motion cancels an active cycle waypoint before any further motion; unlocked scene reacquires",flush=True)
+            node.render=render;eventually(lambda:node.stable)
+            print("PASS: localisation mode still validates visible markers, depth and stability",flush=True)
+
+            # Hold a real supervisor waypoint longer than the removed 30-second restriction.
+            node.hold_next,node.scenario,node.moves=True,"clean",[]
+            phases=[]
+            held=wait(cycle.send_goal_async(RunCycle.Goal(execute=True),
+                feedback_callback=lambda m:phases.append(m.feedback.phase)))
+            assert held.accepted
+            eventually(lambda:node.holding and node.locked)
+            frozen=copy.deepcopy(node.scene["jaw_model"].pose)
+            freeze_time=node.get_clock().now().nanoseconds
+            node.send_markers,node.send_rgb,node.send_depth=False,False,False
+            time.sleep(31.5)
+            assert node.stable and node.holding and not node.cancel_seen
+            assert node.scene["jaw_model"].pose==frozen
+            assert node.applied.header.stamp.sec*10**9+node.applied.header.stamp.nanosec<=freeze_time
+            node.send_rgb,node.send_depth,node.release_hold=True,True,True
+            result=wait(held.get_result_async(),20).result
+            assert result.success and result.treated_count==0,result
+            assert len(node.moves)==2 and "REACQUIRING_JAW" not in phases
+            node.send_markers=True
+            eventually(lambda:node.stable and not node.locked)
+            print("PASS: no marker/camera heartbeat or 30-second limit during motion; marker-free RGB-D inspection succeeds",flush=True)
             # Check table-derived bounds independently of camera field of view.
             stop(perception)
             observations=node.create_publisher(PoseWithCovarianceStamped,"/dental/perception/jaw_pose",10)
@@ -517,11 +505,14 @@ def main():
             assert not result.success and len(node.moves) == 1 and result.treated_count == 0
             print("PASS: planning failure stops all subsequent motions", flush=True)
             inspect = ActionClient(node.monitor, InspectTeeth, "/dental/perception/inspect")
+            eventually(lambda:node.stable)
+            lock_jaw(True)
             node.send_depth = False; time.sleep(.8)
             result = wait(wait(inspect.send_goal_async(InspectTeeth.Goal())).get_result_async(), 12).result
             assert not result.success and "fresh" in result.message
             print("PASS: missing depth fails inspection rather than reporting clean", flush=True)
             node.send_depth = True
+            lock_jaw(False);eventually(lambda:node.stable)
             stop(supervisor)
             real_supervisor = start("real_gate", ["ros2", "run", "dental_supervisor", "supervisor_node", "--ros-args", "-p", "allow_execution_requests:=true", "-p", "robot_mode:=real"])
             time.sleep(3)
@@ -534,19 +525,6 @@ def main():
             time.sleep(3)
             assert not wait(cycle.send_goal_async(goal)).accepted
             print("PASS: provisional workcell cannot authorize a real autonomous cycle", flush=True)
-            stop(workcell)
-            node.monitor.destroy_client(jaw_lock)
-            node.stable=False;node.applied=None
-            start("strict_workcell",["ros2","run","dental_workcell","workcell_node","--ros-args",
-                  "--params-file",str(DESCRIPTION/"config/workcell.sim.yaml"),
-                  "-p","enable_localization:=true","-p","jaw_secured:=false"])
-            jaw_lock=node.monitor.create_client(SetBool,"/dental/workcell/lock_jaw")
-            assert jaw_lock.wait_for_service(timeout_sec=15)
-            eventually(lambda:node.stable and node.applied is not None,seconds=15)
-            lock_jaw(True);node.send_markers=False
-            eventually(lambda:not node.stable,seconds=3)
-            node.send_markers=True;lock_jaw(False);eventually(lambda:node.stable)
-            print("PASS: strict visibility mode stops immediately on missing markers",flush=True)
         print("All synthetic regression checks passed. No physical hardware was used.", flush=True)
     except KeyboardInterrupt:
         print("Stopping synthetic workflow.", flush=True)
@@ -560,6 +538,7 @@ def main():
             print("\n", path.name, "\n", path.read_text()[-5500:], flush=True)
         raise
     finally:
+        node.release_hold=True
         for process, stream in reversed(processes): stop(process); stream.close()
         executor.shutdown(timeout_sec=3)
         rclpy.try_shutdown(); thread.join(timeout=3); node.monitor.destroy_node(); node.destroy_node()

@@ -331,6 +331,7 @@ private:
     bool locked = false;
     try {
       const bool execute = handle->get_goal()->execute;
+      lock_jaw(false);  // Overview is the explicit live-localisation stage of each cycle.
       cycle_phase(handle,"MOVING_TO_OVERVIEW",0);
       const auto position=get_parameter("overview_position_m").as_double_array();
       const tf2::Transform overview(facing(tf2::Vector3(0,0,1),tf2::Vector3(1,0,0)),
@@ -377,10 +378,6 @@ private:
       std::map<std::string, int> attempts;
       const int maximum = get_parameter("maximum_attempts").as_int();
       for (int round = 0; round < 31; ++round) {
-        if(execute){
-          cycle_phase(handle,"REACQUIRING_JAW",result->treated_count);
-          wait_for_jaw(now().nanoseconds());
-        }
         cycle_phase(handle, "INSPECTING", result->treated_count);
         auto findings = inspect(handle->get_goal()->region_id);
         if (!jaw_stable_)

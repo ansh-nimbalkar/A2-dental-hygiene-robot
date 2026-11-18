@@ -142,9 +142,9 @@ cycle. Physical perception accuracy and the assumed brush TCP need lab verificat
 tool actuation and physical brushing are not implemented. See the
 [perception setup and verification guide](docs/Important%20Markdowns/PERCEPTION_HANDOFF.md).
 That guide includes the ordered lab runbook: factory calibration extraction,
-the wrist camera, separate perception checks and integrated execution. The secured
-jaw permits at most 30 seconds of marker occlusion within a locked pass; invalid
-RGB-D/TF, visible jaw motion or an expired interval cancels the motion.
+the wrist camera, separate perception checks and integrated execution. Overview
+localises the jaw, then the cycle uses that saved pose without continuous marker
+tracking. Live localisation resumes between cycles; inspections still require fresh RGB-D.
 See [simulation workcell and end-effector configuration](docs/Important%20Markdowns/WORKCELL_CONFIGURATION.md)
 for the tabletop datum, jaw v12 tooth frames, safety boundaries, the combined-UR5e
 fake/real workflows, mounting requirements and the recorded verification results.
