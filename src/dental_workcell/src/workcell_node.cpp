@@ -18,6 +18,11 @@
 #include "shape_msgs/msg/mesh.hpp"
 
 #include "geometry_msgs/msg/pose.hpp"
+#include "geometry_msgs/msg/pose_stamped.hpp"
+#include "geometry_msgs/msg/pose_with_covariance_stamped.hpp"
+#include "std_msgs/msg/bool.hpp"
+#include "dental_interfaces/msg/jaw_tracking.hpp"
+#include "std_srvs/srv/set_bool.hpp"
 #include "moveit_msgs/msg/collision_object.hpp"
 #include "moveit_msgs/srv/apply_planning_scene.hpp"
 #include "moveit_msgs/srv/get_planning_scene.hpp"
@@ -279,9 +284,223 @@ class WorkcellNode : public rclcpp::Node {
         enabled_ids.size(),
         disabled_ids.size(),
         frame.c_str());
+    if (get_parameter_or<bool>("enable_localization", false)) {
+      setup_localization(frame, apply_scene);
+    }
   }
 
  private:
+  static double pose_distance(const geometry_msgs::msg::Pose &a,
+                              const geometry_msgs::msg::Pose &b) {
+    return std::hypot(std::hypot(a.position.x-b.position.x, a.position.y-b.position.y),
+                      a.position.z-b.position.z);
+  }
+  static double pose_angle(const geometry_msgs::msg::Pose &a,
+                           const geometry_msgs::msg::Pose &b) {
+    const auto &q=a.orientation; const auto &r=b.orientation;
+    return 2*std::acos(std::min(1.0,std::abs(q.x*r.x+q.y*r.y+q.z*r.z+q.w*r.w)));
+  }
+  void health(bool stable) {
+    stable_=stable;
+    std_msgs::msg::Bool message;message.data=stable;stable_pub_->publish(message);
+  }
+  void acknowledge(const builtin_interfaces::msg::Time &stamp) {
+    geometry_msgs::msg::PoseStamped message;
+    message.header.frame_id=localization_frame_;message.header.stamp=stamp;
+    message.pose=current_jaw_pose_;jaw_pose_pub_->publish(message);localized_=true;
+  }
+  void invalidate_tracking() {
+    if(jaw_locked_)lock_fault_=true;
+    jaw_candidates_.clear();
+    ++tracking_generation_;
+    health(false);
+  }
+  void setup_localization(const std::string &frame,
+                         const rclcpp::Client<ApplyScene>::SharedPtr &client) {
+    localization_frame_=frame;runtime_apply_=client;
+    jaw_secured_=get_parameter_or<bool>("jaw_secured",false);
+    maximum_occlusion_s_=get_parameter_or<double>("maximum_occlusion_s",30.);
+    if(!std::isfinite(maximum_occlusion_s_) || maximum_occlusion_s_<=0 || maximum_occlusion_s_>60)
+      throw std::runtime_error("maximum_occlusion_s must be in (0,60]");
+    if(jaw_secured_)RCLCPP_WARN(get_logger(),"Secured-jaw mode: marker occlusion allowed for at most %.1f s while scene is locked",
+                               maximum_occlusion_s_);
+    const auto jaw_frame=get_parameter("objects.jaw_model.tf_frame").as_string();
+    auto it=std::find_if(workcell_transforms_.begin(),workcell_transforms_.end(),
+        [&](const auto &t){return t.child_frame_id==jaw_frame;});
+    if(it==workcell_transforms_.end())throw std::runtime_error("Localisation requires an enabled jaw frame");
+    jaw_tf_index_=std::distance(workcell_transforms_.begin(),it);
+    current_jaw_pose_=read_pose("objects.jaw_model.","jaw_model");
+    table_pose_=read_pose("objects.tabletop.","tabletop");
+    table_dimensions_=get_parameter("objects.tabletop.dimensions_m").as_double_array();
+    if(table_dimensions_.size()!=3 || 1-2*(table_pose_.orientation.x*table_pose_.orientation.x+
+        table_pose_.orientation.y*table_pose_.orientation.y)<std::cos(.001))
+      throw std::runtime_error("Jaw localisation requires a horizontal tabletop");
+    table_height_=table_pose_.position.z+table_dimensions_[2]/2.;
+    const auto &tq=table_pose_.orientation;
+    table_yaw_=std::atan2(2*(tq.w*tq.z+tq.x*tq.y),1-2*(tq.y*tq.y+tq.z*tq.z));
+    jaw_pose_pub_=create_publisher<geometry_msgs::msg::PoseStamped>(
+        "/dental/workcell/jaw_pose",rclcpp::QoS(1).transient_local());
+    stable_pub_=create_publisher<std_msgs::msg::Bool>(
+        "/dental/workcell/jaw_stable",rclcpp::QoS(1).transient_local());
+    health(false);
+    jaw_lock_service_=create_service<std_srvs::srv::SetBool>("/dental/workcell/lock_jaw",
+        [this](const std_srvs::srv::SetBool::Request::SharedPtr request,
+               std_srvs::srv::SetBool::Response::SharedPtr response){
+          if(request->data && (updating_jaw_ || !localized_ || !stable_)) {
+            response->success=false;response->message="Wait for a verified, stable jaw scene update";return;
+          }
+          jaw_locked_=request->data;response->success=true;
+          if(!jaw_locked_){jaw_candidates_.clear();lock_fault_=false;occluded_=false;}
+          response->message=jaw_locked_?"Jaw scene locked for cycle":"Jaw localisation updates enabled";
+        });
+    jaw_subscription_=create_subscription<geometry_msgs::msg::PoseWithCovarianceStamped>(
+        "/dental/perception/jaw_pose",10,
+        [this](geometry_msgs::msg::PoseWithCovarianceStamped::ConstSharedPtr message){
+          try{update_jaw(*message);}catch(const std::exception &e){
+            invalidate_tracking();RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),3000,"Jaw update rejected: %s",e.what());
+          }
+        });
+    tracking_subscription_=create_subscription<dental_interfaces::msg::JawTracking>(
+        "/dental/perception/jaw_tracking",10,
+        [this](dental_interfaces::msg::JawTracking::ConstSharedPtr message){
+          const double age=(now()-rclcpp::Time(message->header.stamp)).seconds();
+          if(message->header.frame_id!=localization_frame_ || age<-.1 || age>.7 ||
+             message->state==message->INVALID || message->state>message->INVALID){
+            invalidate_tracking();return;
+          }
+          last_tracking_status_=std::chrono::steady_clock::now();
+          if(message->state!=message->OCCLUDED)return;
+          if(!jaw_secured_ || !jaw_locked_ || !stable_ || lock_fault_){invalidate_tracking();return;}
+          if(!occluded_){
+            occluded_=true;occlusion_started_=last_tracking_status_;jaw_candidates_.clear();
+          }
+          jaw_candidates_.clear();
+        });
+    update_watchdog_=create_wall_timer(std::chrono::milliseconds(100),[this](){
+      const auto current=std::chrono::steady_clock::now();
+      if(stable_ && ((current-(occluded_?last_tracking_status_:last_valid_sample_)>1500ms) ||
+          (occluded_ && std::chrono::duration<double>(current-occlusion_started_).count()>maximum_occlusion_s_))) {
+        invalidate_tracking();
+        RCLCPP_WARN(get_logger(),"Jaw tracking lost; scene frozen until settled reacquisition");
+      }
+      if(updating_jaw_ && std::chrono::steady_clock::now()>update_deadline_){
+        runtime_apply_->remove_pending_request(pending_update_id_);
+        health(false);RCLCPP_FATAL(get_logger(),"Jaw scene update timed out; stopping workcell to avoid inconsistent TF/geometry");
+        rclcpp::shutdown();
+      }
+    });
+  }
+  void update_jaw(const geometry_msgs::msg::PoseWithCovarianceStamped &message) {
+    const double age=(now()-rclcpp::Time(message.header.stamp)).seconds();
+    if(message.header.frame_id!=localization_frame_ || age<-.1 || age>1.5 ||
+       rclcpp::Time(message.header.stamp).nanoseconds()==0)
+      throw std::runtime_error("Jaw observation has a stale/wrong frame or timestamp");
+    auto pose=message.pose.pose;auto &p=pose.position;auto &q=pose.orientation;
+    for(double v:{p.x,p.y,p.z,q.x,q.y,q.z,q.w})if(!std::isfinite(v))throw std::runtime_error("Non-finite jaw pose");
+    const double norm=std::sqrt(q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w);
+    if(std::abs(norm-1)>.01)throw std::runtime_error("Invalid jaw quaternion");
+    q.x/=norm;q.y/=norm;q.z/=norm;q.w/=norm;
+    if(1-2*(q.x*q.x+q.y*q.y)<std::cos(3.141592653589793/180))
+      throw std::runtime_error("Jaw tilt exceeds the horizontal-table model");
+    if(std::abs(p.z-table_height_)>.002)
+      throw std::runtime_error("Jaw base Z="+std::to_string(p.z)+" differs from tabletop Z="+std::to_string(table_height_));
+    const double yaw=std::atan2(2*(q.w*q.z+q.x*q.y),1-2*(q.y*q.y+q.z*q.z));
+    p.z=table_height_;q.x=0;q.y=0;q.z=std::sin(yaw/2);q.w=std::cos(yaw/2);
+    const double ct=std::cos(table_yaw_),st=std::sin(table_yaw_);
+    const double ex=std::abs(ct)*table_dimensions_[0]/2+std::abs(st)*table_dimensions_[1]/2;
+    const double ey=std::abs(st)*table_dimensions_[0]/2+std::abs(ct)*table_dimensions_[1]/2;
+    const auto minimum=get_parameter_or<std::vector<double>>("jaw_bounds_min_m",
+        {table_pose_.position.x-ex,table_pose_.position.y-ey,table_height_-.002});
+    const auto maximum=get_parameter_or<std::vector<double>>("jaw_bounds_max_m",
+        {table_pose_.position.x+ex,table_pose_.position.y+ey,table_height_+.002});
+    if(minimum.size()!=3 || maximum.size()!=3)throw std::runtime_error("Invalid jaw localisation bounds");
+    const double xyz[]={p.x,p.y,p.z};
+    for(int i=0;i<3;++i){
+      const double covariance=message.pose.covariance[i*7];
+      if(!std::isfinite(covariance) || covariance<0 || covariance>.0001)
+        throw std::runtime_error("Jaw covariance exceeds the 10 mm standard-deviation limit on axis "+std::to_string(i));
+      if(xyz[i]<minimum[i] || xyz[i]>maximum[i])
+        throw std::runtime_error("Jaw axis "+std::to_string(i)+"="+std::to_string(xyz[i])+
+                                 " outside ["+std::to_string(minimum[i])+","+std::to_string(maximum[i])+"]");
+    }
+    // The v12 CAD footprint is 188 x 187.2 mm. Check the whole oriented base,
+    // rather than an unrelated hard-coded centre box.
+    const auto footprint=get_parameter_or<std::vector<double>>("jaw_footprint_size_m",{.188,.1872});
+    if(footprint.size()!=2 || footprint[0]<=0 || footprint[1]<=0)
+      throw std::runtime_error("Invalid jaw footprint dimensions");
+    const double dx=p.x-table_pose_.position.x,dy=p.y-table_pose_.position.y;
+    const double relative=yaw-table_yaw_,c=std::abs(std::cos(relative)),s=std::abs(std::sin(relative));
+    if(std::abs(ct*dx+st*dy)+(c*footprint[0]+s*footprint[1])/2>table_dimensions_[0]/2 ||
+       std::abs(-st*dx+ct*dy)+(s*footprint[0]+c*footprint[1])/2>table_dimensions_[1]/2)
+      throw std::runtime_error("Jaw footprint extends beyond the configured tabletop");
+    const auto received=std::chrono::steady_clock::now();
+    if(rclcpp::Time(message.header.stamp).nanoseconds()<=last_jaw_stamp_)return;
+    last_jaw_stamp_=rclcpp::Time(message.header.stamp).nanoseconds();
+    last_valid_sample_=received;
+    if(jaw_locked_){
+      if(occluded_ && std::chrono::duration<double>(received-occlusion_started_).count()>maximum_occlusion_s_)
+        invalidate_tracking();
+      if(pose_distance(pose,current_jaw_pose_)>.003 || pose_angle(pose,current_jaw_pose_)>.02)
+        invalidate_tracking();
+      if(lock_fault_ || !stable_)return;
+      if(occluded_){
+        geometry_msgs::msg::PoseStamped sample;sample.header=message.header;sample.pose=pose;
+        jaw_candidates_.push_back(sample);
+        if(jaw_candidates_.size()<3 ||
+           (rclcpp::Time(message.header.stamp)-rclcpp::Time(jaw_candidates_.front().header.stamp)).seconds()<.8)return;
+        occluded_=false;jaw_candidates_.clear();
+      }
+      acknowledge(message.header.stamp);
+      return;
+    }
+    if(updating_jaw_){
+      if(pose_distance(pose,pending_jaw_pose_)>.002 || pose_angle(pose,pending_jaw_pose_)>.01)invalidate_tracking();
+      return;
+    }
+    if(localized_ && stable_ && pose_distance(pose,current_jaw_pose_)<.002 && pose_angle(pose,current_jaw_pose_)<.01){
+      jaw_candidates_.clear();acknowledge(message.header.stamp);return;
+    }
+    health(false);
+    if(!jaw_candidates_.empty() &&
+       (pose_distance(pose,jaw_candidates_.front().pose)>.002 || pose_angle(pose,jaw_candidates_.front().pose)>.01)){
+      jaw_candidates_.clear();++tracking_generation_;
+    }
+    geometry_msgs::msg::PoseStamped sample;sample.header=message.header;sample.pose=pose;
+    jaw_candidates_.push_back(sample);
+    if(jaw_candidates_.size()<3 ||
+       (rclcpp::Time(message.header.stamp)-rclcpp::Time(jaw_candidates_.front().header.stamp)).seconds()<.8)return;
+    double x=0,y=0,sy=0,cy=0;
+    for(const auto &entry:jaw_candidates_){
+      x+=entry.pose.position.x;y+=entry.pose.position.y;
+      const auto &r=entry.pose.orientation;const double a=2*std::atan2(r.z,r.w);sy+=std::sin(a);cy+=std::cos(a);
+    }
+    p.x=x/jaw_candidates_.size();p.y=y/jaw_candidates_.size();
+    const double settled_yaw=std::atan2(sy,cy);q.z=std::sin(settled_yaw/2);q.w=std::cos(settled_yaw/2);
+    jaw_candidates_.clear();
+    if(localized_ && pose_distance(pose,current_jaw_pose_)<.002 && pose_angle(pose,current_jaw_pose_)<.01){
+      health(true);acknowledge(message.header.stamp);return;
+    }
+    auto request=std::make_shared<ApplyScene::Request>();
+    request->scene.is_diff=true;request->scene.robot_state.is_diff=true;
+    moveit_msgs::msg::CollisionObject object;object.id="jaw_model";
+    object.header.frame_id=localization_frame_;object.pose=pose;
+    object.operation=object.MOVE;request->scene.world.collision_objects.push_back(object);
+    updating_jaw_=true;pending_jaw_pose_=pose;update_deadline_=std::chrono::steady_clock::now()+3s;
+    const auto stamp=message.header.stamp;
+    const auto generation=tracking_generation_;
+    auto pending=runtime_apply_->async_send_request(request,
+        [this,pose,stamp,generation](rclcpp::Client<ApplyScene>::SharedFuture future){
+          updating_jaw_=false;
+          if(!future.get()->success){health(false);RCLCPP_ERROR(get_logger(),"MoveIt rejected jaw pose update");return;}
+          current_jaw_pose_=pose;auto &t=workcell_transforms_.at(jaw_tf_index_).transform;
+          t.translation.x=pose.position.x;t.translation.y=pose.position.y;t.translation.z=pose.position.z;
+          t.rotation=pose.orientation;
+          health(generation==tracking_generation_ && std::chrono::steady_clock::now()-last_valid_sample_<1500ms);
+          acknowledge(stamp);
+        });
+    pending_update_id_=pending.request_id;
+  }
+
   template <typename Service>
   typename Service::Response::SharedPtr request_scene(
       const typename rclcpp::Client<Service>::SharedPtr &client,
@@ -484,6 +703,12 @@ class WorkcellNode : public rclcpp::Node {
 
     object.meshes.push_back(*mesh_message);
     object.mesh_poses.push_back(read_pose(prefix, id));
+    if(id=="jaw_model"){
+      // MOVE changes the object frame in this MoveIt version, not mesh_poses.
+      object.pose=object.mesh_poses.front();
+      object.mesh_poses.front()=geometry_msgs::msg::Pose();
+      object.mesh_poses.front().orientation.w=1.0;
+    }
 
     object.operation = moveit_msgs::msg::CollisionObject::ADD;
 
@@ -504,6 +729,28 @@ class WorkcellNode : public rclcpp::Node {
       tf_broadcaster_;
 
   rclcpp::TimerBase::SharedPtr tf_timer_;
+  std::string localization_frame_;
+  std::size_t jaw_tf_index_=0;
+  geometry_msgs::msg::Pose current_jaw_pose_,pending_jaw_pose_,table_pose_;
+  std::vector<geometry_msgs::msg::PoseStamped> jaw_candidates_;
+  std::vector<double> table_dimensions_;
+  double table_height_=0,table_yaw_=0;
+  uint64_t tracking_generation_=0;
+  int64_t last_jaw_stamp_=0;
+  bool updating_jaw_=false,jaw_locked_=false,localized_=false,stable_=false;
+  bool jaw_secured_=false,lock_fault_=false,occluded_=false;
+  double maximum_occlusion_s_=30.;
+  std::chrono::steady_clock::time_point last_tracking_status_,occlusion_started_;
+  std::chrono::steady_clock::time_point last_valid_sample_;
+  int64_t pending_update_id_=0;
+  std::chrono::steady_clock::time_point update_deadline_;
+  rclcpp::Client<ApplyScene>::SharedPtr runtime_apply_;
+  rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr jaw_pose_pub_;
+  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr stable_pub_;
+  rclcpp::Subscription<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr jaw_subscription_;
+  rclcpp::Subscription<dental_interfaces::msg::JawTracking>::SharedPtr tracking_subscription_;
+  rclcpp::Service<std_srvs::srv::SetBool>::SharedPtr jaw_lock_service_;
+  rclcpp::TimerBase::SharedPtr update_watchdog_;
 };
 
 int main(int argc, char **argv) {

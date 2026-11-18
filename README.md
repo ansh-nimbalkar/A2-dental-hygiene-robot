@@ -98,20 +98,35 @@ source install/local_setup.bash
 ```
 
 Start the supervisor, motion planner, workcell, driver and RViz together.
-This fake command uses the agreed provisional mounting transform:
+The mounting and brush geometry defaults come from `tool_geometry.yaml`:
 
 ```bash
-ros2 launch dental_bringup fake_workflow.launch.py \
-  mount_parent:=tool0 mount_xyz:="0 0 0.028" \
-  mount_rpy:="3.141592653589793 0 0"
+ros2 launch dental_bringup fake_workflow.launch.py
 ```
 
+For the full perception-guided simulation with synthetic wrist RGB-D/ArUco camera,
+RViz and fake execution enabled:
+
+```bash
+ros2 launch dental_bringup simulation.launch.py allow_fake_execution:=true
+```
+
+Use domain 96 in client terminals for this simulation. Send a RunCycle action
+to move to a configurable table overview, acquire all four markers, then inspect
+and visit affected teeth; the launch stays open until Ctrl+C. `scenario:=clean` selects
+a jaw without ink; the default persistent mark remains unresolved after three visits.
+The regression runner under `scripts/tests` is separate from normal startup.
+
 Execution is disabled by default. `allow_fake_execution:=true` enables mock
-execution. Use `ROS_DOMAIN_ID=87` and `ROS_LOCALHOST_ONLY=1` in client terminals;
-`ros_domain_id` can select another unused domain.
+execution. The fake/real workflow entry points use domain 87; the full simulation
+uses domain 96. Set the matching `ROS_DOMAIN_ID` and `ROS_LOCALHOST_ONLY=1` in
+client terminals; `ros_domain_id` can select another unused domain.
 
 For the physical UR5e, use `real_workflow.launch.py` with the robot IP, matching
 robot calibration, measured mounting transform and a calibrated real workcell.
+`launch_cameras:=true` starts the wrist RealSense with registered depth and factory
+CameraInfo. The wrist camera supplies both jaw localisation and blemish inspection;
+no overhead calibration is used.
 `allow_real_execution` defaults to false. See the
 [workcell guide](docs/Important%20Markdowns/WORKCELL_CONFIGURATION.md) for the
 command, required inputs and verification limits. Real hardware is not started
@@ -119,12 +134,19 @@ by the fake workflow. All maintained launch files are in `dental_bringup/launch`
 
 ## Development Status
 
-**Working supervisor, motion planning and integrated simulation workcell.**
+**Supervisor, motion planning and integrated workcell verified in simulation and on the lab UR5e.**
 
-The supervisor forwards pose actions to MoveIt-based motion planning. Perception,
-target selection, treatment cycles and tool actuation remain incomplete.
+The optional perception increment adds v12 marker localisation, registered RGB-D
+black blemish detection, target selection and a bounded non-contact inspection
+cycle. Physical perception accuracy and the assumed brush TCP need lab verification;
+tool actuation and physical brushing are not implemented. See the
+[perception setup and verification guide](docs/Important%20Markdowns/PERCEPTION_HANDOFF.md).
+That guide includes the ordered lab runbook: factory calibration extraction,
+the wrist camera, separate perception checks and integrated execution. The secured
+jaw permits at most 30 seconds of marker occlusion within a locked pass; invalid
+RGB-D/TF, visible jaw motion or an expired interval cancels the motion.
 See [simulation workcell and end-effector configuration](docs/Important%20Markdowns/WORKCELL_CONFIGURATION.md)
-for the tabletop datum, jaw v8 tooth frames, safety boundaries, the combined-UR5e
+for the tabletop datum, jaw v12 tooth frames, safety boundaries, the combined-UR5e
 fake/real workflows, mounting requirements and the recorded verification results.
 
 ## Contributors

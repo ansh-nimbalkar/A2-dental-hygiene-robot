@@ -5,6 +5,7 @@
 #include <exception>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -13,7 +14,9 @@
 
 #include "moveit_msgs/msg/display_trajectory.hpp"
 #include "moveit_msgs/srv/get_position_ik.hpp"
+#include "moveit_msgs/srv/get_cartesian_path.hpp"
 #include "moveit_msgs/srv/get_planning_scene.hpp"
+#include "moveit_msgs/srv/get_state_validity.hpp"
 
 #include "controller_manager_msgs/srv/list_hardware_components.hpp"
 #include "controller_manager_msgs/srv/list_controllers.hpp"
@@ -162,10 +165,19 @@ class MotionNode : public rclcpp::Node {
           }
 
           if (goal->target_pose.header.frame_id.empty() ||
-              !valid_pose(goal->target_pose.pose)) {
+              !valid_pose(goal->target_pose.pose) ||
+              (!goal->planning_mode.empty() && goal->planning_mode != "ompl" &&
+               goal->planning_mode != "cartesian")) {
             RCLCPP_WARN(
                 get_logger(),
                 "MoveToPose rejected: invalid target pose or frame");
+            return rclcpp_action::GoalResponse::REJECT;
+          }
+          if (!goal->cartesian_continuation.header.frame_id.empty() &&
+              (goal->cartesian_continuation.header.frame_id != goal->target_pose.header.frame_id ||
+               !valid_pose(goal->cartesian_continuation.pose) ||
+               (goal->planning_mode.empty() ? get_parameter("planning_mode").as_string() : goal->planning_mode) != "ompl")) {
+            RCLCPP_WARN(get_logger(), "Cartesian continuation requires an OMPL approach and valid pose in the same frame");
             return rclcpp_action::GoalResponse::REJECT;
           }
 
@@ -179,9 +191,7 @@ class MotionNode : public rclcpp::Node {
         },
 
         [](const std::shared_ptr<MoveGoalHandle>) {
-          // Cancellation will be implemented with explicit MoveIt
-          // interruption and state handling in a later step.
-          return rclcpp_action::CancelResponse::REJECT;
+          return rclcpp_action::CancelResponse::ACCEPT;
         },
 
         [this](const std::shared_ptr<MoveGoalHandle> goal_handle) {
@@ -194,6 +204,15 @@ class MotionNode : public rclcpp::Node {
             self->plan_pose(goal_handle);
           }).detach();
         });
+
+    cancel_watchdog_ = create_wall_timer(std::chrono::milliseconds(50), [this]() {
+      std::shared_ptr<MoveGoalHandle> active;
+      { std::lock_guard<std::mutex> lock(active_goal_mutex_); active = active_goal_.lock(); }
+      // Repeat stop until execution returns, including a cancel arriving just
+      // before execute() dispatches its controller goal.
+      if (active && active->is_canceling() && active->get_goal()->execute && move_group_ready_)
+        move_group_->stop();
+    });
 
     // Preserve the existing treatment interface.
     // Cleaning motions will be implemented separately.
@@ -251,7 +270,8 @@ class MotionNode : public rclcpp::Node {
   }
 
   bool set_seeded_joint_target(
-      const geometry_msgs::msg::PoseStamped &target, std::string &reason) {
+      const geometry_msgs::msg::PoseStamped &target,
+      const geometry_msgs::msg::PoseStamped &continuation, std::string &reason) {
     const auto state = move_group_->getCurrentState(2.0);
     if (!state) {
       reason = "Current robot state unavailable for IK";
@@ -278,6 +298,47 @@ class MotionNode : public rclcpp::Node {
     const auto *group = state->getJointModelGroup(planning_group_);
     std::vector<double> start_positions;
     state->copyJointGroupPositions(group, start_positions);
+    using Cartesian = moveit_msgs::srv::GetCartesianPath;
+    const bool check_continuation = !continuation.header.frame_id.empty();
+    rclcpp::Client<Cartesian>::SharedPtr cartesian;
+    if (check_continuation) {
+      cartesian = create_client<Cartesian>("/compute_cartesian_path");
+      if (!cartesian->wait_for_service(std::chrono::seconds(2))) {
+        reason = "Approach Cartesian preflight unavailable";
+        return false;
+      }
+    }
+    std::vector<std::vector<double>> seeds;
+    for (double offset : {0., .05, -.05}) {
+      auto seed = start_positions;
+      for (auto &v : seed) v += offset;
+      seeds.push_back(seed);
+    }
+    // Only continuation requests need alternative UR elbow/wrist branch seeds.
+    // Ordinary pose goals retain the existing three nearby seeds.
+    if (check_continuation) {
+      const auto &names = group->getVariableNames();
+      auto index = [&](const std::string &name) {
+        for (std::size_t i = 0; i < names.size(); ++i)
+          if (names[i].find(name) != std::string::npos) return i;
+        throw std::runtime_error("UR continuation seed joint missing: " + name);
+      };
+      const auto elbow = index("elbow_joint"), shoulder = index("shoulder_lift_joint");
+      const auto wrist1 = index("wrist_1_joint"), wrist2 = index("wrist_2_joint"), wrist3 = index("wrist_3_joint");
+      for (int variant = 1; variant < 4; ++variant) {
+        for (std::size_t i = 0; i < 3; ++i) {
+          auto seed = seeds[i];
+          if (variant & 1) {
+            const double delta = -2*seed[elbow];
+            seed[elbow] += delta; seed[shoulder] -= delta/2; seed[wrist1] -= delta/2;
+          }
+          if (variant & 2) {
+            seed[wrist1] += 3.141592653589793; seed[wrist2] *= -1; seed[wrist3] += 3.141592653589793;
+          }
+          seeds.push_back(seed);
+        }
+      }
+    }
     std::vector<double> best_positions;
     double best_cost = std::numeric_limits<double>::infinity();
     // Prefer solutions within 1.75 rad (~100 degrees) of every start joint.
@@ -298,13 +359,10 @@ class MotionNode : public rclcpp::Node {
       }
       // The fake driver's straight-elbow initial pose is singular. Small seed
       // perturbations expose nearby branches without changing the actual start.
-      for (const double offset : {0.0, 0.05, -0.05}) {
+      for (std::size_t seed_index = 0; seed_index < seeds.size(); ++seed_index) {
+        if (seed_index == 3 && !best_positions.empty()) break;
         moveit::core::RobotState seed(*state);
-        auto seed_positions = start_positions;
-        for (auto &position : seed_positions) {
-          position += offset;
-        }
-        seed.setJointGroupPositions(group, seed_positions);
+        seed.setJointGroupPositions(group, seeds[seed_index]);
         seed.enforceBounds(group);
         moveit::core::robotStateToRobotStateMsg(seed, ik.robot_state);
         auto future = client->async_send_request(request);
@@ -365,6 +423,28 @@ class MotionNode : public rclcpp::Node {
           cost += delta * delta;
         }
         if (cost < best_cost) {
+          if (check_continuation) {
+            auto probe = std::make_shared<Cartesian::Request>();
+            probe->header = continuation.header;
+            probe->group_name = planning_group_; probe->link_name = target_link_;
+            probe->max_step = 0.002; probe->jump_threshold = 1.5;
+            probe->avoid_collisions = true;
+            probe->waypoints.push_back(continuation.pose);
+            moveit::core::robotStateToRobotStateMsg(candidate, probe->start_state);
+            auto future = cartesian->async_send_request(probe);
+            if (future.wait_for(std::chrono::seconds(3)) != std::future_status::ready) {
+              cartesian->remove_pending_request(future);
+              reason = "Approach Cartesian preflight timed out"; return false;
+            }
+            const auto checked = future.get();
+            if (checked->error_code.val != moveit_msgs::msg::MoveItErrorCodes::SUCCESS ||
+                !std::isfinite(checked->fraction) || checked->fraction < .99999) {
+              RCLCPP_INFO(get_logger(), "Skipping approach IK branch: guarded Cartesian continuation %.2f%%",
+                          100*checked->fraction);
+              reason = "IK branch cannot complete the guarded Cartesian continuation";
+              continue;
+            }
+          }
           best_cost = cost;
           best_positions = std::move(positions);
         }
@@ -383,6 +463,8 @@ class MotionNode : public rclcpp::Node {
       reason = "MoveIt rejected the IK joint target";
       return false;
     }
+    if (check_continuation)
+      RCLCPP_INFO(get_logger(), "Approach IK has a complete collision/jump-checked Cartesian continuation");
     return true;
   }
 
@@ -551,8 +633,17 @@ class MotionNode : public rclcpp::Node {
     } guard{busy_};
 
     auto result = std::make_shared<MoveAction::Result>();
+    { std::lock_guard<std::mutex> lock(active_goal_mutex_); active_goal_ = goal_handle; }
+    auto cancelled = [&]() {
+      if (!goal_handle->is_canceling()) return false;
+      result->success = false;
+      result->message = "Motion cancelled; no further trajectory will be dispatched";
+      goal_handle->canceled(result);
+      return true;
+    };
 
     try {
+      if (cancelled()) return;
       publish_phase(goal_handle, "VALIDATING");
 
       // Initialise MoveIt on the first request, after the node's
@@ -576,6 +667,7 @@ class MotionNode : public rclcpp::Node {
 
         move_group_->setMaxVelocityScalingFactor(motion_scale);
         move_group_->setMaxAccelerationScalingFactor(motion_scale);
+        move_group_ready_ = true;
       }
 
       const auto goal = goal_handle->get_goal();
@@ -597,7 +689,8 @@ class MotionNode : public rclcpp::Node {
       moveit::planning_interface::MoveGroupInterface::Plan plan;
 
       const std::string planning_mode =
-          get_parameter("planning_mode").as_string();
+          goal->planning_mode.empty() ? get_parameter("planning_mode").as_string()
+                                      : goal->planning_mode;
 
       bool planning_success = false;
       std::string planning_error;
@@ -622,7 +715,7 @@ class MotionNode : public rclcpp::Node {
             planner_id.c_str());
 
         move_group_->setStartStateToCurrentState();
-        if (set_seeded_joint_target(target, planning_error)) {
+        if (set_seeded_joint_target(target, goal->cartesian_continuation, planning_error)) {
           planning_success =
               (move_group_->plan(plan) ==
                moveit::core::MoveItErrorCode::SUCCESS);
@@ -636,6 +729,7 @@ class MotionNode : public rclcpp::Node {
       }
 
       // Preserve the specific failure reason for either planning mode.
+      if (cancelled()) return;
       if (!planning_success) {
         result->success = false;
         result->planned = false;
@@ -700,6 +794,7 @@ class MotionNode : public rclcpp::Node {
         }
 
         publish_phase(goal_handle, "EXECUTING");
+        if (cancelled()) return;
 
         RCLCPP_INFO(
             get_logger(),
@@ -710,6 +805,7 @@ class MotionNode : public rclcpp::Node {
         // Controller selection is handled by MoveIt's configured
         // trajectory execution manager.
         const auto execution_result = move_group_->execute(plan);
+        if (cancelled()) return;
 
         if (!static_cast<bool>(execution_result)) {
           result->message = "Trajectory execution failed";
@@ -733,7 +829,7 @@ class MotionNode : public rclcpp::Node {
           ? "Trajectory planned and executed successfully"
           : "Trajectory planned successfully (not executed)";
 
-      goal_handle->succeed(result);
+      if (!cancelled()) goal_handle->succeed(result);
 
     } catch (const std::exception &e) {
       RCLCPP_ERROR(get_logger(), "Motion planning error: %s", e.what());
@@ -742,7 +838,7 @@ class MotionNode : public rclcpp::Node {
       }
       result->message = e.what();
       if (rclcpp::ok()) {
-        goal_handle->abort(result);
+        if (!cancelled()) goal_handle->abort(result);
       }
     }
   }
@@ -815,7 +911,8 @@ class MotionNode : public rclcpp::Node {
     // computeCartesianPath does not guarantee a properly
     // time-parameterized trajectory. Apply slow limits
     // for initial physical-robot commissioning.
-    trajectory_processing::TimeOptimalTrajectoryGeneration timing;
+    // Keep retiming close to the checked 2 mm Cartesian path.
+    trajectory_processing::TimeOptimalTrajectoryGeneration timing(0.001, 0.03);
 
     if (!timing.computeTimeStamps(
             timed_trajectory,
@@ -833,6 +930,31 @@ class MotionNode : public rclcpp::Node {
     timed_trajectory.getRobotTrajectoryMsg(
         plan.trajectory_);
 
+    // Retiming can alter joint-space geometry. Recheck every resulting waypoint.
+    using Validity = moveit_msgs::srv::GetStateValidity;
+    auto validity = create_client<Validity>("/check_state_validity");
+    if (!validity->wait_for_service(std::chrono::seconds(2))) {
+      reason = "Timed Cartesian collision check unavailable";
+      return false;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    for (std::size_t i = 0; i < timed_trajectory.getWayPointCount(); ++i) {
+      auto request = std::make_shared<Validity::Request>();
+      request->group_name = planning_group_;
+      moveit::core::robotStateToRobotStateMsg(timed_trajectory.getWayPoint(i), request->robot_state);
+      auto future = validity->async_send_request(request);
+      if (std::chrono::steady_clock::now() >= deadline ||
+          future.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+        validity->remove_pending_request(future);
+        reason = "Timed Cartesian collision check timed out";
+        return false;
+      }
+      if (!future.get()->valid) {
+        reason = "Timed Cartesian waypoint is in collision or violates constraints";
+        return false;
+      }
+    }
+
     return true;
   }
 
@@ -840,6 +962,10 @@ class MotionNode : public rclcpp::Node {
   std::string target_link_;
 
   std::atomic<bool> busy_{false};
+  std::atomic<bool> move_group_ready_{false};
+  std::mutex active_goal_mutex_;
+  std::weak_ptr<MoveGoalHandle> active_goal_;
+  rclcpp::TimerBase::SharedPtr cancel_watchdog_;
 
   std::unique_ptr<
       moveit::planning_interface::MoveGroupInterface>

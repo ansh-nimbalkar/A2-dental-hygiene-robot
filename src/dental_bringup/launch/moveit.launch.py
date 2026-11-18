@@ -32,11 +32,13 @@
 """MoveIt and dental motion using the workflow's already expanded robot model."""
 
 from pathlib import Path
+import tempfile
 import xml.etree.ElementTree as ET
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, OpaqueFunction
+from launch.actions import DeclareLaunchArgument, OpaqueFunction, RegisterEventHandler
+from launch.event_handlers import OnShutdown
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
@@ -69,6 +71,9 @@ def _setup(context):
     ).toxml()}
     kinematics = str(share / "config/kinematics.yaml")
     planning = {"robot_description_planning": config("joint_limits.yaml")}
+    ompl = config("ompl_planning.yaml")
+    # The longer tool needs finer collision sampling than the upstream arm-only view.
+    ompl["ur_manipulator"]["longest_valid_segment_fraction"] = 0.002
     pipeline = {"move_group": {
         "planning_plugin": "ompl_interface/OMPLPlanner",
         "request_adapters": " ".join([
@@ -79,14 +84,42 @@ def _setup(context):
             "default_planner_request_adapters/FixStartStatePathConstraints",
         ]),
         "start_state_max_bounds_error": 0.1,
-        **config("ompl_planning.yaml"),
+        **ompl,
+        "path_tolerance": 0.005,
     }}
     controller = "joint_trajectory_controller" if fake else "scaled_joint_trajectory_controller"
     controller_config = config("controllers.yaml")[controller]
     controller_config["default"] = True
     allow_execution = ParameterValue(LaunchConfiguration("allow_execution"), value_type=bool)
     shared = [description, semantic, kinematics, planning, {"use_sim_time": False}]
+    # Extend the installed upstream view without maintaining a duplicate RViz file.
+    with (share / "rviz/view_robot.rviz").open() as stream:
+        view = yaml.safe_load(stream)
+    view["Visualization Manager"]["Displays"].append({
+        "Class": "rviz_default_plugins/MarkerArray", "Name": "Dental blemishes",
+        "Enabled": True, "Value": True,
+        "Topic": {"Value": "/dental/perception/blemishes", "Depth": 1,
+                         "Reliability Policy": "Reliable", "Durability Policy": "Transient Local"},
+    })
+    temporary_view = tempfile.TemporaryDirectory(prefix="dental_rviz_")
+    view_path = Path(temporary_view.name) / "workflow.rviz"
+    view_path.write_text(yaml.safe_dump(view, sort_keys=False))
+
+    def cleanup(_context):
+        temporary_view.cleanup()
+        return []
+
+    # Native RViz must not load Qt/GTK plugins inherited from OpenCV or Snap IDEs.
+    gui_environment = dict(context.environment)
+    for key in ("QT_QPA_PLATFORM_PLUGIN_PATH", "QT_QPA_FONTDIR", "QT_PLUGIN_PATH",
+                "GTK_PATH", "GTK_EXE_PREFIX", "GTK_IM_MODULE_FILE", "GIO_MODULE_DIR",
+                "GDK_PIXBUF_MODULE_FILE", "GDK_PIXBUF_MODULEDIR"):
+        value = gui_environment.get(key, "")
+        if "/cv2/" in value or "/snap/" in value:
+            gui_environment.pop(key)
+
     return [
+        RegisterEventHandler(OnShutdown(on_shutdown=[OpaqueFunction(function=cleanup)])),
         Node(
             package="moveit_ros_move_group", executable="move_group", output="screen",
             parameters=shared + [pipeline, {
@@ -108,7 +141,8 @@ def _setup(context):
         Node(
             package="rviz2", executable="rviz2", name="rviz2_moveit", output="log",
             condition=IfCondition(LaunchConfiguration("launch_rviz")),
-            arguments=["-d", str(share / "rviz/view_robot.rviz")],
+            arguments=["-d", str(view_path)],
+            env=gui_environment,
             parameters=shared + [pipeline],
         ),
         Node(

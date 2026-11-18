@@ -9,6 +9,14 @@ geometry_msgs/PoseStamped target_pose
 # true: Plan and request execution (subject to safety checks).
 bool execute
 
+# Empty preserves the node default. Near-surface moves may request cartesian.
+string planning_mode
+
+# Optional OMPL approach preflight: require a complete collision/jump-checked
+# Cartesian segment from the chosen IK endpoint to this pose (same frame).
+# This continuation is checked only; it is never executed by this goal.
+geometry_msgs/PoseStamped cartesian_continuation
+
 ---
 # Result
 

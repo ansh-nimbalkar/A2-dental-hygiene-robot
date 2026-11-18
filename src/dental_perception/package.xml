@@ -2,7 +2,7 @@
 <package format="3">
   <name>dental_perception</name>
   <version>0.1.0</version>
-  <description>RGB-D inspection interface, implemented by the perception developer.</description>
+  <description>ArUco jaw localisation and tooth-constrained RGB-D blemish inspection.</description>
   <!-- Replace the maintainer contact and licence after team agreement. -->
   <maintainer email="z5415892@ad.unsw.edu.au">MTRN4231 Project Team</maintainer>
   <license>TODO</license>
@@ -11,6 +11,14 @@
   <depend>rclcpp_action</depend>
   <depend>sensor_msgs</depend>
   <depend>dental_interfaces</depend>
+  <depend>cv_bridge</depend>
+  <depend>libopencv-dev</depend>
+  <depend>tf2_ros</depend>
+  <depend>tf2_geometry_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>visualization_msgs</depend>
+  <depend>std_msgs</depend>
+  <test_depend>ament_cmake_gtest</test_depend>
   <export>
     <build_type>ament_cmake</build_type>
   </export>

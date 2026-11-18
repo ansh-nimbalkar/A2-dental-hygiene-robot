@@ -1,49 +1,215 @@
-# Perception teammate handoff
+# Wrist RealSense inspection workflow
 
-**Start point:** `src/dental_perception/src/perception_node.cpp` (C++, ROS 2 Humble).
+The wrist-mounted RealSense supplies **both jaw localisation and blemish RGB-D**.
+There is no overhead driver, image topic, extrinsic calibration or calibration helper.
+The camera is fixed to tool0; its pose in base_link changes with the arm. Localisation
+uses the robot TF at each colour image timestamp, not a fixed camera-to-base transform.
 
-**Build dependencies:** CMake/ament, `rclcpp`, `rclcpp_action`, `sensor_msgs`,
-`dental_interfaces`. Add OpenCV `cv_bridge`, `image_transport`,
-`message_filters` and calibration packages when needed, and reflect them in
-`CMakeLists.txt` / `package.xml`.
+## Build and simulate
 
-## Inputs: actual camera topics
+Run from the repository root:
 
-- `rgb_topic`: default `/camera/color/image_raw` (`sensor_msgs/msg/Image`)
-- `depth_topic`: default `/camera/aligned_depth_to_color/image_raw` (`sensor_msgs/msg/Image`)
-- `camera_info_topic`: default `/camera/color/camera_info` (`sensor_msgs/msg/CameraInfo`)
+```bash
+source scripts/source_ros.sh --underlays-only
+colcon build --symlink-install --packages-up-to dental_bringup --parallel-workers 2
+source scripts/source_ros.sh
+ros2 launch dental_bringup simulation.launch.py allow_fake_execution:=true
+```
 
-The defaults are placeholders for **topic names**, not fake data sources.
-Remap/parametrize them to the actual RGB-D device or a camera-enabled simulator.
-Synchronize RGB, depth, and camera calibration; confirm depth encoding and
-registration rather than assuming pixel alignment.
+Wait for `Workcell synchronised` and `Motion node ready`, then use another sourced terminal:
 
-## Outputs
+```bash
+export ROS_DOMAIN_ID=96 ROS_LOCALHOST_ONLY=1
+ros2 action send_goal /dental/supervisor/run_cycle \
+  dental_interfaces/action/RunCycle '{region_id: "", execute: true}' --feedback
+```
 
-- Publish `dental_interfaces/msg/DentalFindingArray` on
-  `/dental/perception/findings` after each actual completed inspection.
-- Implement `/dental/perception/inspect` (`InspectTeeth.action`) using actual
-  camera frames. Do not return success if acquisition/calibration fails.
-- All positions/normals expressed in one valid frame, with acquisition time
-  in array header. Position metres, normal unit length, confidence [0,1].
-- Identifiers are only guaranteed unique within an inspection.
-- `issue_type`: start with PLAQUE and STAIN; only label what the detector can
-  meaningfully distinguish on the provided dental model.
+Expected phases: MOVING_TO_OVERVIEW, LOCALISING_JAW, MOVING_TO_INSPECTION,
+REACQUIRING_JAW, INSPECTING, APPROACHING_tooth_05, NONCONTACT_tooth_05,
+RETRACTING, RETURNING_TO_INSPECTION. The default persistent stain stays present,
+so three visits end with an unresolved tooth_05 result. This is expected because
+the simulation does not erase ink. Use scenario:=clean for immediate success.
 
-## Acceptance criteria
+RViz opens by default; launch_rviz:=false permits headless use. The red stain
+marker is on tooth_05 after inspection. It is cleared whenever the scene becomes
+invalid. The simulator renders markers, teeth and registered depth through the
+same moving camera, including marker loss during a near-tooth pass.
+Simulation automatically uses reliable RGB-D transport with a short history to
+avoid dropped large-image fragments. Live camera subscriptions retain sensor-data
+QoS. Both modes keep the same image/depth freshness and registration checks.
+Synthetic images are 320x240 at 5 Hz, with proportionally scaled intrinsics to
+preserve the camera's field of view. Live image resolution is unchanged.
 
-1. Package builds and runs as C++ node with ROS 2 Humble.
-2. Camera publisher connects; actual RGB, registered depth and intrinsics used.
-3. Detects issue regions on observed tooth surfaces, or returns an empty
-   array when a **real completed inspection** finds none.
-4. Produces measured 3D surface coordinates (metres) and estimated normals;
-   validate with a physically known point or geometrical reference.
-5. Uses meaningful `header.frame_id` and acquisition timestamp. Downstream
-   TF2 transforms must succeed with real camera extrinsics.
-6. Supports an action request for inspect/reinspect when integrated with the
-   supervisor, with cancellation and failure handling.
-7. Demonstrates no stale findings on failed or interrupted acquisition.
-8. Document actual sensor model, topic names, calibration and required launch.
+Plan-only is the default. A cycle with execute:false plans overview; if the jaw
+has never been observed, it stops successfully with an explicit overview-only
+result. Planning does not move the camera or claim an inspection occurred.
 
-Perception does **not** directly command the robot, choose tools or
-compute force-controlled treatment trajectories.
+## Lab startup
+
+Every terminal:
+
+```bash
+cd ~/Desktop/4231/A2-dental-hygiene-robot
+source scripts/source_ros.sh
+export ROS_DOMAIN_ID=87 ROS_LOCALHOST_ONLY=1
+export DENTAL_LAB_DIR="$PWD/calibration/lab_20261118"
+```
+
+The two retained UR kinematics YAML files have different factory calibration
+hashes. Use the file matching the connected arm. The latest lab-session file is
+calibration/lab_20261118/ur5e_kinematics.yaml; the root calibration file is retained
+for the other recorded arm. Extract a replacement only if needed:
+
+```bash
+ros2 launch dental_bringup calibrate_robot.launch.py \
+  robot_ip:=192.168.0.100 \
+  target_filename:="$DENTAL_LAB_DIR/ur5e_kinematics_new.yaml"
+```
+
+Check the calibration launch's --show-args before extraction; avoid overwriting
+the correct saved arm calibration unnecessarily.
+
+Start the integrated real driver, planning scene, perception, camera and RViz,
+with motion execution disabled for commissioning:
+
+```bash
+ros2 launch dental_bringup real_workflow.launch.py \
+  robot_ip:=192.168.0.100 \
+  kinematics_params_file:="$DENTAL_LAB_DIR/ur5e_kinematics.yaml" \
+  workcell_config:="$PWD/src/dental_description/config/workcell.sim.yaml" \
+  allow_provisional_workcell:=true \
+  enable_perception:=true launch_cameras:=true
+```
+
+This retains the agreed provisional table/marker/tool dimensions and does not
+authorize an autonomous real approach. Do not also start another camera driver
+or perception process. To run them separately, use:
+
+```bash
+ros2 launch dental_bringup cameras.launch.py publish_pointcloud:=true
+
+# Only when workflow was started with launch_perception_nodes:=false:
+ros2 launch dental_bringup perception.launch.py robot_mode:=real
+```
+
+No /dev/video selection or external intrinsic file is required. The driver
+publishes factory CameraInfo and depth aligned to the colour optical frame.
+Robot TF must come from the integrated driver/description.
+
+## Observe localisation and inspect before executing
+
+With motion disabled, use freedrive to put the wrist camera above the jaw,
+looking down at all four markers, then release freedrive and let the arm settle.
+All four markers must move rigidly with the jaw.
+
+```bash
+ros2 topic hz /camera/camera/color/image_raw
+ros2 topic hz /camera/camera/aligned_depth_to_color/image_raw
+ros2 topic echo /camera/camera/color/camera_info --once
+ros2 run tf2_ros tf2_echo tool0 camera_color_optical_frame
+ros2 topic echo /dental/perception/jaw_tracking
+ros2 topic echo /dental/workcell/jaw_stable --once
+ros2 topic echo /dental/workcell/jaw_pose --once
+ros2 action send_goal /dental/perception/inspect \
+  dental_interfaces/action/InspectTeeth '{region_id: ""}' --feedback
+```
+
+Use RViz Image displays or rqt_image_view for:
+- /dental/perception/localisation_overlay: current decoded IDs/outlines,
+  reprojection error, depth support and accepted scene axes.
+- /dental/perception/overlay: tooth crown outlines and measured black findings.
+- RViz MarkerArray /dental/perception/blemishes: red 3D stain locations.
+- RViz TF: dental_model and tooth_01 through tooth_10.
+
+Expected tracking states: 0=TRACKING (at least three valid markers),
+1=OCCLUDED (fewer than three markers, but fresh registered RGB-D and robot TF),
+2=INVALID (camera/TF/depth/layout validation failed). Initial overview acquisition
+requires all four marker IDs. An invalid image is never a successful clean inspection.
+
+Jaw bottom Z must equal the configured tabletop top (base_link Z=0 by default).
+Marker white-cell depths must independently agree with that surface to within
+10 mm. A failure indicates a depth/TF/table inconsistency; the node rejects it
+rather than lifting the mesh to hide an error. Blemish depth tolerance remains
+4 mm. The tabletop assumption does not calibrate an incorrect wrist extrinsic.
+
+When unlocked, move the secured jaw/marker assembly: the old scene first becomes
+unstable, then updates after three consistent observations spanning 0.8 seconds.
+Watch the mesh and tooth TF move together after MoveIt acknowledges the update.
+Small changes inside 2 mm / 0.01 rad do not repeatedly move the scene.
+
+## Secured fixture and autonomous execution
+
+The operator confirmed that the jaw will be secured for each near-tooth pass.
+Integrated launches therefore default to jaw_secured:=true. The scene is frozen
+during a cycle. While markers are outside the camera's field of view, fresh valid
+RGB-D/TF must continue and the frozen interval cannot exceed 30 seconds. Repeated
+occlusion images never extend this deadline. Any visible displacement beyond
+3 mm / 0.02 rad, failed visible-marker depth/layout/TF checks, missing stream or deadline expiry stops
+the cycle and cancels its current motion. A displacement cannot be detected while
+all markers are invisible: securing the fixture is a required physical condition.
+During a blind transit, a fresh depth image may legitimately contain only out-of-range
+returns as the camera turns away from the table. Such images never produce a jaw
+pose or inspection finding. Visible marker surfaces and all inspected crowns must
+still pass their depth checks; a missing/stale depth stream always stops the cycle.
+
+Use jaw_secured:=false for the strict visibility-loss stop. The camera's lateral
+offset can make that mode abort near-tooth motion even with a stationary jaw.
+
+Returning to inspection requires settled marker reacquisition and a fresh workcell
+acknowledgement before another inspection. Live updates are enabled between
+cycles. Do not move the jaw during a cycle. If a stop is unconfirmed, the scene
+remains locked and new cycles are rejected until the fault is resolved.
+
+Real autonomous execution keeps the existing gates:
+- tool geometry brush.calibrated=true,
+- perception marker_layout_verified=true,
+- workcell profile=real and calibrated=true,
+- allow_real_execution:=true.
+
+Keep the measured mounting and 20 mm provisional bristle extension unchanged
+unless updating their actual configuration. Use verified copies of those existing
+YAML files for real autonomous operation:
+
+```bash
+ros2 launch dental_bringup real_workflow.launch.py \
+  robot_ip:=192.168.0.100 \
+  kinematics_params_file:="$DENTAL_LAB_DIR/ur5e_kinematics.yaml" \
+  workcell_config:="$DENTAL_LAB_DIR/workcell.real.yaml" \
+  tool_geometry_file:="$DENTAL_LAB_DIR/tool_geometry.yaml" \
+  perception_config:="$DENTAL_LAB_DIR/perception.yaml" \
+  launch_cameras:=true enable_perception:=true allow_real_execution:=true
+
+# Separate sourced terminal, domain 87:
+ros2 action send_goal /dental/supervisor/run_cycle \
+  dental_interfaces/action/RunCycle '{region_id: "", execute: true}' --feedback
+```
+
+The three verified YAML copies are operator inputs, not files generated by this
+change. The commissioning command above works with the existing repository files.
+
+Overview is the camera optical centre at base_link [0.55, 0.0, 0.55] m, looking
+down, with a one-second settling delay. Change supervisor.overview_position_m
+in the shared perception YAML when an actual lab overview pose is selected.
+Inspection stays 0.35 m above the crowns; approach 60 mm, near gap 10 mm, maximum
+three attempts. A 30-second occlusion timeout can stop a slow real motion; it
+must be tested at the intended speed rather than bypassed after an abort.
+The existing real joint-excursion and speed limits also remain in force. Start
+from a clear pose near overview; an arbitrary starting configuration may be
+rejected by those guards. The one overview view covers the configured jaw area,
+not the entire tabletop. A jaw outside that view causes acquisition to time out.
+
+## Regression and limits
+
+```bash
+colcon test --packages-select dental_perception --event-handlers console_direct+
+colcon test-result --test-result-base build/dental_perception --verbose
+/usr/bin/python3 scripts/tests/perception_workflow.py
+/usr/bin/python3 scripts/tests/perception_workflow.py --moveit
+/usr/bin/python3 scripts/tests/perception_workflow.py --moveit --execution-disabled
+```
+
+The regression owns domain 96 and refuses to start if other nodes are present;
+close the interactive simulation first. It never starts physical hardware.
+Synthetic images verify software contracts, grounding, motion sequencing and
+failure handling. They do not establish live-camera accuracy, table alignment,
+physical clearance, marker print placement or toothbrush TCP accuracy.

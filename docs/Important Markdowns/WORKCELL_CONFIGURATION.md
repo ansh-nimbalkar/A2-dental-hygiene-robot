@@ -1,8 +1,9 @@
 # Integrated UR5e workflow
 
-The current milestone is supervisor-mediated pose planning with the attached
-locked end effector and configured workcell. Perception, target selection,
-cleaning cycles and tool actuation remain separate, incomplete modules.
+Supervisor-mediated planning with the attached locked end effector and workcell
+has been verified in simulation and on the lab UR5e. The subsequent optional
+perception/non-contact cycle is described in [the perception guide](PERCEPTION_HANDOFF.md).
+Physical brushing and tool actuation remain outside this increment.
 
 ## Maintained launch files
 
@@ -11,7 +12,11 @@ All supported launch files live in `src/dental_bringup/launch/`:
 | File | Purpose |
 | --- | --- |
 | `fake_workflow.launch.py` | Public entry point for mock hardware |
+| `simulation.launch.py` | Full fake workflow plus a synthetic wrist RGB-D stream |
 | `real_workflow.launch.py` | Public entry point for the physical UR5e |
+| `cameras.launch.py` | Live wrist RealSense with aligned depth |
+| `calibrate_robot.launch.py` | Read this arm's factory kinematics to a new YAML |
+| `perception.launch.py` | Perception/target manager using an existing workcell and cameras |
 | `workflow.launch.py` | Shared model generation, driver, supervisor and workcell startup |
 | `moveit.launch.py` | Shared MoveIt, RViz and motion-node configuration |
 
@@ -32,16 +37,17 @@ for maintaining collision geometry; it is not a preview/test launcher.
 source scripts/source_ros.sh --underlays-only
 colcon build --symlink-install --packages-up-to dental_bringup
 source install/local_setup.bash
-ros2 launch dental_bringup fake_workflow.launch.py \
-  mount_parent:=tool0 mount_xyz:="0 0 0.028" \
-  mount_rpy:="3.141592653589793 0 0"
+ros2 launch dental_bringup fake_workflow.launch.py
 ```
 
-This uses the previously agreed **simulation-only** mounting assumption:
-`flange -> 5 mm camera plate -> 23 mm housing -> integrated male dovetail ->
-dental assembly`. The body extends along tool0 +Z. Seating depth and clocking
-are assumptions; the 28 mm transform is not physical calibration. Camera and
-receiver collision meshes are not included in the current assembly model.
+The default `tool0 -> CAD` is now `(0,0,0.0498)` m, Rx=pi. This combines the
+5 mm camera plate, the supplied 35 mm receiver-to-male datum measurement and
+the male dovetail's CAD top at Z=9.8 mm. The previous 28 mm provisional value
+is superseded. See `dental_description/config/tool_geometry.yaml` for the
+derivation and overrides. The body extends along tool0 +Z. The new brush tip is
+CAD `(-9.85,0,-181)` mm, using the authorised but unmeasured 20 mm extension;
+its composed tool0 position is `(-9.85,0,230.8)` mm. Measure this before real
+near-tooth execution. Camera and receiver collision meshes remain incomplete.
 
 The default is localhost ROS domain 87. Set `ros_domain_id` to another unused
 domain when necessary. In every client terminal:
@@ -72,10 +78,10 @@ execution on verified `mock_components/GenericSystem` hardware through
 ## Physical UR5e entry point
 
 The real workflow requires the actual robot IP, calibration extracted from
-that robot, a measured parent-to-assembly transform and a separate measured
+that robot and a separate measured
 workcell file. The existing `calibration/ur5e_kinematics.yaml` contains a UR
 calibration hash; its match to the connected arm must be confirmed in the lab.
-No measured real workcell or mounting transform is supplied by this milestone.
+The mounting default is derived above; no measured real workcell is supplied.
 
 The following placeholders must be replaced with measured values and paths;
 the command is for onsite use, not an automated test:
@@ -85,7 +91,6 @@ ros2 launch dental_bringup real_workflow.launch.py \
   robot_ip:=ROBOT_IPV4 \
   kinematics_params_file:=/absolute/path/to/matching_ur5e_kinematics.yaml \
   workcell_config:=/absolute/path/to/measured_workcell.yaml \
-  mount_parent:=tool0 mount_xyz:="X Y Z" mount_rpy:="ROLL PITCH YAW" \
   allow_real_execution:=false
 ```
 
@@ -143,8 +148,8 @@ IDs, independent enable flags and configurable poses/dimensions. Keep disabled
 IDs in `object_ids` so the loader can remove stale objects. Unmanaged objects
 are preserved. Get/ApplyPlanningScene replies have bounded waits and retries.
 
-The jaw uses the unchanged v8 STL, scaled from millimetres by 0.001. Bounds are
-188 x 231.703 x 26 mm, with local bottom Z=0. `dental_model` is placed at
+The jaw uses v12 STL, scaled from millimetres by 0.001. Bounds are
+188 x 187.2 x 26 mm, with local bottom Z=0. `dental_model` is placed at
 (0.55,0,0) m; the rack at (0.35,-0.23,0) m. The STEP is one fused solid with
 ten modeled teeth, each with a 6 x 6 mm planar crown at local Z=26 mm.
 
@@ -152,6 +157,42 @@ ten modeled teeth, each with a 6 x 6 mm planar crown at local Z=26 mm.
 +Z points outward; +X follows the CAD face tangent. IDs run from negative to
 positive CAD X and are not anatomical/FDI numbers. These are CAD landmarks,
 not calibrated brush contact poses. Positions below are local to the jaw:
+
+Live localisation applies `jaw_yaw_offset_rad` between the nominal marker layout
+and this CAD frame. The confirmed physical front pair is IDs 1/3, so the current
+default perception configuration records a pi offset; the nominal front pair is 0/2.
+See [the top-view layout diagram](../marker_jaw_layout.svg). The corrected jaw
+root drives both mesh placement and tooth TFs; camera extrinsics stay unchanged.
+The wrist optical pose is transformed at the RGB image timestamp. Registered
+marker depth independently checks the configured table surface.
+
+For live tracking the perception node intersects undistorted marker rays with
+the configured tabletop and fits only X/Y/yaw. Jaw bottom Z and roll/pitch stay
+on that plane; free 3D PnP is not used for the live tabletop fixture. Integrated
+bringup derives `table_height_m` from the table box; separate perception startup
+defaults to the agreed base_link Z=0 tabletop. The workcell also enforces the
+oriented v12 footprint inside the table and any explicitly configured jaw bounds.
+
+Localisation starts unstable. Three consistent observations spanning at least
+0.8 seconds are required before a scene update. The accepted pose is held within
+a 2 mm / 0.01 rad deadband, so small detector noise does not rewrite MoveIt or TF.
+Mesh and TF change together only after ApplyPlanningScene succeeds. Rejected or
+stale tracking freezes geometry and invalidates stability, including when unlocked.
+The wrist localisation overlay redraws the current frame, shows accepted scene axes while
+stable, and otherwise labels rejection/reacquisition. Old blemish markers clear
+when stability is lost.
+
+All four markers move rigidly with the jaw. When unlocked, moving it invalidates
+the scene until the replacement pose settles. When locked for a cycle, a shift
+over 3 mm / 0.02 rad invalidates the cycle without moving the frozen scene. The
+supervisor cancels its active motion goal; the motion node repeatedly requests
+MoveIt stop until the cancelled execution returns. The jaw unlocks only after a
+terminal motion result. An unconfirmed stop leaves it locked and blocks new cycles.
+The operator-confirmed secured-fixture mode allows up to 30 seconds of marker
+occlusion while locked, with fresh RGB-D/TF continuing. It never permits an invalid
+measurement or visible shift. Set jaw_secured:=false for strict visibility loss.
+The supervisor starts at the configured overview, requires four markers there,
+and requires fresh settled observations after each return to inspection.
 
 | Frame | CAD X (mm) | CAD Y (mm) | CAD Z (mm) | Yaw (degrees) |
 | --- | ---: | ---: | ---: | ---: |
@@ -240,13 +281,16 @@ The cleanup milestone passed these checks (15 November 2026):
 
 Temporary test scripts/results remain outside the repository under
 `/tmp/dental-milestone/`. Earlier CAD checks matched every tooth frame to its
-actual 6 x 6 mm crown face in the runtime STL. Physical execution of the current
-attached model remains unverified.
+actual 6 x 6 mm crown face in the runtime STL. The user subsequently verified
+the baseline attached model and planning pipeline on the lab UR5e. The new
+mount/brush/perception increment needs its own lab verification.
 
 Known limits remain: a 350 mm hover with the historical quaternion produced
 awkward IK branches/OMPL failures, while 500 mm hover goals validate frame
 navigation only. Earlier Cartesian paths completed only 14.222% or 0% and were
 correctly rejected. Neither issue is resolved by the successful OMPL hover
-checks. Staged approaches, brush TCP/contact orientation, receiver/camera
-collision meshes, perception, tool actuation and treatment cycles remain work
-for subsequent increments.
+checks. The new cycle uses per-goal Cartesian descent/retract and reports a
+failure unless the complete segment plans. Receiver/camera collision meshes,
+measured brush TCP, physical perception accuracy, tool actuation and brushing
+remain verification/development work. Do not weaken the real raw-joint excursion
+guard to force an inspection transit; begin from a commissioned nearby pose.

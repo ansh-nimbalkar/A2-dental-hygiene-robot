@@ -31,7 +31,8 @@
     </joint>
   </xacro:macro>
 
-  <xacro:macro name="dental_end_effector" params="prefix:=dental_ee_">
+  <xacro:macro name="dental_end_effector" params="prefix:=dental_ee_ geometry:=${xacro.load_yaml('$(find dental_description)/config/tool_geometry.yaml')}">
+    <xacro:property name="dental_geometry" value="${geometry}"/>
     <!-- One rigid link owns the complete locked assembly collision model.
          Frame-only children do not create collisions between touching parts.
          No mass/inertia or moving-joint limits have been inferred from CAD. -->
@@ -48,6 +49,16 @@
       <xacro:dental_ee_part_geometry prefix="${prefix}" part="shim" rgba="0.80 0.80 0.85 1"/>
       <xacro:dental_ee_part_geometry prefix="${prefix}" part="key" rgba="0.90 0.50 0.20 1"/>
       <xacro:dental_ee_part_geometry prefix="${prefix}" part="tool" rgba="0.25 0.70 0.65 1"/>
+      <!-- Simple bristle envelope; the tip remains a separate fixed datum. -->
+      <visual name="${prefix}bristles_visual">
+        <origin xyz="${dental_geometry['brush']['tip_xyz_m'][0]} ${dental_geometry['brush']['tip_xyz_m'][1]} ${dental_geometry['brush']['tip_xyz_m'][2] + dental_geometry['brush']['extension_m']/2}"/>
+        <geometry><cylinder radius="${dental_geometry['brush']['envelope_radius_m']}" length="${dental_geometry['brush']['extension_m']}"/></geometry>
+        <material name="brush_bristles"><color rgba="0.9 0.9 0.9 1"/></material>
+      </visual>
+      <collision name="${prefix}bristles_collision">
+        <origin xyz="${dental_geometry['brush']['tip_xyz_m'][0]} ${dental_geometry['brush']['tip_xyz_m'][1]} ${dental_geometry['brush']['tip_xyz_m'][2] + dental_geometry['brush']['extension_m']/2}"/>
+        <geometry><cylinder radius="${dental_geometry['brush']['envelope_radius_m']}" length="${dental_geometry['brush']['extension_m']}"/></geometry>
+      </collision>
     </link>
 
     <xacro:dental_ee_part_frame prefix="${prefix}" part="lid" xyz="0 0 0.0009"/>
@@ -62,13 +73,18 @@
     <xacro:dental_ee_part_frame prefix="${prefix}" part="shim" xyz="-0.01086856451 0.00938172290 -0.0555"/>
     <xacro:dental_ee_part_frame prefix="${prefix}" part="key" xyz="-0.00985 0 -0.0809"/>
     <xacro:dental_ee_part_frame prefix="${prefix}" part="tool" xyz="-0.00985 0 -0.12"/>
+    <link name="dental_brush_tip"/>
+    <joint name="dental_brush_tip_joint" type="fixed">
+      <parent link="${prefix}cad_origin"/><child link="dental_brush_tip"/>
+      <origin xyz="${' '.join([str(v) for v in dental_geometry['brush']['tip_xyz_m']])}"
+              rpy="${' '.join([str(v) for v in dental_geometry['brush']['tip_rpy_rad']])}"/>
+    </joint>
   </xacro:macro>
 
-  <!-- Mounting requires an explicitly supplied flange-to-CAD transform.
-       The current UR5e/MoveIt launches do not instantiate this macro. -->
+  <!-- Complete parent-to-CAD transform, including plate and receiver datums. -->
   <xacro:macro name="mounted_dental_end_effector"
-               params="parent prefix mount_xyz mount_rpy">
-    <xacro:dental_end_effector prefix="${prefix}"/>
+               params="parent prefix mount_xyz mount_rpy geometry:=${xacro.load_yaml('$(find dental_description)/config/tool_geometry.yaml')}">
+    <xacro:dental_end_effector prefix="${prefix}" geometry="${geometry}"/>
     <joint name="${prefix}mount_joint" type="fixed">
       <parent link="${parent}"/>
       <child link="${prefix}cad_origin"/>
