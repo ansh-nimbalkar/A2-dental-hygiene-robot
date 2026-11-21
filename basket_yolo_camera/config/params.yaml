@@ -1,0 +1,10 @@
+/**:
+  ros__parameters:
+    source: ros
+    input_topic: /camera/camera/color/image_raw
+    camera_index: 0
+    model: yolo11n.pt
+    target_classes: 'bowl,basket'
+    confidence: 0.25
+    image_size: 640
+    max_fps: 8.0

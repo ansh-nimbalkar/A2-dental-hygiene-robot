@@ -1,0 +1,16 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>basket_yolo_camera</name>
+  <version>0.2.0</version>
+  <description>ROS 2 RGB YOLO basket detection with laptop and physical camera tests; no robot commands.</description>
+  <maintainer email="team@example.invalid">MTRN4231 perception team</maintainer>
+  <license>Apache-2.0</license>
+  <buildtool_depend>ament_python</buildtool_depend>
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>cv_bridge</exec_depend>
+  <exec_depend>ros2launch</exec_depend>
+  <test_depend>python3-pytest</test_depend>
+  <export><build_type>ament_python</build_type></export>
+</package>
