@@ -4,8 +4,16 @@
 //
 // Servos: SF3218MG, 270 deg over 500-2500 us. Angles are physical degrees.
 // Channel 0: end effector key, pin 3 -> box D1 -> wrist D1. Key v10: UNLOCK = 0, LOCK = 80, wall at 82.5.
-// Channel 1: rack gripper (brush station), pin 23. Power from box 5V, ground to box data 0 GND.
-// Both servos share the box 5V, so the ROS node only moves one at a time.
+// Channel 1: rack gripper (brush station), pin 5. Power from box 5V, ground to box data 0 GND.
+//            Rack v11: OPEN = 0, HOLD = jaws just touching the shank (about 82), CLAMP = HOLD + 2.
+// Both servos share the box 5V, so the ROS node only moves one at a time. Note the rack servo still
+// draws holding current while clamped, so check the box 5V can supply about 3 A.
+//
+// Rack direction check at assembly: fit the horn with the servo at 0, then send "S 1 10".
+// The jaws should move inwards. If they move outwards, the servo turns the other way:
+// set RACK_REVERSED to true, re-flash, then take the pinion off, let the servo go to OPEN
+// (it now sits at physical RACK_SPAN), and refit the pinion with the jaws fully open.
+// The node still sends 0 = OPEN and HOLD = closed; this sketch flips the angle for the servo.
 
 #include <Servo.h>
 
@@ -16,9 +24,15 @@ const int PULSE_MAX_US = 2500;         // pulse at 270 deg
 const int SERVO_RANGE_DEG = 270;
 
 const int NUM_CH = 2;
+const int KEY_CH = 0;
+const int RACK_CH = 1;
+
 const int RACK_HOLD = 82;              // calibrate: rack jaws just touch a seated shank
+const bool RACK_REVERSED = false;      // true if increasing angle opens the jaws (see above)
+const int RACK_SPAN = RACK_HOLD + 8;   // physical travel used by the rack, OPEN to channel end
 
 const int PINS[NUM_CH]      = {3, 5};
+const int MIN_DEG[NUM_CH]   = {0, 0};
 const int MAX_DEG[NUM_CH]   = {82, RACK_HOLD + 8};  // key: short of the v10 wall; rack: HOLD + 8
 const int START_DEG[NUM_CH] = {0, RACK_HOLD};       // key unlocked, rack holding a parked tool
 
@@ -29,11 +43,21 @@ int angleToPulse(int angle) {
   return PULSE_MIN_US + (long)angle * (PULSE_MAX_US - PULSE_MIN_US) / SERVO_RANGE_DEG;
 }
 
+// Commanded angle (0 = OPEN for the rack) -> physical servo angle.
+int physicalAngle(int ch, int angle) {
+  if (ch == RACK_CH && RACK_REVERSED) return RACK_SPAN - angle;
+  return angle;
+}
+
+void moveTo(int ch, int angle) {
+  servos[ch].writeMicroseconds(angleToPulse(physicalAngle(ch, angle)));
+}
+
 void setup() {
   Serial.begin(9600);                  // must match baud_rate in the ROS node
   for (int ch = 0; ch < NUM_CH; ++ch) {
     servos[ch].attach(PINS[ch], PULSE_MIN_US, PULSE_MAX_US);
-    servos[ch].writeMicroseconds(angleToPulse(START_DEG[ch]));
+    moveTo(ch, START_DEG[ch]);
     delay(SETTLE_MS);                  // one at a time so both never start together
   }
 }
@@ -65,11 +89,11 @@ void handle(const String &cmd) {
     Serial.println("ERR bad_channel");
     return;
   }
-  if (angle > MAX_DEG[ch]) {
+  if (angle < MIN_DEG[ch] || angle > MAX_DEG[ch]) {
     Serial.println("ERR angle_out_of_range");
     return;
   }
-  servos[ch].writeMicroseconds(angleToPulse(angle));
+  moveTo(ch, angle);
   delay(SETTLE_MS);
   Serial.print("OK ");
   Serial.print(ch);
