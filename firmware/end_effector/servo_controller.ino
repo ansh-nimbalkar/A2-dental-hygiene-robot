@@ -18,7 +18,7 @@ const int SERVO_RANGE_DEG = 270;
 const int NUM_CH = 2;
 const int RACK_HOLD = 82;              // calibrate: rack jaws just touch a seated shank
 
-const int PINS[NUM_CH]      = {3, 23};
+const int PINS[NUM_CH]      = {3, 5};
 const int MAX_DEG[NUM_CH]   = {82, RACK_HOLD + 8};  // key: short of the v10 wall; rack: HOLD + 8
 const int START_DEG[NUM_CH] = {0, RACK_HOLD};       // key unlocked, rack holding a parked tool
 
