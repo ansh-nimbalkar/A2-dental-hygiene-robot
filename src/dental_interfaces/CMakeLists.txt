@@ -10,11 +10,13 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/DentalFinding.msg"
   "msg/DentalFindingArray.msg"
   "msg/DentalTarget.msg"
+  "msg/JawTracking.msg"
   "action/InspectTeeth.action"
   "action/RunCycle.action"
   "action/TreatTarget.action"
   "action/ChangeTool.action"
   "action/MoveToPose.action"
+  "srv/SelectTarget.srv"
   DEPENDENCIES std_msgs geometry_msgs
 )
 

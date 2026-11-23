@@ -32,11 +32,13 @@
 """MoveIt and dental motion using the workflow's already expanded robot model."""
 
 from pathlib import Path
+import tempfile
 import xml.etree.ElementTree as ET
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, OpaqueFunction
+from launch.actions import DeclareLaunchArgument, OpaqueFunction, RegisterEventHandler
+from launch.event_handlers import OnShutdown
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
@@ -69,6 +71,9 @@ def _setup(context):
     ).toxml()}
     kinematics = str(share / "config/kinematics.yaml")
     planning = {"robot_description_planning": config("joint_limits.yaml")}
+    ompl = config("ompl_planning.yaml")
+    # The longer tool needs finer collision sampling than the upstream arm-only view.
+    ompl["ur_manipulator"]["longest_valid_segment_fraction"] = 0.002
     pipeline = {"move_group": {
         "planning_plugin": "ompl_interface/OMPLPlanner",
         "request_adapters": " ".join([
@@ -79,14 +84,82 @@ def _setup(context):
             "default_planner_request_adapters/FixStartStatePathConstraints",
         ]),
         "start_state_max_bounds_error": 0.1,
-        **config("ompl_planning.yaml"),
+        **ompl,
+        "path_tolerance": 0.005,
     }}
     controller = "joint_trajectory_controller" if fake else "scaled_joint_trajectory_controller"
     controller_config = config("controllers.yaml")[controller]
     controller_config["default"] = True
     allow_execution = ParameterValue(LaunchConfiguration("allow_execution"), value_type=bool)
     shared = [description, semantic, kinematics, planning, {"use_sim_time": False}]
+    # Extend the installed upstream view without maintaining a duplicate RViz file.
+    with (share / "rviz/view_robot.rviz").open() as stream:
+        view = yaml.safe_load(stream)
+    manager = view["Visualization Manager"]
+    manager["Global Options"].update({"Fixed Frame": "base_link", "Background Color": "28; 33; 43"})
+    manager["Views"]["Current"].update({
+        "Distance": 1.45, "Pitch": 0.65, "Yaw": 1.1,
+        "Focal Point": {"X": 0.43, "Y": 0.0, "Z": 0.15},
+    })
+    for display in manager["Displays"]:
+        if display.get("Class") == "rviz_default_plugins/Grid":
+            display.update({"Cell Size": 0.1, "Plane Cell Count": 16, "Alpha": 0.22,
+                            "Line Style": {"Value": "Lines", "Line Width": 0.001}})
+        if display.get("Class") == "moveit_rviz_plugin/MotionPlanning":
+            display["Scene Geometry"]["Scene Alpha"] = 1.0
+    # Discard the upstream desktop's saved dock state; size for a normal laptop.
+    view["Window Geometry"] = {"Width": 1500, "Height": 900, "X": 20, "Y": 30,
+                               "Hide Left Dock": False, "Hide Right Dock": False}
+    manager["Displays"].append({
+        "Class": "rviz_default_plugins/MarkerArray", "Name": "Dental blemishes",
+        "Enabled": True, "Value": True,
+        "Topic": {"Value": "/dental/perception/blemishes", "Depth": 1,
+                         "Reliability Policy": "Reliable", "Durability Policy": "Transient Local"},
+    })
+    for name, topic in (("Jaw localisation - ArUco", "/dental/perception/localisation_overlay"),
+                        ("Tooth inspection - blemishes", "/dental/perception/overlay")):
+        manager["Displays"].append({
+            "Class": "rviz_default_plugins/Image", "Name": name,
+            "Enabled": True, "Value": True, "Transport Hint": "raw",
+            "Normalize Range": True, "Min Value": 0.0, "Max Value": 1.0,
+            "Topic": {"Value": topic, "Depth": 1, "History Policy": "Keep Last",
+                      "Reliability Policy": "Reliable", "Durability Policy": "Volatile"},
+        })
+    frames = ["base_link", "tool0", "dental_model", "dental_brush_tip", "camera_color_optical_frame"]
+    frames += [f"tooth_{i:02d}" for i in range(1, 11)]
+    manager["Displays"].append({
+        "Class": "rviz_default_plugins/TF", "Name": "Dental coordinate frames",
+        "Enabled": True, "Value": True, "Show Axes": True,
+        "Show Arrows": False, "Show Names": False, "Marker Scale": 0.04,
+        "Frames": {"All Enabled": False, **{frame: {"Value": True} for frame in frames}},
+    })
+    manager["Displays"].append({
+        "Class": "rviz_default_plugins/PointCloud2", "Name": "Live wrist depth - toggle to verify alignment",
+        "Enabled": False, "Value": False, "Style": "Points", "Size (Pixels)": 2,
+        "Alpha": 0.6, "Decay Time": 0.0, "Color Transformer": "RGB8",
+        "Position Transformer": "XYZ",
+        "Topic": {"Value": "/camera/camera/depth/color/points", "Depth": 1,
+                  "Reliability Policy": "Best Effort", "Durability Policy": "Volatile"},
+    })
+    temporary_view = tempfile.TemporaryDirectory(prefix="dental_rviz_")
+    view_path = Path(temporary_view.name) / "workflow.rviz"
+    view_path.write_text(yaml.safe_dump(view, sort_keys=False))
+
+    def cleanup(_context):
+        temporary_view.cleanup()
+        return []
+
+    # Native RViz must not load Qt/GTK plugins inherited from OpenCV or Snap IDEs.
+    gui_environment = dict(context.environment)
+    for key in ("QT_QPA_PLATFORM_PLUGIN_PATH", "QT_QPA_FONTDIR", "QT_PLUGIN_PATH",
+                "GTK_PATH", "GTK_EXE_PREFIX", "GTK_IM_MODULE_FILE", "GIO_MODULE_DIR",
+                "GDK_PIXBUF_MODULE_FILE", "GDK_PIXBUF_MODULEDIR"):
+        value = gui_environment.get(key, "")
+        if "/cv2/" in value or "/snap/" in value:
+            gui_environment.pop(key)
+
     return [
+        RegisterEventHandler(OnShutdown(on_shutdown=[OpaqueFunction(function=cleanup)])),
         Node(
             package="moveit_ros_move_group", executable="move_group", output="screen",
             parameters=shared + [pipeline, {
@@ -108,7 +181,8 @@ def _setup(context):
         Node(
             package="rviz2", executable="rviz2", name="rviz2_moveit", output="log",
             condition=IfCondition(LaunchConfiguration("launch_rviz")),
-            arguments=["-d", str(share / "rviz/view_robot.rviz")],
+            arguments=["-d", str(view_path)],
+            env=gui_environment,
             parameters=shared + [pipeline],
         ),
         Node(
@@ -117,6 +191,7 @@ def _setup(context):
                 "robot_mode": mode, "planning_group": "ur_manipulator", "target_link": "tool0",
                 "allow_fake_execution": allow_execution if fake else False,
                 "allow_real_execution": False if fake else allow_execution,
+                "max_real_joint_excursion_rad": ParameterValue(LaunchConfiguration("max_real_joint_excursion_rad"), value_type=float),
             }],
         ),
     ]
@@ -127,6 +202,8 @@ def generate_launch_description():
         DeclareLaunchArgument("robot_description_file", description="Expanded UR5e and dental assembly URDF"),
         DeclareLaunchArgument("robot_mode", choices=["fake", "real"]),
         DeclareLaunchArgument("allow_execution", default_value="false", choices=["true", "false"]),
+        DeclareLaunchArgument("max_real_joint_excursion_rad", default_value="0.0",
+                              description="Optional raw joint excursion cap, in [0, pi] radians; 0 disables it"),
         DeclareLaunchArgument("launch_rviz", default_value="true", choices=["true", "false"]),
         OpaqueFunction(function=_setup),
     ])

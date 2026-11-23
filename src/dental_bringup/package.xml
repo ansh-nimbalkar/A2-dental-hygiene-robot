@@ -7,6 +7,7 @@
   <maintainer email="z5415892@ad.unsw.edu.au">MTRN4231 Project Team</maintainer>
   <license>TODO</license>
   <buildtool_depend>ament_cmake</buildtool_depend>
+  <buildtool_depend>ament_cmake_python</buildtool_depend>
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
   <exec_depend>ament_index_python</exec_depend>
@@ -18,10 +19,20 @@
   <exec_depend>dental_motion</exec_depend>
   <exec_depend>dental_supervisor</exec_depend>
   <exec_depend>dental_workcell</exec_depend>
+  <exec_depend>dental_perception</exec_depend>
+  <exec_depend>dental_target_manager</exec_depend>
   <exec_depend>ur_robot_driver</exec_depend>
+  <exec_depend>ur_calibration</exec_depend>
   <exec_depend>ur_moveit_config</exec_depend>
   <exec_depend>moveit_ros_move_group</exec_depend>
   <exec_depend>rviz2</exec_depend>
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>tf2_ros_py</exec_depend>
+  <exec_depend>python3-numpy</exec_depend>
+  <exec_depend>python3-opencv</exec_depend>
+  <exec_depend>realsense2_camera</exec_depend>
   <export>
     <build_type>ament_cmake</build_type>
   </export>

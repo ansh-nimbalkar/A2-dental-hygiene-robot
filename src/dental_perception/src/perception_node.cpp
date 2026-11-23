@@ -1,71 +1,633 @@
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <deque>
 #include <memory>
-#include <string>
+#include <mutex>
+#include <thread>
 
 #include "dental_interfaces/action/inspect_teeth.hpp"
 #include "dental_interfaces/msg/dental_finding_array.hpp"
+#include "dental_interfaces/msg/jaw_tracking.hpp"
+#include "dental_perception/vision.hpp"
+#include "geometry_msgs/msg/pose_with_covariance_stamped.hpp"
 #include "rclcpp/rclcpp.hpp"
+#include "rclcpp/executors/multi_threaded_executor.hpp"
 #include "rclcpp_action/rclcpp_action.hpp"
 #include "sensor_msgs/msg/camera_info.hpp"
 #include "sensor_msgs/msg/image.hpp"
+#include "std_msgs/msg/bool.hpp"
+#include "visualization_msgs/msg/marker_array.hpp"
+#include <cv_bridge/cv_bridge.h>
+#include <opencv2/calib3d.hpp>
+#include <opencv2/imgproc.hpp>
+#include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
+#include <tf2_ros/buffer.h>
+#include <tf2_ros/transform_listener.h>
+
+using namespace std::chrono_literals;
+namespace dp = dental_perception;
+using Image = sensor_msgs::msg::Image;
+using Info = sensor_msgs::msg::CameraInfo;
 
 class PerceptionNode : public rclcpp::Node {
- public:
+public:
   using Inspect = dental_interfaces::action::InspectTeeth;
-  using GoalHandle = rclcpp_action::ServerGoalHandle<Inspect>;
-
-  PerceptionNode() : Node("perception") {
-    const auto rgb_topic = declare_parameter<std::string>(
-        "rgb_topic", "/camera/color/image_raw");
-    const auto depth_topic = declare_parameter<std::string>(
-        "depth_topic", "/camera/aligned_depth_to_color/image_raw");
-    const auto camera_info_topic = declare_parameter<std::string>(
-        "camera_info_topic", "/camera/color/camera_info");
-
-    // These are actual sensor input endpoints. They do NOT generate test data.
-    rgb_sub_ = create_subscription<sensor_msgs::msg::Image>(
-        rgb_topic, rclcpp::SensorDataQoS(),
-        [this](sensor_msgs::msg::Image::ConstSharedPtr msg) {
-          (void)msg;
-          // TODO(perception): synchronize RGB, depth and camera intrinsics,
-          // detect issues, estimate metric 3D points/normals, publish findings.
+  using Handle = rclcpp_action::ServerGoalHandle<Inspect>;
+  PerceptionNode()
+      : Node("perception",
+             rclcpp::NodeOptions()
+                 .automatically_declare_parameters_from_overrides(true)) {
+    // Avoid CPU oversubscription alongside MoveIt and the camera driver.
+    cv::setNumThreads(1);
+    mode_ = setting<std::string>("robot_mode", "fake");
+    base_ = setting<std::string>("robot_base_frame", "base_link");
+    tooth_ids_ = setting<std::vector<std::string>>(
+        "tooth_ids",
+        {"tooth_01", "tooth_02", "tooth_03", "tooth_04", "tooth_05", "tooth_06",
+         "tooth_07", "tooth_08", "tooth_09", "tooth_10"});
+    layout_verified_ = setting<bool>("marker_layout_verified", false);
+    allow_assumed_layout_ = setting<bool>("allow_assumed_marker_layout", false);
+    if (mode_ == "real" && !layout_verified_ && allow_assumed_layout_)
+      RCLCPP_WARN(get_logger(), "Using configured marker geometry assumptions for live perception testing");
+    marker_size_ = setting<double>("marker_size_m", .056);
+    minimum_markers_ = setting<int64_t>("minimum_markers", 3);
+    max_reprojection_ = setting<double>("maximum_reprojection_px", 3.0);
+    reprojection_reference_focal_ = setting<double>("reprojection_reference_focal_px",607.65);
+    if(!std::isfinite(reprojection_reference_focal_) || reprojection_reference_focal_<=1)
+      throw std::runtime_error("reprojection_reference_focal_px must be finite and greater than 1");
+    jaw_yaw_offset_ = setting<double>("jaw_yaw_offset_rad", CV_PI);
+    if (!setting<bool>("constrain_jaw_to_table", true))
+      throw std::runtime_error("Wrist jaw localisation requires the configured table constraint");
+    jaw_depth_tolerance_ = setting<double>("jaw_depth_tolerance_m", .01);
+    table_height_ = setting<double>("jaw_table_height_m", 0.);
+    if (!std::isfinite(jaw_yaw_offset_) || !std::isfinite(table_height_) ||
+        !std::isfinite(jaw_depth_tolerance_) || jaw_depth_tolerance_<=0 || jaw_depth_tolerance_>.02)
+      throw std::runtime_error("Non-finite jaw yaw/table height");
+    auto ids = setting<std::vector<int64_t>>("marker_ids", {0, 1, 2, 3});
+    auto positions = setting<std::vector<double>>(
+        "marker_positions_m", {.0465, .06835, .003, .0465, -.06835, .003, -.0465,
+                               .06835, .003, -.0465, -.06835, .003});
+    auto yaws =
+        setting<std::vector<double>>("marker_yaws_rad",
+          {CV_PI, CV_PI, CV_PI, CV_PI});
+    if (ids.size() != 4 || positions.size() != 12 || yaws.size() != 4 ||
+        marker_size_ <= 0 || minimum_markers_ < 3 || minimum_markers_ > 4)
+      throw std::runtime_error("Invalid jaw marker layout");
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+      const double a = yaws[i];
+      dp::Transform pose;
+      pose.rotation = {
+          std::cos(a), -std::sin(a), 0, std::sin(a), std::cos(a), 0, 0, 0, 1};
+      pose.translation = {positions[3 * i], positions[3 * i + 1],
+                          positions[3 * i + 2]};
+      if (!cv::checkRange(cv::Mat(pose.translation)) || !std::isfinite(a))
+        throw std::runtime_error("Non-finite marker layout");
+      for (const auto &old : layout_)
+        if (old.id == ids[i])
+          throw std::runtime_error("Duplicate configured marker ID");
+      layout_.push_back({static_cast<int>(ids[i]), pose});
+    }
+    settings_.crown_margin_m = setting<double>("crown_margin_m", .0004);
+    settings_.depth_tolerance_m = setting<double>("depth_tolerance_m", .004);
+    settings_.black_threshold = setting<double>("black_threshold", 70.);
+    if ((mode_ != "fake" && mode_ != "real") ||
+        !std::isfinite(settings_.depth_tolerance_m) || settings_.depth_tolerance_m <= 0 ||
+        settings_.depth_tolerance_m > .01 ||
+        !std::isfinite(settings_.crown_margin_m) || settings_.crown_margin_m <= 0 ||
+        settings_.crown_margin_m >= .003 ||
+        !std::isfinite(settings_.black_threshold) || settings_.black_threshold < 10 ||
+        settings_.black_threshold > 100)
+      throw std::runtime_error("Invalid perception thresholds/mode");
+    buffer_ = std::make_unique<tf2_ros::Buffer>(get_clock());
+    listener_ = std::make_unique<tf2_ros::TransformListener>(*buffer_, this, true);
+    auto qos = rclcpp::SensorDataQoS();
+    if(setting<bool>("reliable_images",false))qos.reliable().keep_last(1);
+    camera_callbacks_=create_callback_group(rclcpp::CallbackGroupType::Reentrant);
+    rclcpp::SubscriptionOptions image_options;image_options.callback_group=camera_callbacks_;
+    rgb_sub_ = create_subscription<Image>(
+        setting<std::string>("rgb_topic", "/camera/camera/color/image_raw"),
+        qos, [this](Image::ConstSharedPtr m) {
+          std::lock_guard<std::mutex> lock(mutex_);
+          rgb_.push_back(m);
+          if (rgb_.size() > 12)
+            rgb_.pop_front();
+          cv_.notify_all();
+        },image_options);
+    depth_sub_ = create_subscription<Image>(
+        setting<std::string>("depth_topic",
+                             "/camera/camera/aligned_depth_to_color/image_raw"),
+        qos, [this](Image::ConstSharedPtr m) {
+          std::lock_guard<std::mutex> lock(mutex_);
+          depth_.push_back(m);
+          if (depth_.size() > 12)
+            depth_.pop_front();
+          cv_.notify_all();
+        },image_options);
+    info_sub_ = create_subscription<Info>(
+        setting<std::string>("camera_info_topic",
+                             "/camera/camera/color/camera_info"),
+        qos, [this](Info::ConstSharedPtr m) {
+          std::lock_guard<std::mutex> lock(mutex_);
+          info_ = m;
+          cv_.notify_all();
+        },image_options);
+    findings_pub_ =
+        create_publisher<dental_interfaces::msg::DentalFindingArray>(
+            "/dental/perception/findings", 10);
+    markers_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>(
+        "/dental/perception/blemishes", rclcpp::QoS(1).transient_local());
+    overlay_pub_ = create_publisher<Image>("/dental/perception/overlay",
+                                           rclcpp::QoS(1).reliable());
+    localisation_overlay_pub_ = create_publisher<Image>("/dental/perception/localisation_overlay",
+                                                    rclcpp::QoS(1).reliable());
+    jaw_pub_ = create_publisher<geometry_msgs::msg::PoseWithCovarianceStamped>(
+        "/dental/perception/jaw_pose", 10);
+    tracking_pub_ = create_publisher<dental_interfaces::msg::JawTracking>("/dental/perception/jaw_tracking", 10);
+    accepted_jaw_sub_ = create_subscription<geometry_msgs::msg::PoseStamped>(
+        "/dental/workcell/jaw_pose", rclcpp::QoS(1).transient_local(),
+        [this](geometry_msgs::msg::PoseStamped::ConstSharedPtr message) {
+          std::lock_guard<std::mutex> lock(mutex_); accepted_jaw_ = *message;
         });
-    depth_sub_ = create_subscription<sensor_msgs::msg::Image>(
-        depth_topic, rclcpp::SensorDataQoS(),
-        [this](sensor_msgs::msg::Image::ConstSharedPtr msg) { (void)msg; });
-    camera_info_sub_ = create_subscription<sensor_msgs::msg::CameraInfo>(
-        camera_info_topic, rclcpp::SensorDataQoS(),
-        [this](sensor_msgs::msg::CameraInfo::ConstSharedPtr msg) { (void)msg; });
-
-    findings_pub_ = create_publisher<dental_interfaces::msg::DentalFindingArray>(
-        "/dental/perception/findings", rclcpp::QoS(10));
-
-    // Deliberately REJECTS inspection goals until real inspection is implemented.
+    locked_sub_=create_subscription<std_msgs::msg::Bool>(
+        "/dental/workcell/jaw_locked",rclcpp::QoS(1).transient_local(),
+        [this](std_msgs::msg::Bool::ConstSharedPtr message){jaw_locked_=message->data;});
+    stable_sub_ = create_subscription<std_msgs::msg::Bool>(
+        "/dental/workcell/jaw_stable", rclcpp::QoS(1).transient_local(),
+        [this](std_msgs::msg::Bool::ConstSharedPtr message) {
+          std::lock_guard<std::mutex> result_lock(findings_mutex_);
+          if (!scene_stable_.exchange(message->data) || message->data) return;
+          ++scene_epoch_;
+          clear_markers();
+          Image::ConstSharedPtr latest;
+          { std::lock_guard<std::mutex> lock(mutex_); if (!rgb_.empty()) latest = rgb_.back(); }
+          if (latest && fresh(latest->header)) {
+            try {
+              auto raw = cv_bridge::toCvShare(latest, "bgr8")->image.clone();
+              dp::draw_hud(raw,"INSPECTION INVALIDATED","Jaw localisation changed; previous findings cleared.",
+                           cv::Scalar(70,110,255));
+              overlay_pub_->publish(*cv_bridge::CvImage(latest->header, "bgr8", raw).toImageMsg());
+            } catch (const std::exception &e) {
+              RCLCPP_DEBUG(get_logger(), "Cannot refresh invalid inspection overlay: %s", e.what());
+            }
+          }
+        });
+    localisation_timer_ =
+        create_wall_timer(500ms, [this]() { localise_jaw(); });
     inspect_server_ = rclcpp_action::create_server<Inspect>(
         this, "/dental/perception/inspect",
         [this](const rclcpp_action::GoalUUID &,
-               std::shared_ptr<const Inspect::Goal>) {
-          RCLCPP_WARN(get_logger(), "InspectTeeth unavailable: perception not implemented");
-          return rclcpp_action::GoalResponse::REJECT;
+               std::shared_ptr<const Inspect::Goal> goal) {
+          if (!goal->region_id.empty() &&
+              std::find(tooth_ids_.begin(), tooth_ids_.end(),
+                        goal->region_id) == tooth_ids_.end())
+            return rclcpp_action::GoalResponse::REJECT;
+          if (busy_.exchange(true))
+            return rclcpp_action::GoalResponse::REJECT;
+          return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
         },
-        [](const std::shared_ptr<GoalHandle>) {
-          return rclcpp_action::CancelResponse::REJECT;
+        [](const std::shared_ptr<Handle>) {
+          return rclcpp_action::CancelResponse::ACCEPT;
         },
-        [](const std::shared_ptr<GoalHandle>) {});
+        [this](const std::shared_ptr<Handle> handle) {
+          auto self =
+              std::static_pointer_cast<PerceptionNode>(shared_from_this());
+          std::thread([self, handle]() { self->inspect(handle); }).detach();
+        });
     RCLCPP_INFO(get_logger(),
-        "Perception scaffold ready; expecting camera topics. No detections are generated.");
+                "RGB-D perception ready; marker size %.3f m, dictionary "
+                "DICT_ARUCO_ORIGINAL",
+                marker_size_);
+    RCLCPP_INFO(get_logger(), "CAD jaw yaw offset from marker layout: %.1f degrees",
+                jaw_yaw_offset_ * 180. / CV_PI);
   }
 
- private:
-  rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr rgb_sub_;
-  rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr depth_sub_;
-  rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr camera_info_sub_;
-  rclcpp::Publisher<dental_interfaces::msg::DentalFindingArray>::SharedPtr findings_pub_;
+private:
+  template <typename T> T setting(const std::string &name, T value) {
+    if (!has_parameter(name))
+      declare_parameter<T>(name, value);
+    return get_parameter(name).get_value<T>();
+  }
+  static int64_t stamp(const std_msgs::msg::Header &h) {
+    return rclcpp::Time(h.stamp).nanoseconds();
+  }
+  bool fresh(const std_msgs::msg::Header &h) const {
+    const double age = (now().nanoseconds() - stamp(h)) / 1e9;
+    return age >= -.1 && age < .7 && stamp(h) > 0;
+  }
+  dp::Camera camera(Info::ConstSharedPtr info, int width, int height) {
+    dp::Camera c;
+    c.width = width;
+    c.height = height;
+    if (info && info->width == static_cast<unsigned>(width) &&
+        info->height == static_cast<unsigned>(height) && info->k[0] > 1 &&
+        info->k[4] > 1) {
+      if (!info->distortion_model.empty() &&
+          info->distortion_model != "plumb_bob" &&
+          info->distortion_model != "rational_polynomial")
+        throw std::runtime_error("Unsupported distortion model");
+      std::copy(info->k.begin(), info->k.end(), c.k.val);
+      c.distortion = info->d.empty() ? cv::Mat::zeros(5, 1, CV_64F)
+                                     : cv::Mat(info->d).clone();
+    } else
+      throw std::runtime_error("Missing/mismatched calibrated CameraInfo");
+    c.validate();
+    return c;
+  }
+  dp::Transform transform(const std::string &to, const std::string &from,
+                          const builtin_interfaces::msg::Time &time) {
+    auto m = buffer_->lookupTransform(to, from, rclcpp::Time(time),
+                                      rclcpp::Duration::from_seconds(.25));
+    tf2::Transform t;
+    tf2::fromMsg(m.transform, t);
+    dp::Transform out;
+    for (int r = 0; r < 3; ++r) {
+      out.translation[r] = t.getOrigin()[r];
+      for (int c = 0; c < 3; ++c)
+        out.rotation(r, c) = t.getBasis()[r][c];
+    }
+    return out;
+  }
+  struct RgbdFrame {
+    Image::ConstSharedPtr rgb, depth;
+    Info::ConstSharedPtr info;
+  };
+  RgbdFrame latest_rgbd() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto rgb=rgb_.rbegin();rgb!=rgb_.rend();++rgb) {
+      if (!fresh((*rgb)->header)) continue;
+      for (auto depth=depth_.rbegin();depth!=depth_.rend();++depth)
+        if (fresh((*depth)->header) && std::abs(stamp((*rgb)->header)-stamp((*depth)->header))<=50000000)
+          return {*rgb,*depth,info_};
+    }
+    return {};
+  }
+  static cv::Mat metric_depth(Image::ConstSharedPtr image) {
+    cv::Mat result;
+    if (image->encoding=="16UC1")
+      cv_bridge::toCvShare(image)->image.convertTo(result,CV_32F,.001);
+    else if (image->encoding=="32FC1")
+      result=cv_bridge::toCvShare(image)->image;
+    else
+      throw std::runtime_error("Depth encoding must be 16UC1 millimetres or 32FC1 metres");
+    return result;
+  }
+  void localise_jaw() {
+    const auto frame=latest_rgbd();
+    Image::ConstSharedPtr image=frame.rgb;
+    geometry_msgs::msg::PoseStamped accepted;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      accepted=accepted_jaw_;
+      if (!image && !rgb_.empty()) image=rgb_.back();
+    }
+    if(jaw_locked_){
+      // A cycle uses the accepted jaw pose. ArUco visibility is irrelevant until localisation resumes.
+      if(image){
+        try{
+          auto held=cv_bridge::toCvShare(image,"bgr8")->image.clone();
+          const double age=(now().nanoseconds()-stamp(image->header))/1e9;
+          dp::draw_hud(held,fresh(image->header)?"JAW POSE HELD | CYCLE":"CAMERA STALE | POSE HELD",
+              cv::format("ArUco paused | frame age %.2f s\nFresh RGB-D is required for each inspection.",age),
+              fresh(image->header)?cv::Scalar(245,190,80):cv::Scalar(30,185,255));
+          localisation_overlay_pub_->publish(*cv_bridge::CvImage(image->header,"bgr8",held).toImageMsg());
+        }catch(const std::exception &e){RCLCPP_DEBUG(get_logger(),"Cycle overlay: %s",e.what());}
+      }
+      return;
+    }
+    if (frame.rgb && stamp(frame.rgb->header)==last_localisation_image_) return;
+    cv::Mat overlay;
+    dental_interfaces::msg::JawTracking status;
+    status.header.frame_id=base_;
+    status.header.stamp=image ? image->header.stamp : static_cast<builtin_interfaces::msg::Time>(now());
+    status.state=status.INVALID;
+    try {
+      if (!image) throw std::runtime_error("Waiting for wrist RGB-D images");
+      overlay=cv_bridge::toCvShare(image,"bgr8")->image.clone();
+      if (!frame.rgb || !frame.depth || !frame.info) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const double rgb_age=rgb_.empty() ? -1. : (now().nanoseconds()-stamp(rgb_.back()->header))/1e9;
+        const double depth_age=depth_.empty() ? -1. : (now().nanoseconds()-stamp(depth_.back()->header))/1e9;
+        const double skew=rgb_.empty() || depth_.empty() ? -1. :
+            std::abs(stamp(rgb_.back()->header)-stamp(depth_.back()->header))/1e9;
+        throw std::runtime_error(cv::format("No fresh synchronised wrist RGB-D/CameraInfo: RGB age %.3f s, depth age %.3f s, skew %.3f s, info %s",
+            rgb_age,depth_age,skew,info_ ? "present" : "missing"));
+      }
+      last_localisation_image_=stamp(image->header);
+      if (image->header.frame_id.empty() || frame.depth->header.frame_id!=image->header.frame_id ||
+          frame.info->header.frame_id!=image->header.frame_id ||
+          frame.depth->width!=image->width || frame.depth->height!=image->height)
+        throw std::runtime_error("Localisation requires depth registered to the colour optical frame");
+      const auto model=camera(frame.info,image->width,image->height);
+      // The configured pixel tolerance refers to the original D435 intrinsics.
+      // Preserve that angular error bound when stream resolution/FOV changes.
+      const double reprojection_limit=max_reprojection_*
+          std::min(model.k(0,0),model.k(1,1))/reprojection_reference_focal_;
+      const auto base_from_camera=transform(base_,image->header.frame_id,image->header.stamp);
+      const auto depth=metric_depth(frame.depth);
+      dp::JawEstimate estimate;
+      try {
+        estimate=dp::localise(cv_bridge::toCvShare(image,"bgr8")->image,model,layout_,
+          marker_size_,minimum_markers_,reprojection_limit,&overlay,jaw_yaw_offset_,
+          &base_from_camera,table_height_,&depth,jaw_depth_tolerance_);
+      } catch (const dp::MarkersNotVisible &e) {
+        // Partial visibility is not permission to ignore a visible jaw displacement.
+        if (e.visible>0 && accepted.header.frame_id==base_) {
+          const auto partial=dp::localise(cv_bridge::toCvShare(image,"bgr8")->image,model,layout_,
+              marker_size_,1,reprojection_limit,&overlay,jaw_yaw_offset_,
+              &base_from_camera,table_height_,&depth,jaw_depth_tolerance_);
+          const auto measured=base_from_camera*partial.camera_from_jaw;
+          tf2::Transform previous;tf2::fromMsg(accepted.pose,previous);
+          tf2::Matrix3x3 rotation(measured.rotation(0,0),measured.rotation(0,1),measured.rotation(0,2),
+              measured.rotation(1,0),measured.rotation(1,1),measured.rotation(1,2),
+              measured.rotation(2,0),measured.rotation(2,1),measured.rotation(2,2));
+          tf2::Quaternion q;rotation.getRotation(q);
+          if (accepted.header.frame_id==base_ &&
+              ((tf2::Vector3(measured.translation[0],measured.translation[1],measured.translation[2])-
+                  previous.getOrigin()).length()>.003 ||
+               q.angleShortestPath(previous.getRotation())>.02))
+            throw std::runtime_error("Visible markers moved relative to the frozen jaw scene");
+        }
+        status.state=status.OCCLUDED;status.marker_count=e.visible;status.detail=e.what();
+        tracking_pub_->publish(status);
+        dp::draw_hud(overlay,"ARUCO | ACQUIRING",
+            std::to_string(e.visible)+"/4 markers visible | 4 required to start cycle.\nKeep jaw and camera still.",
+            cv::Scalar(30,185,255));
+        localisation_overlay_pub_->publish(*cv_bridge::CvImage(image->header,"bgr8",overlay).toImageMsg());
+        return;
+      }
+      const auto pose=base_from_camera*estimate.camera_from_jaw;
+      geometry_msgs::msg::PoseWithCovarianceStamped message;
+      message.header=image->header;message.header.frame_id=base_;
+      auto &p=message.pose.pose;
+      p.position.x=pose.translation[0];p.position.y=pose.translation[1];p.position.z=pose.translation[2];
+      tf2::Matrix3x3 matrix(pose.rotation(0,0),pose.rotation(0,1),pose.rotation(0,2),
+                          pose.rotation(1,0),pose.rotation(1,1),pose.rotation(1,2),
+                          pose.rotation(2,0),pose.rotation(2,1),pose.rotation(2,2));
+      tf2::Quaternion q;matrix.getRotation(q);p.orientation=tf2::toMsg(q);
+      const double sigma=std::max(.0025,estimate.camera_from_jaw.translation[2]*
+          estimate.reprojection_px/std::min(model.k(0,0),model.k(1,1)));
+      for(int i=0;i<3;++i) message.pose.covariance[i*7]=sigma*sigma;
+      for(int i=3;i<6;++i) message.pose.covariance[i*7]=.0004;
+      jaw_pub_->publish(message);
+      status.state=status.TRACKING;status.marker_count=estimate.markers;
+      status.detail="Registered wrist RGB-D on the configured table";tracking_pub_->publish(status);
+      const double delta=std::hypot(std::hypot(p.position.x-accepted.pose.position.x,
+          p.position.y-accepted.pose.position.y),p.position.z-accepted.pose.position.z);
+      const auto &aq=accepted.pose.orientation;
+      const double angle=2*std::acos(std::min(1.,std::abs(q.x()*aq.x+q.y()*aq.y+q.z()*aq.z+q.w()*aq.w)));
+      if (scene_stable_ && accepted.header.frame_id==base_ && fresh(accepted.header) && delta<.003 && angle<.02) {
+        tf2::Transform tf;tf2::fromMsg(accepted.pose,tf);dp::Transform accepted_base;
+        for(int row=0;row<3;++row) {
+          accepted_base.translation[row]=tf.getOrigin()[row];
+          for(int col=0;col<3;++col) accepted_base.rotation(row,col)=tf.getBasis()[row][col];
+        }
+        const auto displayed=base_from_camera.inverse()*accepted_base;
+        cv::Vec3d rv;cv::Rodrigues(displayed.rotation,rv);
+        cv::drawFrameAxes(overlay,model.k,model.distortion,rv,displayed.translation,.03);
+
+      }
+      const bool settled=scene_stable_ && accepted.header.frame_id==base_ && delta<.003 && angle<.02;
+      dp::draw_hud(overlay,settled?"JAW LOCALISATION | STABLE":"JAW LOCALISATION | SETTLING",
+          cv::format("Markers %d/4 | depth %d/%d | RMS %.2f/%.2f px\nbase_link: X %.3f Y %.3f Z %.3f m",
+              estimate.markers,estimate.depth_support_markers,estimate.markers,estimate.reprojection_px,reprojection_limit,
+              p.position.x,p.position.y,p.position.z),
+          settled?cv::Scalar(90,220,130):cv::Scalar(30,185,255));
+    } catch (const std::exception &error) {
+      status.state=status.INVALID;status.detail=error.what();tracking_pub_->publish(status);
+      if (!overlay.empty()) {
+        dp::draw_hud(overlay,"LOCALISATION | NOT VALID",error.what(),cv::Scalar(70,110,255));
+      }
+      RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),5000,"Wrist jaw localisation: %s",error.what());
+    }
+    if (image && !overlay.empty())
+      localisation_overlay_pub_->publish(*cv_bridge::CvImage(image->header,"bgr8",overlay).toImageMsg());
+  }
+  void clear_markers() {
+    visualization_msgs::msg::MarkerArray array;
+    visualization_msgs::msg::Marker m;
+    m.action = m.DELETEALL;
+    array.markers.push_back(m);
+    markers_pub_->publish(array);
+  }
+  void inspect(const std::shared_ptr<Handle> &handle) {
+    struct Guard {
+      std::atomic<bool> &busy;
+      ~Guard() { busy = false; }
+    } guard{busy_};
+    auto result = std::make_shared<Inspect::Result>();
+    cv::Mat diagnostic_overlay;
+    std_msgs::msg::Header diagnostic_header;
+    try {
+      uint64_t inspection_epoch;
+      {
+        std::lock_guard<std::mutex> result_lock(findings_mutex_);
+        if (!scene_stable_)
+          throw std::runtime_error("Jaw localisation is not stable; wait for workcell reacquisition");
+        inspection_epoch=scene_epoch_;
+      }
+      if (mode_ == "real" && !layout_verified_ && !allow_assumed_layout_)
+        throw std::runtime_error(
+            "Live inspection requires marker_layout_verified or allow_assumed_marker_layout");
+      auto feedback = std::make_shared<Inspect::Feedback>();
+      feedback->phase = "WAITING_FOR_FRESH_RGBD";
+      handle->publish_feedback(feedback);
+      const int64_t not_before = now().nanoseconds() + 200000000;
+      Image::ConstSharedPtr rgb, depth;
+      Info::ConstSharedPtr info;
+      const auto deadline = std::chrono::steady_clock::now() + 6s;
+      while (rclcpp::ok() && std::chrono::steady_clock::now() < deadline &&
+             !handle->is_canceling()) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        for (auto it = rgb_.rbegin(); it != rgb_.rend(); ++it) {
+          if (stamp((*it)->header) < not_before || !fresh((*it)->header))
+            continue;
+          for (auto dt = depth_.rbegin(); dt != depth_.rend(); ++dt) {
+            if (stamp((*dt)->header) >= not_before &&
+                std::abs(stamp((*dt)->header) - stamp((*it)->header)) <=
+                    50000000 &&
+                fresh((*dt)->header)) {
+              rgb = *it;
+              depth = *dt;
+              info = info_;
+              break;
+            }
+          }
+          if (rgb)
+            break;
+        }
+        if (rgb && info)
+          break;
+        rgb.reset();
+        depth.reset();
+        cv_.wait_for(lock, 100ms);
+      }
+      if (handle->is_canceling())
+        throw std::runtime_error("Inspection cancelled");
+      if (!rgb || !depth || !info)
+        throw std::runtime_error(
+            "No fresh synchronised RGB-D/CameraInfo received");
+      if (rgb->header.frame_id.empty() ||
+          depth->header.frame_id != rgb->header.frame_id ||
+          info->header.frame_id != rgb->header.frame_id)
+        throw std::runtime_error(
+            "Depth/CameraInfo must be registered to the colour optical frame");
+      auto model = camera(info, rgb->width, rgb->height);
+      const auto depth_m=metric_depth(depth);
+      std::vector<dp::Tooth> teeth;
+      for (const auto &id : tooth_ids_) {
+        if (handle->get_goal()->region_id.empty() ||
+            id == handle->get_goal()->region_id)
+          teeth.push_back(
+              {id, transform(rgb->header.frame_id, id, rgb->header.stamp)});
+      }
+      feedback->phase = "DETECTING_BLACK_BLEMISHES";
+      handle->publish_feedback(feedback);
+      if (!scene_stable_)
+        throw std::runtime_error("Jaw tracking changed during inspection; retry after reacquisition");
+      const auto bgr = cv_bridge::toCvShare(rgb, "bgr8")->image;
+      diagnostic_header = rgb->header;
+      diagnostic_overlay = bgr.clone();
+      auto measured = dp::inspect(bgr, depth_m, model, teeth, settings_, &diagnostic_overlay);
+      if (!scene_stable_)
+        throw std::runtime_error("Jaw tracking changed during inspection; findings discarded");
+      const auto base_from_camera =
+          transform(base_, rgb->header.frame_id, rgb->header.stamp);
+      result->findings.header = rgb->header;
+      visualization_msgs::msg::MarkerArray markers;
+      visualization_msgs::msg::Marker clear;
+      clear.action = clear.DELETEALL;
+      markers.markers.push_back(clear);
+      uint32_t id = 0;
+      for (const auto &f : measured.findings) {
+        dental_interfaces::msg::DentalFinding finding;
+        finding.id = ++id;
+        finding.issue_type = finding.ISSUE_STAIN;
+        finding.tooth_id = f.tooth_id;
+        finding.position.x = f.point[0];
+        finding.position.y = f.point[1];
+        finding.position.z = f.point[2];
+        finding.surface_normal.x = f.normal[0];
+        finding.surface_normal.y = f.normal[1];
+        finding.surface_normal.z = f.normal[2];
+        finding.confidence = f.confidence;
+        result->findings.findings.push_back(finding);
+        auto p = base_from_camera.point(f.point);
+        visualization_msgs::msg::Marker marker;
+        marker.header.frame_id = base_;
+        marker.header.stamp = now();
+        marker.ns = "dental_blemishes";
+        marker.id = id;
+        marker.type = marker.SPHERE;
+        marker.action = marker.ADD;
+        marker.pose.position.x = p[0];
+        marker.pose.position.y = p[1];
+        marker.pose.position.z = p[2];
+        marker.pose.orientation.w = 1;
+        marker.scale.x = marker.scale.y = marker.scale.z = .0025;
+        marker.color.r = 1;
+        marker.color.a = 1;
+        markers.markers.push_back(marker);
+        auto label=marker;label.ns="dental_blemish_labels";label.type=label.TEXT_VIEW_FACING;
+        label.pose.position.z+=.012;label.scale.x=label.scale.y=0.;label.scale.z=.008;
+        label.color.g=.3;label.color.b=.3;
+        label.text=finding.tooth_id+cv::format(" %.0f%%",finding.confidence*100.);
+        markers.markers.push_back(label);
+      }
+      dp::draw_hud(measured.overlay,id?"INSPECTION | STAIN FOUND":"INSPECTION | CLEAN",
+          cv::format("Teeth %zu | stains %u | depth tol %.1f mm\nLast inspection | processing lag %.2f s",
+              teeth.size(),id,settings_.depth_tolerance_m*1000.,(now().nanoseconds()-stamp(rgb->header))/1e9),
+          id?cv::Scalar(40,175,255):cv::Scalar(90,220,130));
+      if (handle->is_canceling())
+        throw std::runtime_error("Inspection cancelled");
+      result->success = true;
+      result->message = "Inspected " + std::to_string(teeth.size()) +
+                        " teeth; " + std::to_string(id) + " black blemishes";
+      {
+        std::lock_guard<std::mutex> result_lock(findings_mutex_);
+        if (!scene_stable_ || scene_epoch_!=inspection_epoch)
+          throw std::runtime_error("Jaw changed during inspection; findings discarded");
+        findings_pub_->publish(result->findings);
+        markers_pub_->publish(markers);
+        overlay_pub_->publish(
+            *cv_bridge::CvImage(rgb->header, "bgr8", measured.overlay).toImageMsg());
+      }
+      handle->succeed(result);
+    } catch (const std::exception &e) {
+      clear_markers();
+      if(diagnostic_overlay.empty()){
+        Image::ConstSharedPtr last;
+        {std::lock_guard<std::mutex> lock(mutex_);if(!rgb_.empty())last=rgb_.back();}
+        if(last){
+          try{diagnostic_overlay=cv_bridge::toCvShare(last,"bgr8")->image.clone();diagnostic_header=last->header;}
+          catch(const std::exception &error){RCLCPP_DEBUG(get_logger(),"Inspection error image: %s",error.what());}
+        }
+      }
+      if (!diagnostic_overlay.empty()) {
+        dp::draw_hud(diagnostic_overlay,"INSPECTION | FAILED",e.what(),cv::Scalar(70,110,255));
+        overlay_pub_->publish(*cv_bridge::CvImage(diagnostic_header, "bgr8", diagnostic_overlay).toImageMsg());
+      }
+      result->success = false;
+      result->findings.findings.clear();
+      result->message = e.what();
+      if (rclcpp::ok()) {
+        if (handle->is_canceling())
+          handle->canceled(result);
+        else
+          handle->abort(result);
+      }
+      RCLCPP_WARN(get_logger(), "Inspection failed: %s", e.what());
+    }
+  }
+  std::string mode_, base_;
+  std::vector<std::string> tooth_ids_;
+  std::vector<dp::Marker> layout_;
+  bool layout_verified_, allow_assumed_layout_;
+  double marker_size_, max_reprojection_, reprojection_reference_focal_, jaw_yaw_offset_, table_height_, jaw_depth_tolerance_;
+  std::atomic<bool> scene_stable_{false};
+  std::atomic<bool> jaw_locked_{false};
+  std::mutex findings_mutex_;
+  uint64_t scene_epoch_=0;
+  geometry_msgs::msg::PoseStamped accepted_jaw_;
+  int minimum_markers_;
+  dp::Settings settings_;
+  std::atomic<bool> busy_{false};
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::deque<Image::ConstSharedPtr> rgb_, depth_;
+  Info::ConstSharedPtr info_;
+  int64_t last_localisation_image_ = 0;
+  std::unique_ptr<tf2_ros::Buffer> buffer_;
+  std::unique_ptr<tf2_ros::TransformListener> listener_;
+  rclcpp::Subscription<Image>::SharedPtr rgb_sub_, depth_sub_;
+  rclcpp::CallbackGroup::SharedPtr camera_callbacks_;
+  rclcpp::Subscription<Info>::SharedPtr info_sub_;
+  rclcpp::Publisher<dental_interfaces::msg::DentalFindingArray>::SharedPtr
+      findings_pub_;
+  rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr
+      markers_pub_;
+  rclcpp::Publisher<Image>::SharedPtr overlay_pub_, localisation_overlay_pub_;
+  rclcpp::Publisher<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr
+      jaw_pub_;
+  rclcpp::Publisher<dental_interfaces::msg::JawTracking>::SharedPtr tracking_pub_;
+  rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr accepted_jaw_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr stable_sub_,locked_sub_;
+  rclcpp::TimerBase::SharedPtr localisation_timer_;
   rclcpp_action::Server<Inspect>::SharedPtr inspect_server_;
 };
-
-int main(int argc, char ** argv) {
+int main(int argc, char **argv) {
   rclcpp::init(argc, argv);
-  rclcpp::spin(std::make_shared<PerceptionNode>());
+  try {
+    auto node=std::make_shared<PerceptionNode>();
+    rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(),2);
+    executor.add_node(node);executor.spin();
+  } catch (const std::exception &e) {
+    RCLCPP_FATAL(rclcpp::get_logger("perception"), "%s", e.what());
+    rclcpp::shutdown();
+    return 1;
+  }
   rclcpp::shutdown();
   return 0;
 }

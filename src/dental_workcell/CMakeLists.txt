@@ -8,6 +8,9 @@ find_package(shape_msgs REQUIRED)
 find_package(moveit_msgs REQUIRED)
 find_package(geometric_shapes REQUIRED)
 find_package(tf2_ros REQUIRED)
+find_package(std_srvs REQUIRED)
+find_package(std_msgs REQUIRED)
+find_package(dental_interfaces REQUIRED)
 
 add_executable(workcell_node
   src/workcell_node.cpp
@@ -22,6 +25,7 @@ ament_target_dependencies(workcell_node
   moveit_msgs
   geometric_shapes
   tf2_ros
+  std_srvs std_msgs dental_interfaces
 )
 
 install(

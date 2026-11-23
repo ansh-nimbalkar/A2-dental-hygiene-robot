@@ -1,8 +1,9 @@
 # ROS 2 architecture (MTRN4231)
 
 The supervisor, pose-motion planner and configured workcell form the working
-pipeline. Perception, target selection, treatment cycles and tool actuation
-retain their existing interfaces for subsequent increments.
+pipeline. Optional perception now localises the jaw, produces RGB-D blemish
+findings and drives a bounded non-contact inspection cycle. Physical tool
+actuation remains incomplete; see [PERCEPTION_HANDOFF.md](PERCEPTION_HANDOFF.md).
 
 ## Package ownership (Tentative)
 
@@ -24,13 +25,27 @@ retain their existing interfaces for subsequent increments.
   accurately calibrated and named frame). A successful no-findings inspection may
   send an empty array; lack of any message is *not* an empty inspection.
 - `/dental/perception/inspect`: `dental_interfaces/action/InspectTeeth`.
-  On-demand acquisition action. Current implementation rejects all goals until implemented.
-  Its result should agree with the inspection findings topic.
+  On-demand fresh RGB-D inspection. Failed acquisition never publishes a clean
+  array. Its successful result agrees with the inspection findings topic.
 - `/dental/targets/selected`: `dental_interfaces/msg/DentalTarget`.
   Contains a selected measured finding, with position and outward surface normal
   **both transformed into** `header.frame_id` (typically `base_link`). Publish only
   after successful TF2 transform and validations.
 - `/dental/supervisor/run_cycle`: `dental_interfaces/action/RunCycle`.
+  Explicit execute flag; camera overview, four-marker localisation, inspection, non-contact visit, retract,
+  reinspect, at most three visits per affected tooth. No brushing/actuation.
+- `/dental/targets/select`: `dental_interfaces/srv/SelectTarget` accepts exact
+  inspection findings and exhausted tooth IDs, avoiding topic/service races.
+- `/dental/perception/jaw_pose` -> workcell ApplyPlanningScene ->
+  `/dental/workcell/jaw_pose`: acknowledged pose; tooth TF follows accepted geometry.
+- `/dental/perception/jaw_tracking`: `dental_interfaces/msg/JawTracking`;
+  timestamped TRACKING/OCCLUDED/INVALID state and visible marker count while
+  localisation is enabled. Both
+  localisation and blemish findings use the wrist RealSense's registered RGB-D.
+- `/dental/workcell/lock_jaw`: selects live localisation (false) or holds the
+  accepted scene pose for a cycle (true). `/dental/workcell/jaw_locked` reports
+  this mode. ArUco localisation pauses while held; marker/camera visibility is
+  not a motion interlock. Inspections still require fresh registered RGB-D.
 - `/dental/supervisor/move_to_pose`: `dental_interfaces/action/MoveToPose`;
   forwards validated requests and feedback to `/dental/motion/move_to_pose`.
 - `/dental/motion/treat_target`: `dental_interfaces/action/TreatTarget`.
@@ -66,8 +81,10 @@ MoveIt and motion node use the same attached UR5e/end-effector description.
 - Both launch the supervisor and workcell. Execution is disabled by default at
   the supervisor, motion node and MoveIt. The real motion controller is also
   inactive until the launch execution flag is enabled.
-- Perception, target selection, treatment cycles and tool actuation remain
-  incomplete; their existing package/action interfaces are retained. The
+- `enable_perception:=true` adds localisation/inspection/target selection and
+  the non-contact cycle. Real approaches require verified marker layout, TCP
+  and calibrated real workcell geometry.
+  `TreatTarget`/`ChangeTool` remain unimplemented; no physical brushing is requested. The
   previous generic `nodes.launch.py` and standalone `scripts/launch` files
   have been removed.
 

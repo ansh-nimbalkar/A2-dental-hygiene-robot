@@ -49,7 +49,7 @@ dental_workcell:
         enabled: true
         geometry_type: "mesh"
 
-        mesh_resource: "package://dental_description/meshes/Jaw_model_v8.stl"
+        mesh_resource: "package://dental_description/meshes/Jaw_model_v12.stl"
 
         # Convert CAD millimetres to ROS metres.
         mesh_scale: [0.001, 0.001, 0.001]
@@ -60,7 +60,7 @@ dental_workcell:
 
         orientation_xyzw: [0.0, 0.0, 0.0, 1.0]
 
-        # CAD-derived crown centres, from Jaw_model_v8.step (ten teeth).
+        # CAD-derived crown centres, from Jaw_model_v12.step (ten teeth).
         # Geometric order: negative CAD X to positive CAD X; not FDI numbers.
         # +Z is the outward crown normal; +X follows the crown CAD tangent.
         # These landmarks are not calibrated brush/TCP contact targets.

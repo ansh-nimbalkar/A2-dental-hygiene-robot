@@ -1,5 +1,7 @@
 # Top-level supervised inspect -> select -> treat -> reinspect cycle.
 string region_id
+# Explicit execution request; false plans one inspection/approach sequence only.
+bool execute
 ---
 bool success
 uint32 treated_count

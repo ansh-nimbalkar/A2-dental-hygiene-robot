@@ -98,33 +98,65 @@ source install/local_setup.bash
 ```
 
 Start the supervisor, motion planner, workcell, driver and RViz together.
-This fake command uses the agreed provisional mounting transform:
+The mounting and brush geometry defaults come from `tool_geometry.yaml`:
 
 ```bash
-ros2 launch dental_bringup fake_workflow.launch.py \
-  mount_parent:=tool0 mount_xyz:="0 0 0.028" \
-  mount_rpy:="3.141592653589793 0 0"
+ros2 launch dental_bringup fake_workflow.launch.py
 ```
 
+For the full perception-guided simulation with synthetic wrist RGB-D/ArUco camera,
+RViz and fake execution enabled:
+
+```bash
+ros2 launch dental_bringup simulation.launch.py allow_fake_execution:=true
+```
+
+Use domain 96 in client terminals for this simulation. Send a RunCycle action
+to move to a configurable table overview, acquire all four markers, then inspect
+and visit affected teeth; the launch stays open until Ctrl+C. `scenario:=clean` selects
+a jaw without ink; the default persistent mark remains unresolved after three visits.
+The regression runner under `scripts/tests` is separate from normal startup.
+The default overview camera optical centre is base_link [0.54,0.08,0.55] m;
+`overview_position_m` in the perception configuration can override it.
+RViz includes both annotated camera panels, dental TF axes, labelled red findings
+and a coloured workcell. The optional live depth cloud helps check physical alignment.
+
 Execution is disabled by default. `allow_fake_execution:=true` enables mock
-execution. Use `ROS_DOMAIN_ID=87` and `ROS_LOCALHOST_ONLY=1` in client terminals;
-`ros_domain_id` can select another unused domain.
+execution. The fake/real workflow entry points use domain 87; the full simulation
+uses domain 96. Set the matching `ROS_DOMAIN_ID` and `ROS_LOCALHOST_ONLY=1` in
+client terminals; `ros_domain_id` can select another unused domain.
 
 For the physical UR5e, use `real_workflow.launch.py` with the robot IP, matching
 robot calibration, measured mounting transform and a calibrated real workcell.
-`allow_real_execution` defaults to false. See the
+`launch_cameras:=true` starts the wrist RealSense with registered depth and factory
+CameraInfo, requesting synchronised 1280x720 RGB/depth at 15 fps (configurable
+through `color_profile`, `depth_profile` and `enable_camera_sync`).
+The wrist camera supplies both jaw localisation and blemish inspection;
+no overhead calibration is used.
+`allow_real_execution` defaults to false. The optional extra joint-excursion cap
+defaults to disabled (`max_real_joint_excursion_rad:=0.0`). IK uses nearest
+in-bounds joint windings, and candidate plans are ranked by raw travel with extra
+weight on wrist movement. Physical limits, collisions and full-turn rejection
+remain enforced. A positive commissioning cap can still be selected. See the
 [workcell guide](docs/Important%20Markdowns/WORKCELL_CONFIGURATION.md) for the
 command, required inputs and verification limits. Real hardware is not started
 by the fake workflow. All maintained launch files are in `dental_bringup/launch`.
 
 ## Development Status
 
-**Working supervisor, motion planning and integrated simulation workcell.**
+**Supervisor, motion planning and integrated workcell verified in simulation and on the lab UR5e.**
 
-The supervisor forwards pose actions to MoveIt-based motion planning. Perception,
-target selection, treatment cycles and tool actuation remain incomplete.
+The optional perception increment adds v12 marker localisation, registered RGB-D
+black blemish detection, target selection and a bounded non-contact inspection
+cycle. Physical perception accuracy and the assumed brush TCP need lab verification;
+tool actuation and physical brushing are not implemented. See the
+[perception setup and verification guide](docs/Important%20Markdowns/PERCEPTION_HANDOFF.md).
+That guide includes the ordered lab runbook: factory calibration extraction,
+the wrist camera, separate perception checks and integrated execution. Overview
+localises the jaw, then the cycle uses that saved pose without continuous marker
+tracking. Live localisation resumes between cycles; inspections still require fresh RGB-D.
 See [simulation workcell and end-effector configuration](docs/Important%20Markdowns/WORKCELL_CONFIGURATION.md)
-for the tabletop datum, jaw v8 tooth frames, safety boundaries, the combined-UR5e
+for the tabletop datum, jaw v12 tooth frames, safety boundaries, the combined-UR5e
 fake/real workflows, mounting requirements and the recorded verification results.
 
 ## Contributors

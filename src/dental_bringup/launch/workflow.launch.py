@@ -19,9 +19,10 @@ import xacro
 import yaml
 
 
-def _vector(context, name):
+def _vector(context, name, fallback):
     try:
-        values = [float(value) for value in LaunchConfiguration(name).perform(context).split()]
+        text = LaunchConfiguration(name).perform(context)
+        values = [float(value) for value in text.split()] if text else list(fallback)
     except ValueError as exc:
         raise RuntimeError(f"{name} must contain three numeric values") from exc
     if len(values) != 3 or not all(math.isfinite(value) for value in values):
@@ -33,11 +34,19 @@ def _setup(context):
     mode = LaunchConfiguration("robot_mode").perform(context)
     fake = mode == "fake"
     provisional = LaunchConfiguration("allow_provisional_workcell").perform(context) == "true"
-    parent = LaunchConfiguration("mount_parent").perform(context)
+    description = Path(get_package_share_directory("dental_description"))
+    geometry_file = LaunchConfiguration("tool_geometry_file").perform(context)
+    with open(geometry_file) as stream:
+        tool_geometry = yaml.safe_load(stream)
+    parent = LaunchConfiguration("mount_parent").perform(context) or tool_geometry["mount"]["parent"]
     if parent not in ("flange", "tool0"):
         raise RuntimeError("mount_parent must be flange or tool0")
-    xyz, rpy = _vector(context, "mount_xyz"), _vector(context, "mount_rpy")
-    description = Path(get_package_share_directory("dental_description"))
+    if parent != tool_geometry["mount"]["parent"] and not all(
+        LaunchConfiguration(name).perform(context) for name in ("mount_xyz", "mount_rpy")
+    ):
+        raise RuntimeError("Changing mount_parent requires explicit mount_xyz and mount_rpy")
+    xyz = _vector(context, "mount_xyz", tool_geometry["mount"]["xyz_m"])
+    rpy = _vector(context, "mount_rpy", tool_geometry["mount"]["rpy_rad"])
     bringup = Path(get_package_share_directory("dental_bringup"))
     driver = Path(get_package_share_directory("ur_robot_driver"))
     ip = "127.0.0.1" if fake else LaunchConfiguration("robot_ip").perform(context)
@@ -71,7 +80,7 @@ def _setup(context):
     mappings = {
         "name": "ur5e", "ur_type": "ur5e", "use_fake_hardware": str(fake).lower(),
         "robot_ip": ip, "safety_limits": "true", "mount_parent": parent,
-        "mount_xyz": xyz, "mount_rpy": rpy,
+        "mount_xyz": xyz, "mount_rpy": rpy, "tool_geometry_file": geometry_file,
     }
     if not fake:
         calibration_path = Path(LaunchConfiguration("kinematics_params_file").perform(context)).expanduser().resolve(strict=True)
@@ -91,9 +100,24 @@ def _setup(context):
     model_path = Path(temporary_model.name) / "ur5e_dental.urdf"
     model_path.write_text(model.toprettyxml(indent="  "))
     allow_execution = LaunchConfiguration("allow_fake_execution" if fake else "allow_real_execution")
+    enable_perception = LaunchConfiguration("enable_perception").perform(context) == "true"
+    perception_path = LaunchConfiguration("perception_config").perform(context)
+    with open(perception_path) as stream:
+        perception_config = yaml.safe_load(stream)["perception"]["ros__parameters"]
+    perception_nodes = []
+    if enable_perception and LaunchConfiguration("launch_perception_nodes").perform(context) == "true":
+        perception_nodes = [IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(str(bringup / "launch/perception.launch.py")),
+            launch_arguments={"robot_mode": mode, "perception_config": perception_path,
+                              "reliable_images": LaunchConfiguration("reliable_images"),
+                              "table_height_m": str(config["objects"]["tabletop"]["position_m"][2] +
+                                                    config["objects"]["tabletop"]["dimensions_m"][2] / 2.),
+                              "ros_domain_id": LaunchConfiguration("ros_domain_id")}.items(),
+        )]
     workcell = Node(
         package="dental_workcell", executable="workcell_node", output="screen",
-        parameters=[workcell_path, {"robot_mode": mode, "allow_provisional_workcell": provisional}],
+        parameters=[workcell_path, {"robot_mode": mode, "allow_provisional_workcell": provisional,
+                                   "enable_localization": enable_perception}],
     )
 
     def cleanup(_context):
@@ -125,27 +149,42 @@ def _setup(context):
             launch_arguments={
                 "robot_description_file": str(model_path), "robot_mode": mode,
                 "allow_execution": allow_execution, "launch_rviz": LaunchConfiguration("launch_rviz"),
+                "max_real_joint_excursion_rad": LaunchConfiguration("max_real_joint_excursion_rad"),
             }.items(),
         )]),
         Node(
             package="dental_supervisor", executable="supervisor_node", output="screen",
-            parameters=[{"allow_execution_requests": ParameterValue(allow_execution, value_type=bool)}],
+            parameters=[perception_path, {
+                "allow_execution_requests": ParameterValue(allow_execution, value_type=bool),
+                "robot_mode": mode,
+                "brush_tip_calibrated": tool_geometry["brush"].get("calibrated") is True,
+                "marker_layout_verified": perception_config.get("marker_layout_verified") is True,
+                "workcell_calibrated": config.get("profile") == "real" and config.get("calibrated") is True,
+            }],
         ),
         TimerAction(period=5.0, actions=[workcell]),
-    ]
+    ] + perception_nodes
 
 
 def generate_launch_description():
     return LaunchDescription([
+        DeclareLaunchArgument("tool_geometry_file", default_value=str(Path(get_package_share_directory("dental_description")) / "config/tool_geometry.yaml")),
+        DeclareLaunchArgument("enable_perception", default_value="false", choices=["true", "false"]),
+        DeclareLaunchArgument("reliable_images", default_value="false", choices=["true", "false"]),
+        DeclareLaunchArgument("launch_perception_nodes", default_value="true", choices=["true", "false"],
+                              description="False permits separately launched perception while keeping jaw localisation enabled"),
+        DeclareLaunchArgument("perception_config", default_value=str(Path(get_package_share_directory("dental_perception")) / "config/perception.yaml")),
         DeclareLaunchArgument("robot_mode", default_value="fake", choices=["fake", "real"]),
-        DeclareLaunchArgument("mount_parent", choices=["flange", "tool0"]),
-        DeclareLaunchArgument("mount_xyz", description="Measured parent-to-CAD X Y Z in metres"),
-        DeclareLaunchArgument("mount_rpy", description="Measured parent-to-CAD roll pitch yaw in radians"),
+        DeclareLaunchArgument("mount_parent", default_value="", description="Empty uses tool_geometry_file"),
+        DeclareLaunchArgument("mount_xyz", default_value="", description="Measured parent-to-CAD X Y Z in metres"),
+        DeclareLaunchArgument("mount_rpy", default_value="", description="Measured parent-to-CAD roll pitch yaw in radians"),
         DeclareLaunchArgument("robot_ip", default_value=""),
         DeclareLaunchArgument("kinematics_params_file", default_value=""),
         DeclareLaunchArgument("workcell_config", default_value=""),
         DeclareLaunchArgument("allow_fake_execution", default_value="false", choices=["true", "false"]),
         DeclareLaunchArgument("allow_real_execution", default_value="false", choices=["true", "false"]),
+        DeclareLaunchArgument("max_real_joint_excursion_rad", default_value="0.0",
+                              description="Optional per-joint commissioning cap in radians; 0 disables it"),
         DeclareLaunchArgument("allow_provisional_workcell", default_value="false", choices=["true", "false"],
                               description="Commissioning opt-in: use uncalibrated simulation geometry on the real arm"),
         DeclareLaunchArgument("launch_rviz", default_value="true", choices=["true", "false"]),

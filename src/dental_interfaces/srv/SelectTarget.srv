@@ -1,0 +1,7 @@
+DentalFindingArray findings
+string[] excluded_tooth_ids
+---
+bool success
+bool has_target
+DentalTarget target
+string message
