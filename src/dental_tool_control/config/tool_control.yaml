@@ -10,7 +10,7 @@ tool_control:
     # End effector key (firmware channel 0, Teensy pin 3). Key v10.
     key_channel: 0
     key_unlock_deg: 0
-    key_lock_deg: 80
+    key_lock_deg: 50
 
     # Arm motion through the supervisor (keeps its execution permission check).
     use_motion: true              # false = servo only, the arm never moves
