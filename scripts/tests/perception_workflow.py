@@ -34,15 +34,19 @@ from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data, QoSProfile, DurabilityPolicy
 from rclpy.time import Time
+from rclpy.parameter import Parameter
+from rcl_interfaces.srv import SetParameters
 from dental_interfaces.action import MoveToPose, RunCycle, InspectTeeth
 from dental_interfaces.srv import SelectTarget
 from dental_interfaces.msg import DentalFindingArray, JawTracking
 from action_msgs.msg import GoalStatus
+from action_msgs.srv import CancelGoal
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
 from sensor_msgs.msg import Image
 from std_msgs.msg import Bool
 from std_srvs.srv import SetBool
-from moveit_msgs.srv import ApplyPlanningScene, GetPlanningScene
+from moveit_msgs.srv import ApplyPlanningScene, GetPlanningScene, GetPositionFK
+from moveit_msgs.msg import PlanningSceneComponents
 from visualization_msgs.msg import MarkerArray
 from dental_bringup.simulation_cameras import SyntheticCameras, matrix, transform_message
 
@@ -53,12 +57,19 @@ DESCRIPTION = ROOT / "src/dental_description"
 class Fixture(SyntheticCameras):
     def __init__(self, moveit):
         super().__init__(use_robot_tf=moveit, node_name="synthetic_dental_fixture")
-        self.scene, self.moves = {}, []
+        # Independent physical fixture: closed arch faces CAD +Y, IDs 1/3
+        # at the front, 0/2 at the rear, with every print upright on its
+        # confirmed 3 mm disk above the table. Do not
+        # derive this from detector YAML: that hid the incorrect lab rotations.
+        self.markers = [(i, matrix([x, y, .003], [0., 0., 0., 1.]))
+                        for i, x, y in ((0, -.0465, -.06835), (1, -.0465, .06835),
+                                        (2, .0465, -.06835), (3, .0465, .06835))]
+        self.scene, self.moves, self.scene_colours = {}, [], {}
         self.scenario, self.fail_next = "clean", False
         self.applied, self.stable, self.red, self.findings = None, False, [], None
         self.tracking = None
         self.locked,self.release_hold=False,False
-        self.localisation_preview, self.inspection_preview = None, None
+        self.localisation_preview, self.inspection_preview, self.live_preview = None, None, None
         self.scene_moves, self.hold_next, self.holding, self.cancel_seen = 0, False, False, False
         # Keep assertions/clients separate from the camera's mutually exclusive rendering callback.
         self.monitor=Node("dental_regression_observer")
@@ -74,7 +85,7 @@ class Fixture(SyntheticCameras):
             self.monitor.create_subscription(JawTracking, "/dental/perception/jaw_tracking",
                                      lambda m: setattr(self, "tracking", m), 10, callback_group=self.monitor_group),
             self.monitor.create_subscription(Image, "/dental/perception/localisation_overlay",
-                                     lambda m: setattr(self, "localisation_preview", m), qos_profile_sensor_data, callback_group=self.monitor_group),
+                                     self.accept_localisation, qos_profile_sensor_data, callback_group=self.monitor_group),
             self.monitor.create_subscription(Image, "/dental/perception/overlay",
                                      lambda m: setattr(self, "inspection_preview", m), qos_profile_sensor_data, callback_group=self.monitor_group)])
         if not moveit:
@@ -88,13 +99,22 @@ class Fixture(SyntheticCameras):
     def accept_jaw(self, msg):
         self.applied = msg
 
+    def accept_localisation(self,msg):
+        self.localisation_preview=msg
+        pixels=np.frombuffer(msg.data,np.uint8).reshape(msg.height,msg.step)[:,:msg.width*3].reshape(msg.height,msg.width,3)
+        if not self.locked and self.tracking is not None and self.tracking.state==JawTracking.TRACKING:
+            if np.count_nonzero((pixels[:,:,1]>120)&(pixels[:,:,0]<100)&(pixels[:,:,2]<100))>10:
+                self.live_preview=msg
+
 
     def get_scene(self, _, response):
         response.scene.world.collision_objects = list(self.scene.values())
+        response.scene.object_colors = list(self.scene_colours.values())
         return response
 
 
     def apply_scene(self, request, response):
+        for colour in request.scene.object_colors:self.scene_colours[colour.id]=copy.deepcopy(colour)
         for obj in request.scene.world.collision_objects:
             if obj.operation == obj.REMOVE:
                 self.scene.pop(obj.id, None)
@@ -245,21 +265,42 @@ def main():
                 assert result.success and "Plan-only overview" in result.message and not node.stable,result
                 node.markers=all_markers
             node.scenario="clean"
+            if not args.moveit:
+                # Reproduce the lab's useful downward view at roughly -96 deg.
+                # Overview should retain that heading rather than force world +X.
+                heading=-np.deg2rad(96.)
+                downward=matrix([0.,0.,0.],[np.cos(heading/2),np.sin(heading/2),0.,0.])
+                node.tool[:3,:3]=downward[:3,:3]@node.optical[:3,:3].T
+                time.sleep(.6)  # Publish the artificial starting pose into TF before requesting overview.
+                overview_index=len(node.moves)
             acquired=wait(cycle.send_goal_async(RunCycle.Goal(execute=True)))
             assert acquired.accepted
             result=wait(acquired.get_result_async(),180).result
             assert result.success and result.treated_count==0,result
+            if not args.moveit:
+                p0=node.moves[overview_index].target_pose.pose
+                overview=matrix([p0.position.x,p0.position.y,p0.position.z],
+                                [p0.orientation.x,p0.orientation.y,p0.orientation.z,p0.orientation.w])@node.optical
+                assert np.allclose(overview[:3,:3],downward[:3,:3],atol=1e-6), "Overview changed the useful camera heading"
+                print("PASS: overview retains -96 degree camera heading without a world-axis wrist turn",flush=True)
             print("PASS: unknown jaw -> overview camera move -> four-marker acquisition -> inspection",flush=True)
             eventually(lambda:node.applied is not None and node.stable,seconds=15)
             p=node.applied.pose.position
             assert np.linalg.norm([p.x-.54,p.y-.01,p.z])<.003,f"Wrong localised jaw: {p}"
+            q=node.applied.pose.orientation
+            assert abs(q.z*np.sin(.025)+q.w*np.cos(.025))>.9999, f"Wrong jaw orientation: {q}"
         else:
             # The camera cannot visit overview; nominal tooth TFs still support planning.
             p=None
         scene_client = node.monitor.create_client(GetPlanningScene, "/get_planning_scene")
         assert scene_client.wait_for_service(timeout_sec=10)
-        request = GetPlanningScene.Request(); request.components.components = 16
-        objects = wait(scene_client.call_async(request)).scene.world.collision_objects
+        request = GetPlanningScene.Request()
+        request.components.components = PlanningSceneComponents.WORLD_OBJECT_GEOMETRY | PlanningSceneComponents.OBJECT_COLORS
+        scene = wait(scene_client.call_async(request)).scene
+        objects = scene.world.collision_objects
+        colours={entry.id:entry.color for entry in scene.object_colors}
+        assert colours['jaw_model'].a>.99 and colours['jaw_model'].r>.9
+        assert 0.<colours['rear_safety_plane'].a<.3 and 0.<colours['tabletop'].a<.5
         assert len(objects) == 5, [o.id for o in objects]
         jaw = next(o for o in objects if o.id == "jaw_model")
         if not args.execution_disabled:
@@ -267,6 +308,20 @@ def main():
         assert len(jaw.meshes[0].triangles) == 53152
         assert abs(jaw.mesh_poses[0].position.x) < 1e-9, "Jaw geometry root must carry absolute pose"
         print("PASS: wrist RGB-D -> grounded jaw scene MOVE -> tooth TF, five scene objects, v12 geometry", flush=True)
+
+        if not args.moveit:
+            # Reproduce the photographed mismatch without changing detector settings.
+            # Swapping front/rear cards reflects the ID layout; yaw alone cannot fix it.
+            photographed=[]
+            for marker_id,pose in all_markers:
+                wrong=pose.copy();wrong[1,3]*=-1
+                photographed.append((marker_id,wrong))
+            node.markers=photographed
+            eventually(lambda:node.tracking.state==JawTracking.INVALID and
+                       "reprojection" in node.tracking.detail and not node.stable)
+            node.markers=all_markers
+            eventually(lambda:node.stable)
+            print("PASS: independent upright 1/3-front fixture localises; photographed 0/2-front mismatch is rejected",flush=True)
 
         if args.rviz:
             deadline = time.monotonic()+20
@@ -282,9 +337,43 @@ def main():
                 time.sleep(.2)
             assert any(e.node_name == "rviz2_moveit" for e in endpoints), "RViz is not subscribed to the blemish MarkerArray topic"
             print("PASS: RViz subscribes to dental blemish markers", flush=True)
+            for topic in ('/dental/perception/localisation_overlay','/dental/perception/overlay'):
+                eventually(lambda:any(e.node_name=='rviz2_moveit' for e in node.get_subscriptions_info_by_topic(topic)),seconds=15)
+            print("PASS: RViz opens and subscribes to both annotated camera views",flush=True)
 
         manual = ActionClient(node.monitor, MoveToPose, "/dental/supervisor/move_to_pose")
         assert manual.wait_for_server(timeout_sec=15)
+        if args.moveit and not args.execution_disabled:
+            request=GetPlanningScene.Request();request.components.components=PlanningSceneComponents.ROBOT_STATE
+            state=wait(scene_client.call_async(request)).scene.robot_state
+            fk=node.monitor.create_client(GetPositionFK,'/compute_fk')
+            assert fk.wait_for_service(timeout_sec=5)
+            request=GetPositionFK.Request();request.header.frame_id='base_link'
+            request.fk_link_names=['tool0'];request.robot_state=state
+            pose=wait(fk.call_async(request)).pose_stamped[0]
+            reached=MoveToPose.Goal();reached.target_pose=pose;reached.execute=True
+            result=wait(wait(manual.send_goal_async(reached)).get_result_async(),60).result
+            assert result.success and result.executed and 'already reached' in result.message,result
+            print('PASS: already-reached execution succeeds without a controller trajectory',flush=True)
+            # Exercise real-only planning policy on mock hardware. These goals cannot execute.
+            parameters=node.monitor.create_client(SetParameters,'/motion/set_parameters')
+            assert parameters.wait_for_service(timeout_sec=5)
+            def setting(name,value):
+                response=wait(parameters.call_async(SetParameters.Request(parameters=[Parameter(name,value=value).to_parameter_msg()])))
+                assert response.results[0].successful,response
+            try:
+                setting('robot_mode','real')
+                result=wait(wait(cycle.send_goal_async(RunCycle.Goal(execute=False))).get_result_async(),90).result
+                assert result.success and result.treated_count==0,result
+                setting('max_real_joint_excursion_rad',.01)
+                result=wait(wait(cycle.send_goal_async(RunCycle.Goal(execute=False))).get_result_async(),90).result
+                assert not result.success and 'Excessive joint movement' in result.message,result
+                setting('max_real_joint_excursion_rad',0.)
+                result=wait(wait(cycle.send_goal_async(RunCycle.Goal(execute=False))).get_result_async(),90).result
+                assert result.success and result.treated_count==0,result
+                print('PASS: default real policy allows normal transit; optional narrow cap rejects; disabling restores planning',flush=True)
+            finally:
+                setting('robot_mode','fake');setting('max_real_joint_excursion_rad',0.)
         goal = MoveToPose.Goal()
         goal.target_pose.header.frame_id = "base_link"
         t = transform_message("base_link", "goal", node.tool, node.get_clock().now().to_msg()).transform
@@ -320,7 +409,11 @@ def main():
             node.scenario, node.near_visits, node.moves = scenario, 0, []
             goal = RunCycle.Goal(); goal.execute = True
             phases = []
-            handle = wait(cycle.send_goal_async(goal, feedback_callback=lambda m: phases.append(m.feedback.phase)))
+            phase_times=[]
+            def record_phase(message):
+                phases.append(message.feedback.phase)
+                phase_times.append((message.feedback.phase,time.monotonic()))
+            handle = wait(cycle.send_goal_async(goal, feedback_callback=record_phase))
             assert handle.accepted, "Cycle rejected"
             response = wait(handle.get_result_async(), 600)
             result = response.result
@@ -328,6 +421,10 @@ def main():
             expected = {"clean":0, "clears":1, "persistent":3}[scenario]
             assert result.treated_count == expected, result
             assert result.success == (scenario != "persistent"), result
+            settling=[t for phase,t in phase_times if phase=="SETTLING_FOR_INSPECTION"]
+            inspecting=[t for phase,t in phase_times if phase=="INSPECTING"]
+            assert len(settling)==len(inspecting)==expected+1,phase_times
+            assert all(end-start>.8 for start,end in zip(settling,inspecting)),phase_times
             if scenario == "persistent": assert "tooth_05" in result.message and "Unresolved" in result.message
             if not args.moveit:
                 assert node.near_visits == expected
@@ -336,10 +433,16 @@ def main():
 
         assert any(m.action == m.ADD and m.color.r == 1. and m.color.a == 1. for m in node.red), "Missing red blemish marker"
         assert node.localisation_preview is not None and node.inspection_preview is not None, "Missing camera diagnostics"
-        for preview in (node.localisation_preview, node.inspection_preview):
+        assert node.live_preview is not None,"Missing annotated live ArUco view"
+        for name,preview in (('localisation',node.localisation_preview),('inspection',node.inspection_preview)):
             pixels = np.frombuffer(preview.data, np.uint8).reshape(preview.height, preview.step)[:, :preview.width*3].reshape(preview.height, preview.width, 3)
-            assert np.count_nonzero((pixels[:,:,1] > 120) & (pixels[:,:,0] < 100) & (pixels[:,:,2] < 100)) > 10, "Missing green marker/crown outlines"
+            cv2.imwrite(str(logs/(name+'.png')),pixels)
+            if name=='inspection':
+                assert np.count_nonzero((pixels[:,:,1] > 120) & (pixels[:,:,0] < 100) & (pixels[:,:,2] < 100)) > 10, "Missing crown outlines"
         print("PASS: wrist ArUco and crown-region diagnostic images received", flush=True)
+        preview=node.live_preview
+        pixels=np.frombuffer(preview.data,np.uint8).reshape(preview.height,preview.step)[:,:preview.width*3].reshape(preview.height,preview.width,3)
+        cv2.imwrite(str(logs/'localisation_live.png'),pixels)
         selector = node.monitor.create_client(SelectTarget, "/dental/targets/select")
         request = SelectTarget.Request(); request.findings = copy.deepcopy(node.findings)
         selected = wait(selector.call_async(request))
@@ -408,7 +511,9 @@ def main():
             assert accepted.accepted
             eventually(lambda:"EXECUTING" in cancel_phases,seconds=60)
             time.sleep(.1)
-            cancellation=wait(accepted.cancel_goal_async())
+            cancel_client=node.monitor.create_client(CancelGoal,"/dental/motion/move_to_pose/_action/cancel_goal")
+            assert cancel_client.wait_for_service(timeout_sec=5)
+            cancellation=wait(cancel_client.call_async(CancelGoal.Request()))
             assert cancellation.goals_canceling
             stopped=wait(accepted.get_result_async(),15)
             assert stopped.status==GoalStatus.STATUS_CANCELED and not stopped.result.success,stopped

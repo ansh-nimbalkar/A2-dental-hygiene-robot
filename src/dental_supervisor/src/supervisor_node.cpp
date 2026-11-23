@@ -46,9 +46,10 @@ public:
     declare_parameter<bool>("brush_tip_calibrated", false);
     declare_parameter<bool>("marker_layout_verified", false);
     declare_parameter<bool>("workcell_calibrated", false);
-    declare_parameter<std::vector<double>>("overview_position_m", {.55,0.,.55});
+    declare_parameter<std::vector<double>>("overview_position_m", {.54,.08,.55});
     declare_parameter<double>("overview_settle_s",1.);
     declare_parameter<double>("inspection_height_m", .35);
+    declare_parameter<double>("inspection_settle_s", 1.);
     declare_parameter<double>("approach_distance_m", .06);
     declare_parameter<double>("noncontact_gap_m", .01);
     declare_parameter<int>("maximum_attempts", 3);
@@ -150,28 +151,38 @@ public:
         [this](const rclcpp_action::GoalUUID &,
                std::shared_ptr<const RunCycle::Goal> goal) {
           if (motion_stop_unconfirmed_) {
-            RCLCPP_ERROR(get_logger(), "Previous motion stop is unconfirmed; jaw scene remains locked");
+            RCLCPP_ERROR(get_logger(), "RunCycle rejected: previous motion stop is unconfirmed; verify the arm is stopped before restarting");
             return rclcpp_action::GoalResponse::REJECT;
           }
           if (goal->execute &&
-              !get_parameter("allow_execution_requests").as_bool())
+              !get_parameter("allow_execution_requests").as_bool()) {
+            RCLCPP_WARN(get_logger(), "RunCycle rejected: allow_execution_requests=false");
             return rclcpp_action::GoalResponse::REJECT;
+          }
           if (goal->execute &&
               get_parameter("robot_mode").as_string() == "real" &&
               (!get_parameter("brush_tip_calibrated").as_bool() ||
                !get_parameter("marker_layout_verified").as_bool() ||
                !get_parameter("workcell_calibrated").as_bool())) {
-            RCLCPP_ERROR(get_logger(), "Real autonomous approaches require "
-                                       "verified brush TCP, marker layout and calibrated real workcell");
+            RCLCPP_ERROR(get_logger(), "RunCycle rejected: real verification flags: brush_tip_calibrated=%d, marker_layout_verified=%d, workcell_calibrated=%d",
+                get_parameter("brush_tip_calibrated").as_bool(),
+                get_parameter("marker_layout_verified").as_bool(),
+                get_parameter("workcell_calibrated").as_bool());
             return rclcpp_action::GoalResponse::REJECT;
           }
-          if (!motion_client_->action_server_is_ready() ||
-              !inspect_client_->action_server_is_ready() ||
-              !select_client_->service_is_ready() ||
-              !jaw_lock_client_->service_is_ready())
+          const bool motion_ready=motion_client_->action_server_is_ready();
+          const bool inspection_ready=inspect_client_->action_server_is_ready();
+          const bool selection_ready=select_client_->service_is_ready();
+          const bool workcell_ready=jaw_lock_client_->service_is_ready();
+          if (!motion_ready || !inspection_ready || !selection_ready || !workcell_ready) {
+            RCLCPP_WARN(get_logger(), "RunCycle rejected: dependencies ready: motion=%d, inspection=%d, target_selection=%d, workcell_lock=%d",
+                motion_ready,inspection_ready,selection_ready,workcell_ready);
             return rclcpp_action::GoalResponse::REJECT;
-          if (busy_.exchange(true))
+          }
+          if (busy_.exchange(true)) {
+            RCLCPP_WARN(get_logger(), "RunCycle rejected: supervisor busy with another motion or cycle");
             return rclcpp_action::GoalResponse::REJECT;
+          }
           return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
         },
         [](const std::shared_ptr<RunCycleHandle>) {
@@ -334,7 +345,15 @@ private:
       lock_jaw(false);  // Overview is the explicit live-localisation stage of each cycle.
       cycle_phase(handle,"MOVING_TO_OVERVIEW",0);
       const auto position=get_parameter("overview_position_m").as_double_array();
-      const tf2::Transform overview(facing(tf2::Vector3(0,0,1),tf2::Vector3(1,0,0)),
+      // ArUco does not require a world-aligned image. Retain the current
+      // camera heading while looking down, avoiding a needless wrist turn.
+      const auto optical_frame=get_parameter("wrist_optical_frame").as_string();
+      const auto current_camera=tf_buffer_->lookupTransform(
+          "base_link",optical_frame,tf2::TimePointZero,tf2::durationFromSec(1));
+      tf2::Transform base_from_camera;tf2::fromMsg(current_camera.transform,base_from_camera);
+      auto heading=base_from_camera.getBasis().getColumn(0);
+      if(std::hypot(heading.x(),heading.y())<1e-3)heading=tf2::Vector3(1,0,0);
+      const tf2::Transform overview(facing(tf2::Vector3(0,0,1),heading),
                                     tf2::Vector3(position[0],position[1],position[2]));
       // Bootstrap uses the existing table/boundary scene, before the jaw can be observed.
       move(tool_pose(overview,link_transform(get_parameter("wrist_optical_frame").as_string())),
@@ -378,6 +397,13 @@ private:
       std::map<std::string, int> attempts;
       const int maximum = get_parameter("maximum_attempts").as_int();
       for (int round = 0; round < 31; ++round) {
+        const double settle=get_parameter("inspection_settle_s").as_double();
+        if(!std::isfinite(settle) || settle<0 || settle>5)
+          throw std::runtime_error("inspection_settle_s must be between 0 and 5 seconds");
+        if(execute && settle>0){
+          cycle_phase(handle,"SETTLING_FOR_INSPECTION",result->treated_count);
+          std::this_thread::sleep_for(std::chrono::duration<double>(settle));
+        }
         cycle_phase(handle, "INSPECTING", result->treated_count);
         auto findings = inspect(handle->get_goal()->region_id);
         if (!jaw_stable_)

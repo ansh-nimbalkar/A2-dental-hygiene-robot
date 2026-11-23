@@ -40,4 +40,11 @@ install(
   DESTINATION lib/${PROJECT_NAME}
 )
 
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(joint_motion_test test/joint_motion_test.cpp)
+  target_compile_features(joint_motion_test PUBLIC cxx_std_17)
+  target_include_directories(joint_motion_test PRIVATE src)
+endif()
+
 ament_package()

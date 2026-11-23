@@ -116,6 +116,10 @@ to move to a configurable table overview, acquire all four markers, then inspect
 and visit affected teeth; the launch stays open until Ctrl+C. `scenario:=clean` selects
 a jaw without ink; the default persistent mark remains unresolved after three visits.
 The regression runner under `scripts/tests` is separate from normal startup.
+The default overview camera optical centre is base_link [0.54,0.08,0.55] m;
+`overview_position_m` in the perception configuration can override it.
+RViz includes both annotated camera panels, dental TF axes, labelled red findings
+and a coloured workcell. The optional live depth cloud helps check physical alignment.
 
 Execution is disabled by default. `allow_fake_execution:=true` enables mock
 execution. The fake/real workflow entry points use domain 87; the full simulation
@@ -125,9 +129,15 @@ client terminals; `ros_domain_id` can select another unused domain.
 For the physical UR5e, use `real_workflow.launch.py` with the robot IP, matching
 robot calibration, measured mounting transform and a calibrated real workcell.
 `launch_cameras:=true` starts the wrist RealSense with registered depth and factory
-CameraInfo. The wrist camera supplies both jaw localisation and blemish inspection;
+CameraInfo, requesting synchronised 1280x720 RGB/depth at 15 fps (configurable
+through `color_profile`, `depth_profile` and `enable_camera_sync`).
+The wrist camera supplies both jaw localisation and blemish inspection;
 no overhead calibration is used.
-`allow_real_execution` defaults to false. See the
+`allow_real_execution` defaults to false. The optional extra joint-excursion cap
+defaults to disabled (`max_real_joint_excursion_rad:=0.0`). IK uses nearest
+in-bounds joint windings, and candidate plans are ranked by raw travel with extra
+weight on wrist movement. Physical limits, collisions and full-turn rejection
+remain enforced. A positive commissioning cap can still be selected. See the
 [workcell guide](docs/Important%20Markdowns/WORKCELL_CONFIGURATION.md) for the
 command, required inputs and verification limits. Real hardware is not started
 by the fake workflow. All maintained launch files are in `dental_bringup/launch`.

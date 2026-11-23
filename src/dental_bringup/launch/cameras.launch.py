@@ -13,11 +13,20 @@ def generate_launch_description():
     arguments = {
         "camera_namespace": "camera", "camera_name": "camera",
         "align_depth.enable": "true",
+        "rgb_camera.color_profile": LaunchConfiguration("color_profile"),
+        "depth_module.depth_profile": LaunchConfiguration("depth_profile"),
+        "enable_sync": LaunchConfiguration("enable_camera_sync"),
         "pointcloud.enable": LaunchConfiguration("publish_pointcloud"),
     }
     return LaunchDescription([
         DeclareLaunchArgument("ros_domain_id", default_value="87"),
         DeclareLaunchArgument("publish_pointcloud", default_value="false", choices=["true", "false"]),
+        DeclareLaunchArgument("color_profile", default_value="1280x720x15",
+                              description="RealSense RGB width x height x fps; use a profile supported by the device"),
+        DeclareLaunchArgument("depth_profile", default_value="1280x720x15",
+                              description="Native RealSense depth profile before colour alignment"),
+        DeclareLaunchArgument("enable_camera_sync", default_value="true", choices=["true", "false"],
+                              description="Synchronise RGB/depth framesets; choose matching stream frame rates"),
         SetEnvironmentVariable("ROS_DOMAIN_ID", LaunchConfiguration("ros_domain_id")),
         SetEnvironmentVariable("ROS_LOCALHOST_ONLY", "1"),
         GroupAction(actions=[

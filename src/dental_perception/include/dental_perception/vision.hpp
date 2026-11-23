@@ -63,6 +63,9 @@ struct Settings {
   int minimum_blob_pixels = 3;
   double black_threshold = 70;
 };
+// Shared, resolution-aware camera diagnostic banner; never modifies detector input.
+void draw_hud(cv::Mat &image, const std::string &title, const std::string &detail,
+              const cv::Scalar &accent);
 JawEstimate localise(const cv::Mat &bgr, const Camera &camera,
                      const std::vector<Marker> &layout, double marker_size_m,
                      int minimum_markers, double maximum_reprojection_px,

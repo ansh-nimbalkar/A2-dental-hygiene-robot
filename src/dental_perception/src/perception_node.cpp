@@ -55,6 +55,9 @@ public:
     marker_size_ = setting<double>("marker_size_m", .056);
     minimum_markers_ = setting<int64_t>("minimum_markers", 3);
     max_reprojection_ = setting<double>("maximum_reprojection_px", 3.0);
+    reprojection_reference_focal_ = setting<double>("reprojection_reference_focal_px",607.65);
+    if(!std::isfinite(reprojection_reference_focal_) || reprojection_reference_focal_<=1)
+      throw std::runtime_error("reprojection_reference_focal_px must be finite and greater than 1");
     jaw_yaw_offset_ = setting<double>("jaw_yaw_offset_rad", CV_PI);
     if (!setting<bool>("constrain_jaw_to_table", true))
       throw std::runtime_error("Wrist jaw localisation requires the configured table constraint");
@@ -65,11 +68,11 @@ public:
       throw std::runtime_error("Non-finite jaw yaw/table height");
     auto ids = setting<std::vector<int64_t>>("marker_ids", {0, 1, 2, 3});
     auto positions = setting<std::vector<double>>(
-        "marker_positions_m", {.0465, .06835, 0., .0465, -.06835, 0., -.0465,
-                               .06835, 0., -.0465, -.06835, 0.});
+        "marker_positions_m", {.0465, .06835, .003, .0465, -.06835, .003, -.0465,
+                               .06835, .003, -.0465, -.06835, .003});
     auto yaws =
         setting<std::vector<double>>("marker_yaws_rad",
-          {-.012952100586010928, -.005044113024550434, 1.572472235988287, 1.561596064473738});
+          {CV_PI, CV_PI, CV_PI, CV_PI});
     if (ids.size() != 4 || positions.size() != 12 || yaws.size() != 4 ||
         marker_size_ <= 0 || minimum_markers_ < 3 || minimum_markers_ > 4)
       throw std::runtime_error("Invalid jaw marker layout");
@@ -163,8 +166,8 @@ public:
           if (latest && fresh(latest->header)) {
             try {
               auto raw = cv_bridge::toCvShare(latest, "bgr8")->image.clone();
-              cv::putText(raw, "JAW UNSTABLE - PREVIOUS FINDINGS CLEARED", {8, 20},
-                          cv::FONT_HERSHEY_SIMPLEX, .45, cv::Scalar(0, 0, 255), 1);
+              dp::draw_hud(raw,"INSPECTION INVALIDATED","Jaw localisation changed; previous findings cleared.",
+                           cv::Scalar(70,110,255));
               overlay_pub_->publish(*cv_bridge::CvImage(latest->header, "bgr8", raw).toImageMsg());
             } catch (const std::exception &e) {
               RCLCPP_DEBUG(get_logger(), "Cannot refresh invalid inspection overlay: %s", e.what());
@@ -282,11 +285,13 @@ private:
     }
     if(jaw_locked_){
       // A cycle uses the accepted jaw pose. ArUco visibility is irrelevant until localisation resumes.
-      if(image && fresh(image->header)){
+      if(image){
         try{
           auto held=cv_bridge::toCvShare(image,"bgr8")->image.clone();
-          cv::putText(held,"CYCLE: USING SAVED JAW POSE",{8,20},
-                      cv::FONT_HERSHEY_SIMPLEX,.45,cv::Scalar(0,160,0),1);
+          const double age=(now().nanoseconds()-stamp(image->header))/1e9;
+          dp::draw_hud(held,fresh(image->header)?"JAW POSE HELD | CYCLE":"CAMERA STALE | POSE HELD",
+              cv::format("ArUco paused | frame age %.2f s\nFresh RGB-D is required for each inspection.",age),
+              fresh(image->header)?cv::Scalar(245,190,80):cv::Scalar(30,185,255));
           localisation_overlay_pub_->publish(*cv_bridge::CvImage(image->header,"bgr8",held).toImageMsg());
         }catch(const std::exception &e){RCLCPP_DEBUG(get_logger(),"Cycle overlay: %s",e.what());}
       }
@@ -316,18 +321,22 @@ private:
           frame.depth->width!=image->width || frame.depth->height!=image->height)
         throw std::runtime_error("Localisation requires depth registered to the colour optical frame");
       const auto model=camera(frame.info,image->width,image->height);
+      // The configured pixel tolerance refers to the original D435 intrinsics.
+      // Preserve that angular error bound when stream resolution/FOV changes.
+      const double reprojection_limit=max_reprojection_*
+          std::min(model.k(0,0),model.k(1,1))/reprojection_reference_focal_;
       const auto base_from_camera=transform(base_,image->header.frame_id,image->header.stamp);
       const auto depth=metric_depth(frame.depth);
       dp::JawEstimate estimate;
       try {
         estimate=dp::localise(cv_bridge::toCvShare(image,"bgr8")->image,model,layout_,
-          marker_size_,minimum_markers_,max_reprojection_,&overlay,jaw_yaw_offset_,
+          marker_size_,minimum_markers_,reprojection_limit,&overlay,jaw_yaw_offset_,
           &base_from_camera,table_height_,&depth,jaw_depth_tolerance_);
       } catch (const dp::MarkersNotVisible &e) {
         // Partial visibility is not permission to ignore a visible jaw displacement.
         if (e.visible>0 && accepted.header.frame_id==base_) {
           const auto partial=dp::localise(cv_bridge::toCvShare(image,"bgr8")->image,model,layout_,
-              marker_size_,1,max_reprojection_,&overlay,jaw_yaw_offset_,
+              marker_size_,1,reprojection_limit,&overlay,jaw_yaw_offset_,
               &base_from_camera,table_height_,&depth,jaw_depth_tolerance_);
           const auto measured=base_from_camera*partial.camera_from_jaw;
           tf2::Transform previous;tf2::fromMsg(accepted.pose,previous);
@@ -343,8 +352,9 @@ private:
         }
         status.state=status.OCCLUDED;status.marker_count=e.visible;status.detail=e.what();
         tracking_pub_->publish(status);
-        cv::putText(overlay,"MARKERS OUT OF VIEW - NOT A NEW JAW MEASUREMENT",{8,22},
-                    cv::FONT_HERSHEY_SIMPLEX,.43,cv::Scalar(0,130,220),1);
+        dp::draw_hud(overlay,"ARUCO | ACQUIRING",
+            std::to_string(e.visible)+"/4 markers visible | 4 required to start cycle.\nKeep jaw and camera still.",
+            cv::Scalar(30,185,255));
         localisation_overlay_pub_->publish(*cv_bridge::CvImage(image->header,"bgr8",overlay).toImageMsg());
         return;
       }
@@ -377,21 +387,18 @@ private:
         const auto displayed=base_from_camera.inverse()*accepted_base;
         cv::Vec3d rv;cv::Rodrigues(displayed.rotation,rv);
         cv::drawFrameAxes(overlay,model.k,model.distortion,rv,displayed.translation,.03);
-        cv::putText(overlay,"SCENE STABLE - WRIST RGB-D",{10,46},
-                    cv::FONT_HERSHEY_SIMPLEX,.5,cv::Scalar(0,160,0),1);
-      } else {
-        cv::putText(overlay,"REACQUIRING - KEEP JAW STILL",{10,46},
-                    cv::FONT_HERSHEY_SIMPLEX,.5,cv::Scalar(0,130,220),1);
+
       }
-      cv::putText(overlay,"Depth-supported markers: "+std::to_string(estimate.depth_support_markers),
-                  {10,70},cv::FONT_HERSHEY_SIMPLEX,.5,cv::Scalar(0,160,0),1);
+      const bool settled=scene_stable_ && accepted.header.frame_id==base_ && delta<.003 && angle<.02;
+      dp::draw_hud(overlay,settled?"JAW LOCALISATION | STABLE":"JAW LOCALISATION | SETTLING",
+          cv::format("Markers %d/4 | depth %d/%d | RMS %.2f/%.2f px\nbase_link: X %.3f Y %.3f Z %.3f m",
+              estimate.markers,estimate.depth_support_markers,estimate.markers,estimate.reprojection_px,reprojection_limit,
+              p.position.x,p.position.y,p.position.z),
+          settled?cv::Scalar(90,220,130):cv::Scalar(30,185,255));
     } catch (const std::exception &error) {
       status.state=status.INVALID;status.detail=error.what();tracking_pub_->publish(status);
       if (!overlay.empty()) {
-        cv::putText(overlay,"WRIST LOCALISATION INVALID",{10,22},cv::FONT_HERSHEY_SIMPLEX,
-                    .6,cv::Scalar(0,0,255),2);
-        cv::putText(overlay,std::string(error.what()).substr(0,100),{10,46},
-                    cv::FONT_HERSHEY_SIMPLEX,.45,cv::Scalar(0,0,255),1);
+        dp::draw_hud(overlay,"LOCALISATION | NOT VALID",error.what(),cv::Scalar(70,110,255));
       }
       RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),5000,"Wrist jaw localisation: %s",error.what());
     }
@@ -438,7 +445,8 @@ private:
           if (stamp((*it)->header) < not_before || !fresh((*it)->header))
             continue;
           for (auto dt = depth_.rbegin(); dt != depth_.rend(); ++dt) {
-            if (std::abs(stamp((*dt)->header) - stamp((*it)->header)) <=
+            if (stamp((*dt)->header) >= not_before &&
+                std::abs(stamp((*dt)->header) - stamp((*it)->header)) <=
                     50000000 &&
                 fresh((*dt)->header)) {
               rgb = *it;
@@ -522,7 +530,16 @@ private:
         marker.color.r = 1;
         marker.color.a = 1;
         markers.markers.push_back(marker);
+        auto label=marker;label.ns="dental_blemish_labels";label.type=label.TEXT_VIEW_FACING;
+        label.pose.position.z+=.012;label.scale.x=label.scale.y=0.;label.scale.z=.008;
+        label.color.g=.3;label.color.b=.3;
+        label.text=finding.tooth_id+cv::format(" %.0f%%",finding.confidence*100.);
+        markers.markers.push_back(label);
       }
+      dp::draw_hud(measured.overlay,id?"INSPECTION | STAIN FOUND":"INSPECTION | CLEAN",
+          cv::format("Teeth %zu | stains %u | depth tol %.1f mm\nLast inspection | processing lag %.2f s",
+              teeth.size(),id,settings_.depth_tolerance_m*1000.,(now().nanoseconds()-stamp(rgb->header))/1e9),
+          id?cv::Scalar(40,175,255):cv::Scalar(90,220,130));
       if (handle->is_canceling())
         throw std::runtime_error("Inspection cancelled");
       result->success = true;
@@ -540,9 +557,16 @@ private:
       handle->succeed(result);
     } catch (const std::exception &e) {
       clear_markers();
+      if(diagnostic_overlay.empty()){
+        Image::ConstSharedPtr last;
+        {std::lock_guard<std::mutex> lock(mutex_);if(!rgb_.empty())last=rgb_.back();}
+        if(last){
+          try{diagnostic_overlay=cv_bridge::toCvShare(last,"bgr8")->image.clone();diagnostic_header=last->header;}
+          catch(const std::exception &error){RCLCPP_DEBUG(get_logger(),"Inspection error image: %s",error.what());}
+        }
+      }
       if (!diagnostic_overlay.empty()) {
-        cv::putText(diagnostic_overlay, "INSPECTION FAILED - see node/action depth diagnostics",
-                    {8, 20}, cv::FONT_HERSHEY_SIMPLEX, .45, cv::Scalar(0, 0, 255), 1);
+        dp::draw_hud(diagnostic_overlay,"INSPECTION | FAILED",e.what(),cv::Scalar(70,110,255));
         overlay_pub_->publish(*cv_bridge::CvImage(diagnostic_header, "bgr8", diagnostic_overlay).toImageMsg());
       }
       result->success = false;
@@ -561,7 +585,7 @@ private:
   std::vector<std::string> tooth_ids_;
   std::vector<dp::Marker> layout_;
   bool layout_verified_, allow_assumed_layout_;
-  double marker_size_, max_reprojection_, jaw_yaw_offset_, table_height_, jaw_depth_tolerance_;
+  double marker_size_, max_reprojection_, reprojection_reference_focal_, jaw_yaw_offset_, table_height_, jaw_depth_tolerance_;
   std::atomic<bool> scene_stable_{false};
   std::atomic<bool> jaw_locked_{false};
   std::mutex findings_mutex_;

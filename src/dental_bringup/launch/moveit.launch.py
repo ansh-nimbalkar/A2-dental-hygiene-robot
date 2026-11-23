@@ -95,11 +95,51 @@ def _setup(context):
     # Extend the installed upstream view without maintaining a duplicate RViz file.
     with (share / "rviz/view_robot.rviz").open() as stream:
         view = yaml.safe_load(stream)
-    view["Visualization Manager"]["Displays"].append({
+    manager = view["Visualization Manager"]
+    manager["Global Options"].update({"Fixed Frame": "base_link", "Background Color": "28; 33; 43"})
+    manager["Views"]["Current"].update({
+        "Distance": 1.45, "Pitch": 0.65, "Yaw": 1.1,
+        "Focal Point": {"X": 0.43, "Y": 0.0, "Z": 0.15},
+    })
+    for display in manager["Displays"]:
+        if display.get("Class") == "rviz_default_plugins/Grid":
+            display.update({"Cell Size": 0.1, "Plane Cell Count": 16, "Alpha": 0.22,
+                            "Line Style": {"Value": "Lines", "Line Width": 0.001}})
+        if display.get("Class") == "moveit_rviz_plugin/MotionPlanning":
+            display["Scene Geometry"]["Scene Alpha"] = 1.0
+    # Discard the upstream desktop's saved dock state; size for a normal laptop.
+    view["Window Geometry"] = {"Width": 1500, "Height": 900, "X": 20, "Y": 30,
+                               "Hide Left Dock": False, "Hide Right Dock": False}
+    manager["Displays"].append({
         "Class": "rviz_default_plugins/MarkerArray", "Name": "Dental blemishes",
         "Enabled": True, "Value": True,
         "Topic": {"Value": "/dental/perception/blemishes", "Depth": 1,
                          "Reliability Policy": "Reliable", "Durability Policy": "Transient Local"},
+    })
+    for name, topic in (("Jaw localisation - ArUco", "/dental/perception/localisation_overlay"),
+                        ("Tooth inspection - blemishes", "/dental/perception/overlay")):
+        manager["Displays"].append({
+            "Class": "rviz_default_plugins/Image", "Name": name,
+            "Enabled": True, "Value": True, "Transport Hint": "raw",
+            "Normalize Range": True, "Min Value": 0.0, "Max Value": 1.0,
+            "Topic": {"Value": topic, "Depth": 1, "History Policy": "Keep Last",
+                      "Reliability Policy": "Reliable", "Durability Policy": "Volatile"},
+        })
+    frames = ["base_link", "tool0", "dental_model", "dental_brush_tip", "camera_color_optical_frame"]
+    frames += [f"tooth_{i:02d}" for i in range(1, 11)]
+    manager["Displays"].append({
+        "Class": "rviz_default_plugins/TF", "Name": "Dental coordinate frames",
+        "Enabled": True, "Value": True, "Show Axes": True,
+        "Show Arrows": False, "Show Names": False, "Marker Scale": 0.04,
+        "Frames": {"All Enabled": False, **{frame: {"Value": True} for frame in frames}},
+    })
+    manager["Displays"].append({
+        "Class": "rviz_default_plugins/PointCloud2", "Name": "Live wrist depth - toggle to verify alignment",
+        "Enabled": False, "Value": False, "Style": "Points", "Size (Pixels)": 2,
+        "Alpha": 0.6, "Decay Time": 0.0, "Color Transformer": "RGB8",
+        "Position Transformer": "XYZ",
+        "Topic": {"Value": "/camera/camera/depth/color/points", "Depth": 1,
+                  "Reliability Policy": "Best Effort", "Durability Policy": "Volatile"},
     })
     temporary_view = tempfile.TemporaryDirectory(prefix="dental_rviz_")
     view_path = Path(temporary_view.name) / "workflow.rviz"
@@ -151,6 +191,7 @@ def _setup(context):
                 "robot_mode": mode, "planning_group": "ur_manipulator", "target_link": "tool0",
                 "allow_fake_execution": allow_execution if fake else False,
                 "allow_real_execution": False if fake else allow_execution,
+                "max_real_joint_excursion_rad": ParameterValue(LaunchConfiguration("max_real_joint_excursion_rad"), value_type=float),
             }],
         ),
     ]
@@ -161,6 +202,8 @@ def generate_launch_description():
         DeclareLaunchArgument("robot_description_file", description="Expanded UR5e and dental assembly URDF"),
         DeclareLaunchArgument("robot_mode", choices=["fake", "real"]),
         DeclareLaunchArgument("allow_execution", default_value="false", choices=["true", "false"]),
+        DeclareLaunchArgument("max_real_joint_excursion_rad", default_value="0.0",
+                              description="Optional raw joint excursion cap, in [0, pi] radians; 0 disables it"),
         DeclareLaunchArgument("launch_rviz", default_value="true", choices=["true", "false"]),
         OpaqueFunction(function=_setup),
     ])

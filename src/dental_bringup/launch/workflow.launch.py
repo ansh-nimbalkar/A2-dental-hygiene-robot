@@ -149,6 +149,7 @@ def _setup(context):
             launch_arguments={
                 "robot_description_file": str(model_path), "robot_mode": mode,
                 "allow_execution": allow_execution, "launch_rviz": LaunchConfiguration("launch_rviz"),
+                "max_real_joint_excursion_rad": LaunchConfiguration("max_real_joint_excursion_rad"),
             }.items(),
         )]),
         Node(
@@ -182,6 +183,8 @@ def generate_launch_description():
         DeclareLaunchArgument("workcell_config", default_value=""),
         DeclareLaunchArgument("allow_fake_execution", default_value="false", choices=["true", "false"]),
         DeclareLaunchArgument("allow_real_execution", default_value="false", choices=["true", "false"]),
+        DeclareLaunchArgument("max_real_joint_excursion_rad", default_value="0.0",
+                              description="Optional per-joint commissioning cap in radians; 0 disables it"),
         DeclareLaunchArgument("allow_provisional_workcell", default_value="false", choices=["true", "false"],
                               description="Commissioning opt-in: use uncalibrated simulation geometry on the real arm"),
         DeclareLaunchArgument("launch_rviz", default_value="true", choices=["true", "false"]),

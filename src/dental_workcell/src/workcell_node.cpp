@@ -24,6 +24,7 @@
 #include "dental_interfaces/msg/jaw_tracking.hpp"
 #include "std_srvs/srv/set_bool.hpp"
 #include "moveit_msgs/msg/collision_object.hpp"
+#include "moveit_msgs/msg/object_color.hpp"
 #include "moveit_msgs/srv/apply_planning_scene.hpp"
 #include "moveit_msgs/srv/get_planning_scene.hpp"
 #include "rclcpp/rclcpp.hpp"
@@ -221,6 +222,20 @@ class WorkcellNode : public rclcpp::Node {
       request->scene.is_diff = true;
       request->scene.robot_state.is_diff = true;
       request->scene.world.collision_objects = changes;
+      // Visual colours do not change the geometry used for collision checking.
+      for(const auto &id:enabled_ids){
+        moveit_msgs::msg::ObjectColor colour;colour.id=id;
+        if(id=="jaw_model"){
+          colour.color.r=.94;colour.color.g=.94;colour.color.b=.97;colour.color.a=1.;
+        }else if(id=="tabletop"){
+          colour.color.r=.55;colour.color.g=.42;colour.color.b=.28;colour.color.a=.4;
+        }else if(id=="rear_safety_plane" || id=="right_safety_plane" || id=="ceiling"){
+          colour.color.r=.22;colour.color.g=.55;colour.color.b=.85;colour.color.a=.18;
+        }else{
+          colour.color.r=.45;colour.color.g=.58;colour.color.b=.68;colour.color.a=1.;
+        }
+        request->scene.object_colors.push_back(colour);
+      }
       RCLCPP_INFO(get_logger(), "Applying %zu workcell object change(s)", changes.size());
       if (!request_scene<ApplyScene>(apply_scene, request, "ApplyPlanningScene")->success) {
         throw std::runtime_error("MoveIt rejected the workcell collision objects");

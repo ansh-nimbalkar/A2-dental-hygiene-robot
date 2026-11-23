@@ -57,7 +57,7 @@ source scripts/source_ros.sh
 export ROS_DOMAIN_ID=87 ROS_LOCALHOST_ONLY=1
 ```
 
-Add a TF display in RViz to show tooth axes/names. Keep fixed frame `world`,
+RViz includes selected dental TF axes and both perception Image panels. Its fixed frame is `base_link`,
 planning-scene topic `/monitored_planning_scene`, and Scene Geometry enabled.
 Wait for `Workcell synchronised: 5 enabled, 1 disabled, frame=base_link`.
 A frame-navigation check places **tool0** 500 mm above a crown, pointing +Z
@@ -105,7 +105,7 @@ For operator-supervised commissioning with the explicitly accepted provisional
 placements, `allow_provisional_workcell:=true` permits `workcell.sim.yaml` on the
 real arm. Its `profile: simulation` and `calibrated: false` remain unchanged, and
 the loader logs the uncalibrated state. Real hardware/controller checks, execution
-permissions and the 0.35 rad excursion guard remain active. This opt-in supports
+permissions and any explicitly configured commissioning cap remain active. This opt-in supports
 small clear-space motion tests; it does not establish physical tooth/contact
 coordinates or accurate fixture collision geometry.
 
@@ -163,6 +163,11 @@ and this CAD frame. The confirmed physical front pair is IDs 1/3, so the current
 default perception configuration records a pi offset; the nominal front pair is 0/2.
 See [the top-view layout diagram](../marker_jaw_layout.svg). The corrected jaw
 root drives both mesh placement and tooth TFs; camera extrinsics stay unchanged.
+With the closed arch facing up in that top view, IDs 1/3 are top-left/top-right
+and IDs 0/2 are bottom-left/bottom-right. All printed ID tabs face the closed
+arch; marker yaws are all pi in the nominal layout frame (upright in CAD).
+The encoded faces are 3 mm above the tabletop on black mounting disks, so their
+layout Z coordinates are 0.003 m. The jaw CAD bottom remains on the table itself.
 The wrist optical pose is transformed at the RGB image timestamp. Registered
 marker depth independently checks the configured table surface.
 
@@ -236,19 +241,23 @@ an assembled collision model; no preview launch/RViz files are maintained.
 ## Planning and execution behaviour
 
 Both modes use RRTConnect and a collision-free IK joint goal seeded from the
-same current-state snapshot used for planning. The IK search first prefers
-endpoints within 1.75 rad of every starting joint, then searches full joint
-limits only if no nearby solution is found. Three nearby seeds handle the fake
-startup singularity; candidates are ranked by squared raw joint change.
-Equivalent revolute-joint goals are expressed near current angles within actual
-joint limits before planning. Returned trajectories and guards are never
-wrapped. This improves endpoint locality without guaranteeing shortest paths
-or straight TCP motion. The old pose-goal comparison mode has been removed.
+same current-state snapshot used for planning. The IK search samples
+nearby and alternative elbow/wrist seeds, without an extra
+angular search box. Each revolute goal uses its nearest equivalent winding
+within the physical model bounds. IK candidates are scored by raw joint travel
+with twice the weight on wrist travel. Three OMPL plans for the selected endpoint
+are compared using complete raw trajectory travel, and RViz shows the selected
+plan. This does not guarantee a globally shortest path or straight TCP motion.
+Returned trajectories and their guards are never wrapped.
 
 Execution preflight checks permission, active hardware plugin, active expected
 controller and all five required scene object IDs in both modes, using bounded
 service waits. Fake planning uses 10% velocity/acceleration scaling; real mode
-uses 5% and retains the 0.35 rad (~20 degree) raw per-joint excursion guard.
+uses 5%. The optional `max_real_joint_excursion_rad` commissioning cap defaults
+to 0 (disabled); a positive value in (0,pi] enables it. Physical joint bounds,
+collision checks and rejection of raw full-turn trajectories remain active.
+Already-reached single-point plans are accepted only when they match the robot
+start state; execution then completes without dispatching a controller trajectory.
 That guard applies to supervisor/motion requests, including plan-only requests;
 RViz goals go directly to MoveIt and do not pass through the dental supervisor's
 guard. Cartesian planning remains a separate mode with collision checking,

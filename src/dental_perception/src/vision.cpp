@@ -7,6 +7,7 @@
 #include <opencv2/calib3d.hpp>
 #include <opencv2/imgproc.hpp>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 
 namespace dental_perception {
@@ -35,6 +36,37 @@ cv::Vec3d ray(const cv::Point2d &pixel, const Camera &camera) {
   return {undistorted[0].x, undistorted[0].y, 1};
 }
 } // namespace
+void draw_hud(cv::Mat &image,const std::string &title,const std::string &detail,
+              const cv::Scalar &accent) {
+  if(image.empty())return;
+  const double font=std::clamp(image.cols/1600.,.38,.65);
+  const int line_height=std::max(15,cvRound(25*font)),pad=8;
+  std::vector<std::string> lines;
+  std::istringstream paragraphs(detail);std::string paragraph;
+  while(std::getline(paragraphs,paragraph) && lines.size()<3){
+    std::istringstream words(paragraph);std::string word,line;
+    while(words>>word){
+      const auto candidate=line.empty()?word:line+" "+word;
+      if(!line.empty() && cv::getTextSize(candidate,cv::FONT_HERSHEY_SIMPLEX,font,1,nullptr).width>image.cols-2*pad-6){
+        lines.push_back(line);line=word;
+        if(lines.size()>=3)break;
+      }else line=candidate;
+    }
+    if(!line.empty() && lines.size()<3)lines.push_back(line);
+  }
+  const int height=std::min(image.rows,2*pad+line_height*(1+static_cast<int>(lines.size())));
+  auto panel=image(cv::Rect(0,0,image.cols,height));
+  cv::Mat shade(panel.size(),panel.type(),cv::Scalar(24,29,38));
+  cv::addWeighted(panel,.15,shade,.85,0,panel);
+  cv::rectangle(image,{0,0},{4,height-1},accent,cv::FILLED);
+  cv::putText(image,title,{pad,pad+line_height-3},cv::FONT_HERSHEY_SIMPLEX,font,
+              accent,1,cv::LINE_AA);
+  int y=pad+2*line_height-3;
+  for(const auto &line:lines){
+    cv::putText(image,line,{pad,y},cv::FONT_HERSHEY_SIMPLEX,font,cv::Scalar(235,240,247),1,cv::LINE_AA);
+    y+=line_height;
+  }
+}
 void Camera::validate() const {
   if (width <= 0 || height <= 0 || !cv::checkRange(cv::Mat(k)) ||
       k(0, 0) <= 1 || k(1, 1) <= 1 || k(0, 2) < 0 || k(0, 2) >= width ||
@@ -200,9 +232,6 @@ JawEstimate localise(const cv::Mat &bgr, const Camera &camera,
     cv::Rodrigues(jaw.rotation, jaw_rvec);
     if (!base_from_camera)
       cv::drawFrameAxes(*overlay, camera.k, camera.distortion, jaw_rvec, tvec, .03);
-    cv::putText(*overlay, "Jaw: " + std::to_string(seen.size()) + " markers, RMS " +
-                cv::format("%.2f px", rms), {10, 22}, cv::FONT_HERSHEY_SIMPLEX,
-                .5, cv::Scalar(0, 160, 0), 1);
   }
   return {jaw, rms, static_cast<int>(seen.size()), depth_support};
 }
@@ -270,7 +299,7 @@ Inspection inspect(const cv::Mat &bgr, const cv::Mat &depth,
     const auto bounds = cv::boundingRect(crown_polygons[i]);
     const auto &id = teeth[i].id;
     cv::putText(result.overlay, id.substr(id.size() > 2 ? id.size()-2 : 0),
-                {bounds.x, bounds.y-2}, cv::FONT_HERSHEY_SIMPLEX, .3,
+                {bounds.x, bounds.y-2}, cv::FONT_HERSHEY_SIMPLEX, std::clamp(bgr.cols/2000.,.3,.55),
                 cv::Scalar(0, 190, 0), 1);
   }
   if (diagnostic_overlay)
@@ -359,6 +388,16 @@ Inspection inspect(const cv::Mat &bgr, const cv::Mat &depth,
                      .0, .99);
       result.findings.push_back({tooth.id, pixel, point, n, confidence});
       cv::circle(result.overlay, pixel, 5, cv::Scalar(0, 0, 255), 2);
+      cv::drawMarker(result.overlay,pixel,cv::Scalar(0,0,255),cv::MARKER_CROSS,9,1);
+      const auto label=tooth.id+cv::format(" %.0f%%",confidence*100);
+      const double label_font=std::clamp(bgr.cols/1600.,.35,.65);
+      const int label_width=cv::getTextSize(label,cv::FONT_HERSHEY_SIMPLEX,label_font,1,nullptr).width;
+      const cv::Point label_at(std::clamp(cvRound(pixel.x)+8,2,std::max(2,bgr.cols-label_width-4)),
+                                std::clamp(cvRound(pixel.y)-8,14,bgr.rows-4));
+      cv::putText(result.overlay,label,label_at,cv::FONT_HERSHEY_SIMPLEX,label_font,
+                  cv::Scalar(20,20,20),3,cv::LINE_AA);
+      cv::putText(result.overlay,label,label_at,cv::FONT_HERSHEY_SIMPLEX,label_font,
+                  cv::Scalar(90,100,255),1,cv::LINE_AA);
     }
   }
   return result;

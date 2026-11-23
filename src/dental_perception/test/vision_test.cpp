@@ -113,6 +113,14 @@ TEST(Localisation, RotatedMarkersRecoverPoseAndWrongLayoutFails) {
   EXPECT_LT(cv::norm(reversed.camera_from_jaw.translation-estimate.camera_from_jaw.translation), 1e-8);
   EXPECT_LT(cv::norm(cv::Mat(reversed.camera_from_jaw.rotation-estimate.camera_from_jaw.rotation*half_turn)), 1e-8);
   EXPECT_NEAR(reversed.reprojection_px, estimate.reprojection_px, 1e-8);
+  // Increasing image sampling with matching intrinsics must preserve pose and
+  // the same angular reprojection gate (twice as many pixels at twice the focal length).
+  cv::Mat larger;cv::resize(image,larger,cv::Size(),2.,2.,cv::INTER_LINEAR);
+  auto larger_camera=camera;larger_camera.width*=2;larger_camera.height*=2;
+  larger_camera.k(0,0)*=2;larger_camera.k(1,1)*=2;
+  larger_camera.k(0,2)*=2;larger_camera.k(1,2)*=2;
+  auto larger_pose=dp::localise(larger,larger_camera,layout,.056,3,6.);
+  EXPECT_LT(cv::norm(larger_pose.camera_from_jaw.translation-truth.translation),.003);
   dp::Transform base_from_jaw;
   base_from_jaw.translation={.54,-.01,0};
   const auto base_from_camera=base_from_jaw*truth.inverse();
@@ -137,6 +145,7 @@ TEST(Localisation, RotatedMarkersRecoverPoseAndWrongLayoutFails) {
   EXPECT_THROW(dp::localise(image,camera,layout,.056,3,3,nullptr,0.,
       &wrong_camera,0.,&registered_depth,.01),std::runtime_error);
   layout[0].jaw_from_marker.translation[0] += .02;
+  EXPECT_THROW(dp::localise(larger,larger_camera,layout,.056,3,6.),std::runtime_error);
   EXPECT_THROW(dp::localise(image,camera,layout,.056,3,3,nullptr,0.,&base_from_camera,0.),std::runtime_error);
   EXPECT_THROW(dp::localise(image, camera, layout, .056, 3, 3, &overlay), std::runtime_error);
   EXPECT_GT(cv::norm(overlay, image, cv::NORM_L1), 0); // Decoded IDs remain visible on a bad layout.
