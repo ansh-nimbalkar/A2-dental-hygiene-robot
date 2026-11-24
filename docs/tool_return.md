@@ -13,10 +13,15 @@ or servo fault stops the sequence; it does not start another movement.
 - Rim Z=100 mm, inner radius=27.5 mm. The tool's wide flange underside is CAD
   Z=−87 mm. The confirmed seated assembly origin is therefore `[9.85, 0, 187]` mm
   relative to the rack, with parallel CAD axes. The virtual bristle tip is 6 mm
-  above the tabletop. Approach/withdrawal is 100 mm vertically at ≤3 mm/s.
+  above the tabletop at the flange-on-rim datum. Release now occurs **3 mm
+  above that datum** (assembly origin Z=190 mm), supported by the rack gripper;
+  the held bristle tip is 9 mm above the table. The 100 mm approach remains,
+  with a configurable 20 mm/s Cartesian speed cap instead of 3 mm/s.
 - `src/dental_description/config/rack.yaml` records these CAD measurements and
   the five detector landmarks. The current insertion corridor uses this exact R11
   geometry; another rack/seat requires updating and retesting the motion guard.
+  `insertion_speed_mps`, `release_clearance_m` and `approach_distance_m` are
+  consumed by both bringup and motion, so the manager and guard agree.
 - Only `tool.stl` and the bristles detach. The housing, servo, coupler and key stay
   on the arm. The opt-in URDF keeps the calibrated mounting and TCP reference
   links, while MoveIt's attached/world collision objects carry the removable
@@ -26,12 +31,23 @@ or servo fault stops the sequence; it does not start another movement.
 - `/dental/tools/attachment_state` is `attached`, `detached` or `unknown`.
   Startup follows the specified workflow assumption: the operator has already
   attached and secured the tool. There is no latch/occupancy sensor.
-- Existing `ChangeTool` serial protocol is unchanged. The repository firmware
-  specifies `brush`→80° and `released`→0°. Success requires the exact matching
-  `OK <angle>` reply after servo settling; this is not physical release sensing.
+- The updated controller uses `S <channel> <angle>` and requires the exact
+  `OK <channel> <angle>` reply. Channel 0 uses logical LOCK=55°, UNLOCK=0°;
+  firmware owns `KEY_REVERSED`, so ROS does not reverse the angles again.
+  Channel 1 uses OPEN=0°, HOLD=100°, CLAMP=102°. Flash the matching updated
+  firmware before real tests; the previous one-channel protocol is incompatible.
+  `ChangeTool` now accepts `none` for return/empty and `brush` for selecting it.
+  The integrated launch loads `tool_control.yaml`, starts with `initial_tool=brush`,
+  and sets `use_motion=false`: all arm motion remains owned by the existing
+  supervisor/rack manager. ACKs still are not physical release sensing.
   **Opening USB can reset this controller to unlocked.** Integrated startup
-  defers opening the port until the tool is seated in the rack. Do not separately
+  defers opening the port; initialise it with the tool supported as below before
+  the first cycle. Do not separately
   start another tool-control node or open its serial monitor while carrying a tool.
+- The gripper opens before insertion, clamps before key unlock and stays clamped
+  throughout withdrawal. The manager calls rack HOLD only after the empty arm
+  clears. `use_rack_gripper:=false` retains the prior single-servo setup, with
+  the detached tool model seated on the rim rather than supported 3 mm above it.
 - Rack poses update live when seen, grounded to the configured tabletop. Before
   insertion the manager requires fresh stable observations, then holds the rack
   pose until withdrawal completes. Losing sight during this held pass is expected.
@@ -67,7 +83,8 @@ ros2 run tf2_ros tf2_echo tool_rack dental_tool_tip
 ```
 
 Expect three treatment attempts, `VERIFYING_RACK`, `MOVING_ABOVE_RACK`,
-`INSERTING_TOOL`, `RELEASING_TOOL`, `WITHDRAWING_EMPTY`, `RETURNING_TO_OVERVIEW`.
+`INSERTING_TOOL`, `RELEASING_TOOL`, `WITHDRAWING_EMPTY`, `HOLDING_STORED_TOOL`,
+`RETURNING_TO_OVERVIEW`.
 The persistent synthetic stain cannot be removed: the final result remains
 unresolved/ABORTED **with the tool deposited**, rather than claiming cleaning
 success. Use `scenario:=clean` for a successful no-stain cycle and tool deposit.
@@ -175,6 +192,19 @@ ros2 launch dental_bringup real_workflow.launch.py \
 Change `tool_serial_port` to the actual controller's port. Start External Control
 on the pendant as in the established workflow. This example uses non-contact
 brushing rehearsal; real-contact force calibration/permission is unchanged.
+
+Before the first moving cycle, keep the tool physically supported while opening
+the controller and locking it. This avoids a USB-reset unlock dropping a carried
+tool. These services command servos only; they do not move the arm:
+
+```bash
+ros2 service call /dental/tools/lock std_srvs/srv/SetBool '{data: true}'
+ros2 service call /dental/tools/rack_clamp std_srvs/srv/SetBool '{data: false}'
+```
+
+Expect success for both. Subsequent cycles reuse the open port. Confirm the actual
+rack supports the tool at the configured 3 mm release height, including after
+CLAMP transitions to HOLD. Servo ACKs alone cannot establish that mechanical fit.
 
 Before running the autonomous cycle, put the rack within the wrist view and inspect:
 

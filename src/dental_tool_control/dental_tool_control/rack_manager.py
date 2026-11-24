@@ -47,17 +47,26 @@ class RackManager(Node):
         self.pose_mode=self.declare_parameter('rack_pose_mode','preset').value
         if self.mode=='real' and self.pose_mode!='yolo':raise ValueError('Real tool return requires live YOLO rack localisation')
         self.allowed=self.declare_parameter('allow_execution',False).value
+        self.use_rack_gripper=self.declare_parameter('use_rack_gripper',True).value
         self.cfg=yaml.safe_load(Path(self.declare_parameter('rack_config',str(desc/'config/rack.yaml')).value).read_text())
         self.geometry=yaml.safe_load(Path(self.declare_parameter('tool_geometry_file',str(desc/'config/tool_geometry.yaml')).value).read_text())
         scene=yaml.safe_load(Path(self.declare_parameter('workcell_config',str(desc/'config/workcell.sim.yaml')).value).read_text())['dental_workcell']['ros__parameters']['objects']
         rack=scene['tool_rack'];table=scene['tabletop'];self.table=matrix(table['position_m'],table['orientation_xyzw']);self.size=np.array(table['dimensions_m']);self.table_z=self.table[2,3]+self.size[2]/2
         self.rack=matrix(rack['position_m'],rack['orientation_xyzw']);self.candidates=[];self.last=0.;self.last_stamp=0;self.stable=self.pose_mode=='preset';self.locked=False;self.ready=False;self.state='unknown';self.last_command='';self.localised=self.pose_mode=='preset';self.close_started=False
         self.seat=np.eye(4);self.seat[:3,3]=self.cfg['seated_ee_xyz_m']
+        self.release_clearance=float(self.cfg.get('release_clearance_m',.003))
+        self.approach_distance=float(self.cfg['approach_distance_m'])
+        if not 0<=self.release_clearance<=.010 or self.approach_distance<.100:
+            raise ValueError('Rack release clearance must be 0..10 mm, with at least 100 mm approach')
+        self.parked=self.seat.copy()
+        if self.use_rack_gripper:self.parked[2,3]+=self.release_clearance
         self.body=mesh(desc/'meshes/end_effector_v7/tool.stl')
         self.apply=self.create_client(ApplyPlanningScene,'/apply_planning_scene',callback_group=self.group)
         self.get=self.create_client(GetPlanningScene,'/get_planning_scene',callback_group=self.group)
         self.motion=ActionClient(self,MoveToPose,'/dental/motion/move_to_pose',callback_group=self.group)
         self.servo=ActionClient(self,ChangeTool,'/dental/tools/change_tool',callback_group=self.group)
+        self.rack_servo=self.create_client(SetBool,'/dental/tools/rack_clamp',callback_group=self.group)
+        self.rack_hold=self.create_client(Trigger,'/dental/tools/rack_hold',callback_group=self.group)
         self.buf=Buffer();self.listener=TransformListener(self.buf,self);self.tf=TransformBroadcaster(self)
         qos=QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.state_pub=self.create_publisher(String,'/dental/tools/attachment_state',qos);self.stable_pub=self.create_publisher(Bool,'/dental/workcell/rack_stable',qos);self.lock_pub=self.create_publisher(Bool,'/dental/workcell/rack_locked',qos);self.pose_pub=self.create_publisher(PoseStamped,'/dental/workcell/rack_pose',qos)
@@ -93,7 +102,7 @@ class RackManager(Node):
         change=self.change()
         for name,rgb in [('dental_tool_body',(.25,.70,.65)),('dental_tool_bristles',(.9,.9,.9))]:
             colour=ObjectColor();colour.id=name;colour.color.r,colour.color.g,colour.color.b=rgb;colour.color.a=1.;change.object_colors.append(colour)
-        for obj in self.objects('dental_ee_cad_origin' if attached else 'base_link',np.eye(4) if attached else self.rack@self.seat):
+        for obj in self.objects('dental_ee_cad_origin' if attached else 'base_link',np.eye(4) if attached else self.rack@self.parked):
             a=AttachedCollisionObject();a.link_name='dental_ee_cad_origin';a.object=copy.deepcopy(obj)
             if attached:
                 a.touch_links=['dental_ee_cad_origin','dental_ee_bristles','dental_brush_tip'];change.robot_state.attached_collision_objects.append(a)
@@ -117,7 +126,7 @@ class RackManager(Node):
     def move_rack(self,t):
         change=self.change();obj=CollisionObject();obj.id='tool_rack';obj.header.frame_id='base_link';obj.operation=obj.MOVE;obj.pose=pose(t);change.world.collision_objects=[obj]
         if self.state=='detached':
-            for obj in self.objects('base_link',t@self.seat):obj.operation=obj.MOVE;change.world.collision_objects.append(obj)
+            for obj in self.objects('base_link',t@self.parked):obj.operation=obj.MOVE;change.world.collision_objects.append(obj)
         self.apply_scene(change);self.rack=t.copy()
     def observation(self,msg):
         with self.mutex:self.observe(msg)
@@ -167,7 +176,7 @@ class RackManager(Node):
         self.locked=req.data;self.lock_pub.publish(Bool(data=self.locked));res.success=True;return res
     def command(self,msg):
         self.last_command=msg.data
-        if self.ready and not self.releasing and not (msg.data=='released' and self.state=='detached') and not (msg.data=='brush' and self.state=='attached'):
+        if self.ready and not self.releasing and not (msg.data=='none' and self.state=='detached') and not (msg.data=='brush' and self.state=='attached'):
             self.state='unknown';self.state_pub.publish(String(data=self.state))
             if self.active_motion is not None:self.active_motion.cancel_goal_async()
     def confirm_attached(self,req,res):
@@ -185,7 +194,7 @@ class RackManager(Node):
             now=self.get_clock().now().to_msg();frames=[]
             for child,t in [('tool_rack',self.rack)]:
                 m=TransformStamped();m.header.frame_id='base_link';m.header.stamp=now;m.child_frame_id=child;m.transform.translation.x,m.transform.translation.y,m.transform.translation.z=t[:3,3].tolist();m.transform.rotation.x,m.transform.rotation.y,m.transform.rotation.z,m.transform.rotation.w=quaternion(t[:3,:3]).tolist();frames.append(m)
-            root=from_transform(self.buf.lookup_transform('base_link','dental_ee_cad_origin',Time()).transform) if self.model_attached else self.rack@self.seat
+            root=from_transform(self.buf.lookup_transform('base_link','dental_ee_cad_origin',Time()).transform) if self.model_attached else self.rack@self.parked
             tip=root@matrix(self.geometry['brush']['tip_xyz_m'],[1,0,0,0]);m=TransformStamped();m.header.frame_id='base_link';m.header.stamp=now;m.child_frame_id='dental_tool_tip';m.transform.translation.x,m.transform.translation.y,m.transform.translation.z=tip[:3,3].tolist();m.transform.rotation.x,m.transform.rotation.y,m.transform.rotation.z,m.transform.rotation.w=quaternion(tip[:3,:3]).tolist();frames.append(m);self.tf.sendTransform(frames)
             self.stable_pub.publish(Bool(data=self.stable));self.lock_pub.publish(Bool(data=self.locked));p=PoseStamped();p.header.frame_id='base_link';p.header.stamp=now;p.pose=pose(self.rack);self.pose_pub.publish(p)
         except Exception as e:
@@ -229,15 +238,25 @@ class RackManager(Node):
             self.move(view@np.linalg.inv(tc));time.sleep(.5);self.acquire()
             with self.mutex:self.locked=True;self.lock_pub.publish(Bool(data=True))
             tool_from_cad=from_transform(self.buf.lookup_transform('tool0','dental_ee_cad_origin',Time()).transform)
-            seated=self.rack@self.seat;above=seated.copy();above[2,3]+=.1
+            seated=self.rack@self.seat;above=seated.copy();above[2,3]+=self.approach_distance
+            release=seated.copy();release[2,3]+=self.release_clearance
+            if self.use_rack_gripper:
+                self.phase(h,'OPENING_RACK')
+                if not self.rack_servo.wait_for_service(timeout_sec=3.):raise RuntimeError('Rack gripper service unavailable')
+                response=self.wait(self.rack_servo.call_async(SetBool.Request(data=False)),6)
+                if not response.success:raise RuntimeError('Rack opening failed: '+response.message)
             self.phase(h,'MOVING_ABOVE_RACK');self.move(above@np.linalg.inv(tool_from_cad))
-            self.phase(h,'INSERTING_TOOL');self.move(seated@np.linalg.inv(tool_from_cad),'rack_insert')
-            self.phase(h,'RELEASING_TOOL');self.releasing=True;g=ChangeTool.Goal(tool_id='released');accepted=self.wait(self.servo.send_goal_async(g),5)
+            self.phase(h,'INSERTING_TOOL');self.move(release@np.linalg.inv(tool_from_cad),'rack_insert')
+            self.phase(h,'RELEASING_TOOL');self.releasing=True;g=ChangeTool.Goal(tool_id='none');accepted=self.wait(self.servo.send_goal_async(g),5)
             if not accepted.accepted:raise RuntimeError('Servo rejected release')
             dispatched=True;r=self.wait(accepted.get_result_async(),12).result
             if not r.success:raise RuntimeError(r.message)
             self.model(False);self.releasing=False
             self.phase(h,'WITHDRAWING_EMPTY');self.move(above@np.linalg.inv(tool_from_cad),'rack_retract')
+            if self.use_rack_gripper:
+                self.phase(h,'HOLDING_STORED_TOOL')
+                response=self.wait(self.rack_hold.call_async(Trigger.Request()),6)
+                if not response.success:raise RuntimeError('Rack HOLD failed: '+response.message)
             self.locked=False;result.success=True;result.message='Tool released, stored in rack and empty end effector withdrawn'
         except Exception as e:
             # An acknowledged command is not a physical release sensor. Ambiguous

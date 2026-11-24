@@ -104,6 +104,9 @@ class MotionNode : public rclcpp::Node {
     target_link_ = get_parameter("target_link").as_string();
     brushing_=std::make_unique<dental_motion::BrushingMotion>(*this);
     if(!has_parameter("enable_tool_return"))declare_parameter<bool>("enable_tool_return",false);
+    if(!has_parameter("rack_motion_speed_mps"))declare_parameter<double>("rack_motion_speed_mps",.020);
+    if(!has_parameter("rack_release_clearance_m"))declare_parameter<double>("rack_release_clearance_m",.003);
+    if(!has_parameter("rack_approach_distance_m"))declare_parameter<double>("rack_approach_distance_m",.100);
     tool_state_sub_=create_subscription<std_msgs::msg::String>("/dental/tools/attachment_state",rclcpp::QoS(1).transient_local(),[this](std_msgs::msg::String::ConstSharedPtr m){tool_state_=m->data=="attached"?0:m->data=="detached"?1:2;});
     rack_lock_sub_=create_subscription<std_msgs::msg::Bool>("/dental/workcell/rack_locked",rclcpp::QoS(1).transient_local(),[this](std_msgs::msg::Bool::ConstSharedPtr m){rack_locked_=m->data;});
 
@@ -657,7 +660,7 @@ class MotionNode : public rclcpp::Node {
       std::string planning_error;
 
       if(planning_mode=="rack_insert" || planning_mode=="rack_retract"){
-        planning_success=dental_motion::rack_cartesian(*this,*move_group_,target,planning_mode=="rack_insert",tool_state_==0,rack_locked_,plan,planning_error);
+        planning_success=dental_motion::rack_cartesian(*this,*move_group_,target,planning_mode=="rack_insert",rack_locked_,plan,planning_error);
       } else if (planning_mode == "cartesian") {
         RCLCPP_INFO(
             get_logger(), "Planning Cartesian TCP movement");

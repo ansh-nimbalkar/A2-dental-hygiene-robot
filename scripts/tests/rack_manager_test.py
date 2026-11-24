@@ -18,6 +18,7 @@ class RackReturnTest(unittest.TestCase):
     def setup_manager(self, fault='', servo_success=True):
         m=RackManager.__new__(RackManager)
         m.state='attached';m.stable=True;m.pose_mode='preset';m.ready=True;m.busy=True
+        m.use_rack_gripper=False;m.release_clearance=.003;m.approach_distance=.100
         m.locked=False;m.allowed=True;m.localised=True;m.releasing=False;m.close_started=False
         import threading
         m.mutex=threading.RLock();m.rack=np.eye(4);m.rack[:3,3]=[.35,-.23,0]
@@ -44,6 +45,34 @@ class RackReturnTest(unittest.TestCase):
         self.assertTrue(r.success);self.assertEqual(moves,['ompl','ompl','rack_insert','rack_retract'])
         self.assertEqual(m.state,'detached');self.assertFalse(m.locked);self.assertFalse(m.busy)
         m.model.assert_called_once_with(False);h.succeed.assert_called_once()
+    @patch('dental_tool_control.rack_manager.time.sleep')
+    def test_release_above_rim_uses_new_empty_tool_goal(self,_):
+        m,h,moves=self.setup_manager();waypoints=[];original=m.move
+        def record(t,kind='ompl'):waypoints.append((kind,t.copy()));original(t,kind)
+        m.move=record;m.servo.send_goal_async=Mock(return_value=S(accepted=True,get_result_async=lambda:S(result=S(success=True))))
+        self.assertTrue(m.deposit(h).success)
+        release=next(t for kind,t in waypoints if kind=='rack_insert')
+        self.assertAlmostEqual(release[2,3],.190)
+        self.assertEqual(m.servo.send_goal_async.call_args.args[0].tool_id,'none')
+    @patch('dental_tool_control.rack_manager.time.sleep')
+    def test_rack_open_failure_stops_before_insertion(self,_):
+        m,h,moves=self.setup_manager();m.use_rack_gripper=True
+        m.rack_servo=S(wait_for_service=lambda **kw:True,call_async=lambda _:S(success=False,message='injected rack failure'))
+        self.assertFalse(m.deposit(h).success)
+        self.assertEqual(moves,['ompl']);m.model.assert_not_called()
+    @patch('dental_tool_control.rack_manager.time.sleep')
+    def test_rack_remains_clamped_until_empty_withdrawal(self,_):
+        m,h,moves=self.setup_manager();m.use_rack_gripper=True;events=[]
+        original=m.move
+        def move(t,kind='ompl'):events.append(kind);original(t,kind)
+        m.move=move
+        def open_rack(req):events.append('open');self.assertFalse(req.data);return S(success=True)
+        def hold_rack(req):events.append('hold');return S(success=True)
+        m.rack_servo=S(wait_for_service=lambda **kw:True,call_async=open_rack)
+        m.rack_hold=S(call_async=hold_rack)
+        self.assertTrue(m.deposit(h).success)
+        self.assertLess(events.index('open'),events.index('rack_insert'))
+        self.assertGreater(events.index('hold'),events.index('rack_retract'))
     @patch('dental_tool_control.rack_manager.time.sleep')
     def test_bad_servo_ack_never_withdraws(self,_):
         m,h,moves=self.setup_manager(servo_success=False);r=m.deposit(h)

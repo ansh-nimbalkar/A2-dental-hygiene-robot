@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Isolated synthetic RGB-D regression. Default mocks motion; --moveit uses UR fake hardware.
 
-Starts and stops its own processes on localhost domain 96. Never starts real hardware.
+Starts and stops its own processes on an empty localhost domain (default 96).
+Never starts real hardware.
 Run from the repository root after building/sourcing the workspace.
 """
 import argparse
@@ -222,6 +223,7 @@ def eventually(predicate, seconds=6):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--moveit", action="store_true")
+    parser.add_argument("--domain-id",type=int,default=96,help="Isolated test domain (default 96); must contain no other nodes")
     parser.add_argument("--tool-return", action="store_true", help="Full persistent-blemish cycle then R11 deposit/release on fake hardware")
     parser.add_argument("--brushing", action="store_true",help="Contact strokes and synthetic force-stop checks on fake UR hardware")
     parser.add_argument("--rehearsal",action="store_true",help="Full non-contact brushing rehearsal on fake UR hardware")
@@ -229,6 +231,8 @@ def main():
     parser.add_argument("--execution-disabled", action="store_true",
                         help="With --moveit, check the default plan-only workflow and all tooth hovers")
     args = parser.parse_args()
+    if not 0<=args.domain_id<=232:parser.error("--domain-id must be in 0..232")
+    os.environ['ROS_DOMAIN_ID']=str(args.domain_id);CHILD_ENV['ROS_DOMAIN_ID']=str(args.domain_id)
     if args.tool_return and (not args.moveit or args.execution_disabled):
         parser.error("--tool-return requires --moveit with fake execution")
     if args.execution_disabled and not args.moveit:
@@ -269,7 +273,7 @@ def main():
     probe.destroy_node()
     if other_nodes:
         rclpy.shutdown()
-        raise RuntimeError(f"Domain 96 already contains nodes; no test started: {other_nodes}")
+        raise RuntimeError(f"Domain {args.domain_id} already contains nodes; no test started: {other_nodes}")
     node = Fixture(args.moveit)
     all_markers=node.markers[:]
     if not args.moveit:node.markers=all_markers[:2]
@@ -294,7 +298,7 @@ def main():
             if args.tool_return:options += ["enable_tool_return:=true"]
             workflow = start("workflow", ["ros2", "launch", "dental_bringup", "fake_workflow.launch.py",
                   "enable_perception:=true", "allow_fake_execution:="+str(not args.execution_disabled).lower(),
-                  "launch_rviz:="+str(args.rviz).lower(), "ros_domain_id:=96", "reliable_images:=true"]+options)
+                  "launch_rviz:="+str(args.rviz).lower(), "ros_domain_id:="+str(args.domain_id), "reliable_images:=true"]+options)
         else:
             perception=start("perception", ["ros2", "run", "dental_perception", "perception_node", "--ros-args", "-p", "reliable_images:=true"])
             start("targets", ["ros2", "run", "dental_target_manager", "target_manager_node"])
@@ -327,9 +331,11 @@ def main():
             stored={o.id:o for o in scene.world.collision_objects}
             assert {'dental_tool_body','dental_tool_bristles'}<=stored.keys()
             body=stored['dental_tool_body'];rack=stored['tool_rack']
-            assert abs(body.pose.position.z-rack.pose.position.z-.187)<1e-6
+            rack_cfg=yaml.safe_load((DESCRIPTION/'config/rack.yaml').read_text())
+            parked_height=.187+rack_cfg['release_clearance_m']
+            assert abs(body.pose.position.z-rack.pose.position.z-parked_height)<1e-6
             tip=node.buffer.lookup_transform('tool_rack','dental_tool_tip',Time()).transform.translation
-            assert np.linalg.norm([tip.x,tip.y,tip.z-.006])<1e-5,'Detached tip must stay in the rack'
+            assert np.linalg.norm([tip.x,tip.y,tip.z-(.006+rack_cfg['release_clearance_m'])])<1e-5,'Detached tip must stay in the rack'
             assert not wait(cycle.send_goal_async(RunCycle.Goal(execute=True))).accepted,'Empty arm must not start cleaning'
             print('PASS: three unresolved visits -> rack insert -> servo release -> detached scene -> empty withdrawal -> overview; empty-arm cycle rejected',flush=True)
             return

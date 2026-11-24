@@ -48,6 +48,8 @@ import yaml
 
 
 def _setup(context):
+    with open(LaunchConfiguration("rack_config").perform(context)) as stream:
+        rack_config=yaml.safe_load(stream)
     mode = LaunchConfiguration("robot_mode").perform(context)
     fake = mode == "fake"
     # Use the same Xacro reader as ur_control, including its XML banner and
@@ -207,6 +209,9 @@ def _setup(context):
                 "acceleration_scaling": float(LaunchConfiguration("acceleration_scaling").perform(context) or (.20 if fake else .10)),
                 "robot_mode": mode, "planning_group": "ur_manipulator", "target_link": "tool0",
                 "enable_tool_return": ParameterValue(LaunchConfiguration("enable_tool_return"), value_type=bool),
+                "rack_motion_speed_mps": float(rack_config["insertion_speed_mps"]),
+                "rack_release_clearance_m": float(rack_config.get("release_clearance_m",.003)),
+                "rack_approach_distance_m": float(rack_config["approach_distance_m"]),
                 "allow_fake_execution": allow_execution if fake else False,
                 "allow_real_execution": False if fake else allow_execution,
                 "max_real_joint_excursion_rad": ParameterValue(LaunchConfiguration("max_real_joint_excursion_rad"), value_type=float),
@@ -218,6 +223,7 @@ def _setup(context):
 def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument("enable_tool_return", default_value="false", choices=["true", "false"]),
+        DeclareLaunchArgument("rack_config", default_value=str(Path(get_package_share_directory("dental_description"))/"config/rack.yaml")),
         DeclareLaunchArgument("velocity_scaling", default_value="", description="Transit joint velocity fraction; default fake=0.30, real=0.15"),
         DeclareLaunchArgument("acceleration_scaling", default_value="", description="Transit joint acceleration fraction; default fake=0.20, real=0.10"),
         DeclareLaunchArgument("brushing_config", default_value=str(Path(get_package_share_directory("dental_motion")) / "config/brushing.yaml")),

@@ -158,6 +158,7 @@ def _setup(context):
                 "allow_execution": allow_execution, "launch_rviz": LaunchConfiguration("launch_rviz"),
                 "max_real_joint_excursion_rad": LaunchConfiguration("max_real_joint_excursion_rad"),
                 "enable_tool_return": str(tool_return).lower(),
+                "rack_config": LaunchConfiguration("rack_config"),
             }.items(),
         )]),
         Node(
@@ -183,11 +184,15 @@ def tool_nodes(context, enabled, fake, workcell_path, geometry_file, config):
     pose_mode = "preset" if fake else "yolo"
     shared = {"robot_mode": "fake" if fake else "real", "rack_pose_mode": pose_mode,
               "rack_config": LaunchConfiguration("rack_config"),
+              "use_rack_gripper": ParameterValue(LaunchConfiguration("use_rack_gripper"), value_type=bool),
               "tool_geometry_file": geometry_file, "workcell_config": workcell_path}
     tabletop = config["objects"]["tabletop"]
     return [
         Node(package="dental_tool_control", executable="tool_control_node", output="screen",
-             parameters=[{"robot_mode": "fake" if fake else "real",
+             parameters=[str(Path(get_package_share_directory("dental_tool_control"))/"config/tool_control.yaml"),
+                         {"robot_mode": "fake" if fake else "real", "use_motion": False, "defer_rack_hold": True,
+                          "initial_tool": "brush",
+                          "use_rack_gripper": ParameterValue(LaunchConfiguration("use_rack_gripper"), value_type=bool),
                           "serial_port": LaunchConfiguration("tool_serial_port"),
                           "open_serial_on_goal": True}]),
         Node(package="dental_tool_control", executable="rack_manager.py", output="screen",
@@ -213,6 +218,8 @@ def generate_launch_description():
                               description="Localise R11 rack and deposit brush after cleaning; starts tool control"),
         DeclareLaunchArgument("rack_config", default_value=str(Path(get_package_share_directory("dental_description")) / "config/rack.yaml")),
         DeclareLaunchArgument("rack_model", default_value="", description="Trained YOLOv8 pose ONNX; required for live rack localisation"),
+        DeclareLaunchArgument("use_rack_gripper", default_value="true", choices=["true", "false"],
+                              description="Enable the new channel-1 rack servo during tool return"),
         DeclareLaunchArgument("tool_serial_port", default_value="/dev/ttyACM0"),
         DeclareLaunchArgument("reliable_images", default_value="false", choices=["true", "false"]),
         DeclareLaunchArgument("launch_perception_nodes", default_value="true", choices=["true", "false"],

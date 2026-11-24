@@ -17,16 +17,25 @@ inline Eigen::Isometry3d rack_pose(const geometry_msgs::msg::Pose &p) {
   t.translation() = Eigen::Vector3d(p.position.x, p.position.y, p.position.z);
   return t;
 }
-inline bool
-rack_cartesian(rclcpp::Node &node,
-               moveit::planning_interface::MoveGroupInterface &group,
-               const geometry_msgs::msg::PoseStamped &target, bool inserting,
-               bool attached, bool locked,
-               moveit::planning_interface::MoveGroupInterface::Plan &plan,
-               std::string &error) {
+inline bool rack_cartesian(
+    rclcpp::Node &node, moveit::planning_interface::MoveGroupInterface &group,
+    const geometry_msgs::msg::PoseStamped &target, bool inserting, bool locked,
+    moveit::planning_interface::MoveGroupInterface::Plan &plan,
+    std::string &error) {
   try {
-    if (!locked || attached != inserting ||
-        target.header.frame_id != "base_link")
+    const double speed =
+        node.get_parameter("rack_motion_speed_mps").as_double();
+    const double clearance =
+        node.get_parameter("rack_release_clearance_m").as_double();
+    const double approach =
+        node.get_parameter("rack_approach_distance_m").as_double();
+    if (!std::isfinite(speed) || speed < .001 || speed > .050 ||
+        !std::isfinite(clearance) || clearance < 0 || clearance > .010 ||
+        !std::isfinite(approach) || approach < .100 || approach > .200)
+      throw std::runtime_error("Rack speed must be 1..50 mm/s, release "
+                               "clearance 0..10 mm, approach 100..200 mm");
+    const double release_z = .187 + clearance, approach_z = .187 + approach;
+    if (!locked || target.header.frame_id != "base_link")
       throw std::runtime_error("Rack motion requires locked rack, correct tool "
                                "state and base_link target");
     auto state = group.getCurrentState(2.);
@@ -47,6 +56,14 @@ rack_cartesian(rclcpp::Node &node,
     if (future.wait_for(std::chrono::seconds(3)) != std::future_status::ready)
       throw std::runtime_error("Rack scene timeout");
     const auto message = future.get()->scene;
+    const auto &attachments = message.robot_state.attached_collision_objects;
+    const bool attached =
+        std::any_of(attachments.begin(), attachments.end(), [](const auto &a) {
+          return a.object.id == "dental_tool_body";
+        });
+    if (attached != inserting)
+      throw std::runtime_error("Rack insertion/withdrawal disagrees with the "
+                               "verified tool attachment in MoveIt");
     planning_scene::PlanningScene scene(model);
     scene.setPlanningSceneMsg(message);
     auto object =
@@ -71,14 +88,20 @@ rack_cartesian(rclcpp::Node &node,
         (to.translation().head<2>() - seat.head<2>()).norm() > .001 ||
         Eigen::AngleAxisd(from.linear()).angle() > .02 ||
         Eigen::AngleAxisd(to.linear()).angle() > .02 ||
-        (inserting ? (std::abs(from.translation().z() - .287) > .002 ||
-                      std::abs(to.translation().z() - .187) > .0005)
-                   : (std::abs(from.translation().z() - .187) > .002 ||
-                      std::abs(to.translation().z() - .287) > .002)))
+        (inserting ? (std::abs(from.translation().z() - approach_z) > .002 ||
+                      std::abs(to.translation().z() - release_z) > .0005)
+                   : (std::abs(from.translation().z() - release_z) > .002 ||
+                      std::abs(to.translation().z() - approach_z) > .002)))
       throw std::runtime_error("Rack path must follow the confirmed axial "
-                               "seat/100 mm clearance corridor");
+                               "release/approach clearance corridor");
     auto normal_acm = scene.getAllowedCollisionMatrix();
     auto contact_acm = normal_acm;
+    const double stored_z =
+        inserting
+            ? .187
+            : (rack.inverse() * scene.getFrameTransform("dental_tool_body"))
+                  .translation()
+                  .z();
     if (inserting)
       contact_acm.setEntry("dental_tool_body", "tool_rack", true);
     else
@@ -89,13 +112,16 @@ rack_cartesian(rclcpp::Node &node,
       s->setJointGroupPositions(g, q);
       s->update();
       const auto pose = rack.inverse() * s->getGlobalLinkTransform(cad);
-      const bool contact = inserting ? pose.translation().z() <= .1871
-                                     : pose.translation().z() <= .217;
+      const bool contact = inserting
+                               ? pose.translation().z() <= .1871
+                               : pose.translation().z() <= stored_z + .030;
       scene.getAllowedCollisionMatrixNonConst() =
           contact ? contact_acm : normal_acm;
       return (pose.translation().head<2>() - seat.head<2>()).norm() < .001 &&
              Eigen::AngleAxisd(pose.linear()).angle() < .02 &&
-             pose.translation().z() >= .1869 && s->satisfiesBounds(g) &&
+             pose.translation().z() >= release_z - .0001 &&
+             pose.translation().z() <= approach_z + .002 &&
+             s->satisfiesBounds(g) &&
              !scene.isStateColliding(*s, group.getName());
     };
     std::vector<moveit::core::RobotStatePtr> states;
@@ -125,7 +151,7 @@ rack_cartesian(rclcpp::Node &node,
                      (states[i]->getGlobalLinkTransform(cad).translation() -
                       states[i - 1]->getGlobalLinkTransform(cad).translation())
                          .norm() /
-                     (dt * .003));
+                     (dt * speed));
     }
     moveit::core::robotStateToRobotStateMsg(*states.front(), plan.start_state_);
     timed.getRobotTrajectoryMsg(plan.trajectory_);
