@@ -27,13 +27,19 @@ const int NUM_CH = 2;
 const int KEY_CH = 0;
 const int RACK_CH = 1;
 
-const int RACK_HOLD = 82;              // calibrate: rack jaws just touch a seated shank
-const bool RACK_REVERSED = false;      // true if increasing angle opens the jaws (see above)
-const int RACK_SPAN = RACK_HOLD + 8;   // physical travel used by the rack, OPEN to channel end
+const int RACK_HOLD  = 100;              // jaws touching a seated shank, no squeeze
+const int RACK_CLAMP = 102;             // tested grip angle
+const bool RACK_REVERSED = false;
+const int RACK_MAX   = RACK_CLAMP + 2;  // cap: nothing should ever ask for more
+const int RACK_SPAN  = RACK_MAX;        // physical travel used, for the reversed case
+
+const bool KEY_REVERSED = true;
+const int  KEY_SPAN     = 55;   // physical angle of the old "lock" position, which is really unlock
+
 
 const int PINS[NUM_CH]      = {3, 5};
 const int MIN_DEG[NUM_CH]   = {0, 0};
-const int MAX_DEG[NUM_CH]   = {82, RACK_HOLD + 8};  // key: short of the v10 wall; rack: HOLD + 8
+const int MAX_DEG[NUM_CH] = {KEY_SPAN, RACK_MAX};  // key: short of the v10 wall; rack: HOLD + 8
 const int START_DEG[NUM_CH] = {0, RACK_HOLD};       // key unlocked, rack holding a parked tool
 
 Servo servos[NUM_CH];
@@ -46,6 +52,7 @@ int angleToPulse(int angle) {
 // Commanded angle (0 = OPEN for the rack) -> physical servo angle.
 int physicalAngle(int ch, int angle) {
   if (ch == RACK_CH && RACK_REVERSED) return RACK_SPAN - angle;
+  if (ch == KEY_CH  && KEY_REVERSED)  return KEY_SPAN  - angle;
   return angle;
 }
 
