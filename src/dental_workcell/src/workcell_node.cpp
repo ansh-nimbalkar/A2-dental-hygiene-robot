@@ -271,6 +271,9 @@ class WorkcellNode : public rclcpp::Node {
     // Publish workcell frames only after the collision scene
     // has been successfully synchronised and verified.
     workcell_transforms_ = std::move(configured_transforms);
+    if(get_parameter_or<bool>("external_rack_updates",false))
+      workcell_transforms_.erase(std::remove_if(workcell_transforms_.begin(),workcell_transforms_.end(),
+          [](const auto&t){return t.child_frame_id=="tool_rack";}),workcell_transforms_.end());
 
     if (!workcell_transforms_.empty()) {
       tf_broadcaster_ =

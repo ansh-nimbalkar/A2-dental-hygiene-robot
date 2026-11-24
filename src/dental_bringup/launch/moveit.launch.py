@@ -127,8 +127,11 @@ def _setup(context):
         "Topic": {"Value": "/dental/motion/brushing_path", "Depth": 1,
                   "Reliability Policy": "Reliable", "Durability Policy": "Transient Local"},
     })
-    for name, topic in (("Jaw localisation - ArUco", "/dental/perception/localisation_overlay"),
-                        ("Tooth inspection - blemishes", "/dental/perception/overlay")):
+    overlays = [("Jaw localisation - ArUco", "/dental/perception/localisation_overlay"),
+                ("Tooth inspection - blemishes", "/dental/perception/overlay")]
+    if LaunchConfiguration("enable_tool_return").perform(context) == "true" and not fake:
+        overlays.append(("Tool rack - YOLO and rim", "/dental/perception/rack_overlay"))
+    for name, topic in overlays:
         manager["Displays"].append({
             "Class": "rviz_default_plugins/Image", "Name": name,
             "Enabled": True, "Value": True, "Transport Hint": "raw",
@@ -136,7 +139,7 @@ def _setup(context):
             "Topic": {"Value": topic, "Depth": 1, "History Policy": "Keep Last",
                       "Reliability Policy": "Reliable", "Durability Policy": "Volatile"},
         })
-    frames = ["base_link", "tool0", "dental_model", "dental_brush_tip", "camera_color_optical_frame"]
+    frames = ["base_link", "tool0", "dental_model", "dental_brush_tip", "camera_color_optical_frame", "tool_rack", "dental_tool_tip"]
     frames += [f"tooth_{i:02d}" for i in range(1, 11)]
     manager["Displays"].append({
         "Class": "rviz_default_plugins/TF", "Name": "Dental coordinate frames",
@@ -203,6 +206,7 @@ def _setup(context):
                 "velocity_scaling": float(LaunchConfiguration("velocity_scaling").perform(context) or (.30 if fake else .15)),
                 "acceleration_scaling": float(LaunchConfiguration("acceleration_scaling").perform(context) or (.20 if fake else .10)),
                 "robot_mode": mode, "planning_group": "ur_manipulator", "target_link": "tool0",
+                "enable_tool_return": ParameterValue(LaunchConfiguration("enable_tool_return"), value_type=bool),
                 "allow_fake_execution": allow_execution if fake else False,
                 "allow_real_execution": False if fake else allow_execution,
                 "max_real_joint_excursion_rad": ParameterValue(LaunchConfiguration("max_real_joint_excursion_rad"), value_type=float),
@@ -213,6 +217,7 @@ def _setup(context):
 
 def generate_launch_description():
     return LaunchDescription([
+        DeclareLaunchArgument("enable_tool_return", default_value="false", choices=["true", "false"]),
         DeclareLaunchArgument("velocity_scaling", default_value="", description="Transit joint velocity fraction; default fake=0.30, real=0.15"),
         DeclareLaunchArgument("acceleration_scaling", default_value="", description="Transit joint acceleration fraction; default fake=0.20, real=0.10"),
         DeclareLaunchArgument("brushing_config", default_value=str(Path(get_package_share_directory("dental_motion")) / "config/brushing.yaml")),

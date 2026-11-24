@@ -1,0 +1,21 @@
+# R11_motorised_rack_1station_full.stl, native CAD mm -> metres.
+# Keypoints are the four recessed screw centres and the virtual entrance centre.
+keypoint_names: [screw_xmin_ymin, screw_xmax_ymin, screw_xmax_ymax, screw_xmin_ymax, entrance]
+keypoints_m:
+  - [-0.027, -0.044, 0.0648]
+  - [0.070, -0.044, 0.0648]
+  - [0.070, 0.044, 0.0648]
+  - [-0.027, 0.044, 0.0648]
+  - [0.0, 0.0, 0.100]
+entrance_m: [0.0, 0.0, 0.100]
+# Confirmed flange-on-rim seat. Tool underside CAD Z=-87 mm meets rim Z=100 mm.
+# Tool axis is CAD X=-9.85 mm. EE CAD +Z points upwards in the rack.
+seated_ee_xyz_m: [0.00985, 0.0, 0.187]
+# Verified corridor constants, also enforced in dental_motion/src/rack_motion.hpp.
+# Changing the seat/corridor requires updating and retesting that guard.
+seated_ee_rpy_rad: [0.0, 0.0, 0.0]
+approach_distance_m: 0.100
+insertion_speed_mps: 0.003
+# These bounds describe the actual asymmetric CAD origin, not its box centre.
+bounds_min_m: [-0.041, -0.070, 0.0]
+bounds_max_m: [0.074, 0.070, 0.100]

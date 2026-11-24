@@ -13,6 +13,7 @@
 #include <thread>
 
 #include "dental_interfaces/action/inspect_teeth.hpp"
+#include "dental_interfaces/action/change_tool.hpp"
 #include "dental_interfaces/action/move_to_pose.hpp"
 #include "dental_interfaces/action/run_cycle.hpp"
 #include "dental_interfaces/action/treat_target.hpp"
@@ -22,7 +23,9 @@
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp_action/rclcpp_action.hpp"
 #include "std_msgs/msg/bool.hpp"
+#include "std_msgs/msg/string.hpp"
 #include "std_srvs/srv/set_bool.hpp"
+#include "std_srvs/srv/trigger.hpp"
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_listener.h>
@@ -37,12 +40,16 @@ public:
   using Inspect = dental_interfaces::action::InspectTeeth;
   using Select = dental_interfaces::srv::SelectTarget;
   using Lock = std_srvs::srv::SetBool;
+  using Tool = dental_interfaces::action::ChangeTool;
+  using AcquireRack = std_srvs::srv::Trigger;
 
   using RunCycle = dental_interfaces::action::RunCycle;
   using RunCycleHandle = rclcpp_action::ServerGoalHandle<RunCycle>;
 
   SupervisorNode() : Node("supervisor") {
     declare_parameter<bool>("allow_execution_requests", false);
+    rcl_interfaces::msg::ParameterDescriptor startup_only;startup_only.read_only=true;
+    declare_parameter<bool>("enable_tool_return", false,startup_only);
     declare_parameter<bool>("allow_real_contact_execution", false);
     declare_parameter<std::string>("treatment_mode", "noncontact");
     declare_parameter<double>("brushing_timeout_s",900.);
@@ -94,6 +101,12 @@ public:
         this, "/dental/perception/inspect");
     select_client_ = create_client<Select>("/dental/targets/select");
     jaw_lock_client_ = create_client<Lock>("/dental/workcell/lock_jaw");
+    if(get_parameter("enable_tool_return").as_bool()) {
+      rack_client_=create_client<AcquireRack>("/dental/workcell/acquire_rack");
+      return_client_=rclcpp_action::create_client<Tool>(this,"/dental/tools/return_tool");
+      tool_sub_=create_subscription<std_msgs::msg::String>("/dental/tools/attachment_state",rclcpp::QoS(1).transient_local(),
+          [this](std_msgs::msg::String::ConstSharedPtr m){tool_attached_=m->data=="attached";});
+    }
     jaw_sub_ = create_subscription<geometry_msgs::msg::PoseStamped>(
         "/dental/workcell/jaw_pose", rclcpp::QoS(1).transient_local(),
         [this](geometry_msgs::msg::PoseStamped::ConstSharedPtr message) {
@@ -165,6 +178,11 @@ public:
         this, "/dental/supervisor/run_cycle",
         [this](const rclcpp_action::GoalUUID &,
                std::shared_ptr<const RunCycle::Goal> goal) {
+          if(get_parameter("enable_tool_return").as_bool() &&
+             (!tool_attached_ || !rack_client_->service_is_ready() || !return_client_->action_server_is_ready())) {
+            RCLCPP_ERROR(get_logger(),"RunCycle rejected: tool must be attached and rack/return servers ready");
+            return rclcpp_action::GoalResponse::REJECT;
+          }
           if(contact_recovery_required_) {
             RCLCPP_ERROR(get_logger(),"RunCycle rejected: clear brush and restart after contact fault");
             return rclcpp_action::GoalResponse::REJECT;
@@ -473,6 +491,12 @@ private:
       }
       if (!locked)
         throw std::runtime_error("Jaw scene could not be locked");
+      if(get_parameter("enable_tool_return").as_bool() && execute) {
+        cycle_phase(handle,"LOCALISING_RACK",0);
+        auto future=rack_client_->async_send_request(std::make_shared<AcquireRack::Request>());
+        const auto response=await(future,15,"Rack localisation");
+        if(!response->success)throw std::runtime_error(response->message);
+      }
       {
         std::lock_guard<std::mutex> lock(jaw_mutex_);
         jaw = jaw_pose_;
@@ -587,6 +611,27 @@ private:
       }
       if (result->message.empty())
         result->message = "Cycle stopped at bounded inspection limit";
+      if(execute && get_parameter("enable_tool_return").as_bool()) {
+        cycle_phase(handle,"RETURNING_TOOL",result->treated_count);
+        Tool::Goal tool;tool.tool_id="brush";
+        rclcpp_action::Client<Tool>::SendGoalOptions options;
+        options.feedback_callback=[this,handle,result](auto,const std::shared_ptr<const Tool::Feedback> f){
+          cycle_phase(handle,f->phase,result->treated_count);
+        };
+        // Keep recovery latched if a dependency times out while it may still be moving.
+        motion_stop_unconfirmed_=true;
+        auto future=return_client_->async_send_goal(tool,options);
+        auto accepted=await(future,8,"Tool return acceptance");
+        if(!accepted){motion_stop_unconfirmed_=false;throw std::runtime_error("Tool return rejected");}
+        auto returned=return_client_->async_get_result(accepted);
+        const auto response=await(returned,360,"Tool return");
+        motion_stop_unconfirmed_=false;
+        if(response.code!=rclcpp_action::ResultCode::SUCCEEDED || !response.result || !response.result->success)
+          throw std::runtime_error(response.result?response.result->message:"Missing tool return result");
+        cycle_phase(handle,"RETURNING_TO_OVERVIEW",result->treated_count);
+        move(tool_pose(overview,tool_from_optical),true,"ompl",geometry_msgs::msg::PoseStamped(),false);
+        result->message+="; tool deposited and empty arm returned to overview";
+      }
       lock_jaw(false);
       locked = false;
       guard.release();
@@ -700,6 +745,10 @@ private:
   rclcpp_action::Client<Inspect>::SharedPtr inspect_client_;
   rclcpp::Client<Select>::SharedPtr select_client_;
   rclcpp::Client<Lock>::SharedPtr jaw_lock_client_;
+  rclcpp::Client<AcquireRack>::SharedPtr rack_client_;
+  rclcpp_action::Client<Tool>::SharedPtr return_client_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr tool_sub_;
+  std::atomic<bool> tool_attached_{false};
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr jaw_sub_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr stable_sub_;
   std::mutex jaw_mutex_;

@@ -306,10 +306,18 @@ void BrushingMotion::run(
         !scene.getWorld()->hasObject("jaw_model"))
       throw std::runtime_error(
           "Brushing requires the complete jaw/workcell scene");
+    // CurrentStateMonitor supplies joints only. Keep scene-owned attached tools
+    // in the states checked by the Cartesian interpolator.
+    auto with_attachments=std::make_shared<moveit::core::RobotState>(scene.getCurrentState());
+    std::vector<double> measured_positions;
+    current->copyJointGroupPositions(joints,measured_positions);
+    with_attachments->setJointGroupPositions(joints,measured_positions);
+    with_attachments->update();current=with_attachments;
     // Local planning snapshot only: never weaken the live planning scene.
     if (!rehearsal)
-      scene.getAllowedCollisionMatrixNonConst().setEntry("dental_ee_bristles",
-                                                         "jaw_model", true);
+      scene.getAllowedCollisionMatrixNonConst().setEntry(
+          node_.has_parameter("enable_tool_return") && node_.get_parameter("enable_tool_return").as_bool()
+            ? "dental_tool_bristles" : "dental_ee_bristles", "jaw_model", true);
     if (!current->satisfiesBounds(joints) ||
         scene.isStateColliding(*current, group.getName()))
       throw std::runtime_error(

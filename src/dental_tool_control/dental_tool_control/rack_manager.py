@@ -1,0 +1,257 @@
+"""R11 scene ownership and guarded tool return; no serial protocol duplication."""
+import copy
+import struct
+import threading
+import time
+from pathlib import Path
+import numpy as np
+import yaml
+import rclpy
+from rclpy.node import Node
+from rclpy.executors import MultiThreadedExecutor
+from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.action import ActionClient,ActionServer,GoalResponse,CancelResponse
+from rclpy.qos import QoSProfile,DurabilityPolicy
+from rclpy.time import Time
+from ament_index_python.packages import get_package_share_directory
+from geometry_msgs.msg import Pose,PoseStamped,Point,TransformStamped
+from shape_msgs.msg import Mesh,MeshTriangle,SolidPrimitive
+from moveit_msgs.msg import CollisionObject,AttachedCollisionObject,ObjectColor
+from moveit_msgs.srv import ApplyPlanningScene,GetPlanningScene
+from std_msgs.msg import String,Bool
+from std_srvs.srv import Trigger,SetBool
+from tf2_ros import Buffer,TransformListener,TransformBroadcaster
+from dental_interfaces.action import MoveToPose,ChangeTool
+from geometry_msgs.msg import PoseWithCovarianceStamped
+from dental_perception.rack_geometry import matrix,quaternion,from_transform
+
+
+def pose(t):
+    p=Pose();p.position.x,p.position.y,p.position.z=t[:3,3].tolist();p.orientation.x,p.orientation.y,p.orientation.z,p.orientation.w=quaternion(t[:3,:3]).tolist();return p
+
+
+def mesh(path):
+    raw=Path(path).read_bytes();count=struct.unpack_from('<I',raw,80)[0]
+    tri=np.frombuffer(raw,dtype=np.dtype([('n','<f4',3),('v','<f4',(3,3)),('a','<u2')]),offset=84,count=count)['v'].reshape(-1,3)*.001
+    vertices,index=np.unique(tri,axis=0,return_inverse=True);out=Mesh()
+    out.vertices=[Point(x=float(v[0]),y=float(v[1]),z=float(v[2])) for v in vertices]
+    out.triangles=[MeshTriangle(vertex_indices=t.tolist()) for t in index.reshape(-1,3)]
+    return out
+
+
+class RackManager(Node):
+    def __init__(self):
+        super().__init__('rack_manager');self.group=ReentrantCallbackGroup();self.mutex=threading.RLock();self.busy=False;self.releasing=False;self.active_motion=None
+        desc=Path(get_package_share_directory('dental_description'))
+        self.mode=self.declare_parameter('robot_mode','fake').value
+        self.pose_mode=self.declare_parameter('rack_pose_mode','preset').value
+        if self.mode=='real' and self.pose_mode!='yolo':raise ValueError('Real tool return requires live YOLO rack localisation')
+        self.allowed=self.declare_parameter('allow_execution',False).value
+        self.cfg=yaml.safe_load(Path(self.declare_parameter('rack_config',str(desc/'config/rack.yaml')).value).read_text())
+        self.geometry=yaml.safe_load(Path(self.declare_parameter('tool_geometry_file',str(desc/'config/tool_geometry.yaml')).value).read_text())
+        scene=yaml.safe_load(Path(self.declare_parameter('workcell_config',str(desc/'config/workcell.sim.yaml')).value).read_text())['dental_workcell']['ros__parameters']['objects']
+        rack=scene['tool_rack'];table=scene['tabletop'];self.table=matrix(table['position_m'],table['orientation_xyzw']);self.size=np.array(table['dimensions_m']);self.table_z=self.table[2,3]+self.size[2]/2
+        self.rack=matrix(rack['position_m'],rack['orientation_xyzw']);self.candidates=[];self.last=0.;self.last_stamp=0;self.stable=self.pose_mode=='preset';self.locked=False;self.ready=False;self.state='unknown';self.last_command='';self.localised=self.pose_mode=='preset';self.close_started=False
+        self.seat=np.eye(4);self.seat[:3,3]=self.cfg['seated_ee_xyz_m']
+        self.body=mesh(desc/'meshes/end_effector_v7/tool.stl')
+        self.apply=self.create_client(ApplyPlanningScene,'/apply_planning_scene',callback_group=self.group)
+        self.get=self.create_client(GetPlanningScene,'/get_planning_scene',callback_group=self.group)
+        self.motion=ActionClient(self,MoveToPose,'/dental/motion/move_to_pose',callback_group=self.group)
+        self.servo=ActionClient(self,ChangeTool,'/dental/tools/change_tool',callback_group=self.group)
+        self.buf=Buffer();self.listener=TransformListener(self.buf,self);self.tf=TransformBroadcaster(self)
+        qos=QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.state_pub=self.create_publisher(String,'/dental/tools/attachment_state',qos);self.stable_pub=self.create_publisher(Bool,'/dental/workcell/rack_stable',qos);self.lock_pub=self.create_publisher(Bool,'/dental/workcell/rack_locked',qos);self.pose_pub=self.create_publisher(PoseStamped,'/dental/workcell/rack_pose',qos)
+        self.sub=self.create_subscription(PoseWithCovarianceStamped,'/dental/perception/rack_pose',self.observation,10)
+        self.command_sub=self.create_subscription(String,'/dental/tools/current',self.command,qos)
+        self.acquire_srv=self.create_service(Trigger,'/dental/workcell/acquire_rack',self.acquire_request,callback_group=self.group)
+        self.lock_srv=self.create_service(SetBool,'/dental/workcell/lock_rack',self.lock_request,callback_group=self.group)
+        self.confirm_srv=self.create_service(Trigger,'/dental/tools/confirm_attached',self.confirm_attached,callback_group=self.group)
+        self.server=ActionServer(self,ChangeTool,'/dental/tools/return_tool',self.deposit,goal_callback=self.goal,cancel_callback=lambda _:CancelResponse.REJECT,callback_group=self.group)
+        self.last_error=0.;self.timer=self.create_timer(.1,self.tick)
+    def wait(self,future,timeout=5):
+        end=time.monotonic()+timeout
+        while rclpy.ok() and not future.done() and time.monotonic()<end:time.sleep(.01)
+        if not future.done():raise RuntimeError('Tool-return dependency timed out; verify physical state before retrying')
+        return future.result()
+    def scene(self):
+        if not self.get.service_is_ready():raise RuntimeError('Waiting for planning scene')
+        req=GetPlanningScene.Request();req.components.components=0x3ff
+        return self.wait(self.get.call_async(req)).scene
+    def apply_scene(self,change):
+        req=ApplyPlanningScene.Request();req.scene=change
+        if not self.wait(self.apply.call_async(req)).success:raise RuntimeError('MoveIt rejected tool/rack scene update')
+    def change(self):
+        from moveit_msgs.msg import PlanningScene
+        p=PlanningScene();p.is_diff=True;p.robot_state.is_diff=True;return p
+    def objects(self,frame,root):
+        body=CollisionObject();body.id='dental_tool_body';body.header.frame_id=frame;body.operation=body.ADD;body.pose=pose(root);body.meshes=[self.body];body.mesh_poses=[pose(np.eye(4))]
+        brush=CollisionObject();brush.id='dental_tool_bristles';brush.header.frame_id=frame;brush.operation=brush.ADD;brush.pose=pose(root)
+        b=self.geometry['brush'];mid=np.eye(4);mid[:3,3]=b['tip_xyz_m'];mid[2,3]+=b['extension_m']/2
+        brush.primitives=[SolidPrimitive(type=SolidPrimitive.CYLINDER,dimensions=[float(b['extension_m']),float(b['envelope_radius_m'])])];brush.primitive_poses=[pose(mid)]
+        return [body,brush]
+    def model(self,attached):
+        change=self.change()
+        for name,rgb in [('dental_tool_body',(.25,.70,.65)),('dental_tool_bristles',(.9,.9,.9))]:
+            colour=ObjectColor();colour.id=name;colour.color.r,colour.color.g,colour.color.b=rgb;colour.color.a=1.;change.object_colors.append(colour)
+        for obj in self.objects('dental_ee_cad_origin' if attached else 'base_link',np.eye(4) if attached else self.rack@self.seat):
+            a=AttachedCollisionObject();a.link_name='dental_ee_cad_origin';a.object=copy.deepcopy(obj)
+            if attached:
+                a.touch_links=['dental_ee_cad_origin','dental_ee_bristles','dental_brush_tip'];change.robot_state.attached_collision_objects.append(a)
+            else:
+                a.object.operation=CollisionObject.REMOVE;change.robot_state.attached_collision_objects.append(a);change.world.collision_objects.append(obj)
+        # Adjacent removable tool/bristle geometry may touch, as in the old URDF.
+        acm=self.scene().allowed_collision_matrix
+        for name in ['dental_tool_body','dental_tool_bristles']:
+            if name not in acm.entry_names:
+                from moveit_msgs.msg import AllowedCollisionEntry
+                acm.entry_names.append(name)
+                for row in acm.entry_values:row.enabled.append(False)
+                acm.entry_values.append(AllowedCollisionEntry(enabled=[False]*len(acm.entry_names)))
+        a,b=[acm.entry_names.index(x) for x in ['dental_tool_body','dental_tool_bristles']];acm.entry_values[a].enabled[b]=True;acm.entry_values[b].enabled[a]=True;change.allowed_collision_matrix=acm
+        self.apply_scene(change)
+        checked=self.scene();ids={a.object.id for a in checked.robot_state.attached_collision_objects};world={a.id for a in checked.world.collision_objects}
+        expected={'dental_tool_body','dental_tool_bristles'}
+        if not (expected<=ids if attached else expected<=world and not expected&ids):raise RuntimeError('Tool attachment scene verification failed')
+        self.model_attached=attached
+        self.state='attached' if attached else 'detached';self.state_pub.publish(String(data=self.state))
+    def move_rack(self,t):
+        change=self.change();obj=CollisionObject();obj.id='tool_rack';obj.header.frame_id='base_link';obj.operation=obj.MOVE;obj.pose=pose(t);change.world.collision_objects=[obj]
+        if self.state=='detached':
+            for obj in self.objects('base_link',t@self.seat):obj.operation=obj.MOVE;change.world.collision_objects.append(obj)
+        self.apply_scene(change);self.rack=t.copy()
+    def observation(self,msg):
+        with self.mutex:self.observe(msg)
+    def observe(self,msg):
+        if self.locked or self.pose_mode!='yolo':return
+        try:
+            age=(self.get_clock().now().nanoseconds-msg.header.stamp.sec*10**9-msg.header.stamp.nanosec)/1e9
+            if msg.header.frame_id!='base_link' or age<-.1 or age>1.:raise ValueError('Stale rack observation')
+            p=msg.pose.pose;t=matrix([p.position.x,p.position.y,p.position.z],[p.orientation.x,p.orientation.y,p.orientation.z,p.orientation.w])
+            if abs(t[2,3]-self.table_z)>.002 or t[2,2]<.999:raise ValueError('Rack not grounded on table')
+            for x in [self.cfg['bounds_min_m'][0],self.cfg['bounds_max_m'][0]]:
+                for y in [self.cfg['bounds_min_m'][1],self.cfg['bounds_max_m'][1]]:
+                    q=np.linalg.inv(self.table)@t@np.array([x,y,0,1.])
+                    if np.any(abs(q[:2])>self.size[:2]/2):raise ValueError('Rack footprint outside worktop')
+            if not np.isfinite(msg.pose.covariance).all() or max(msg.pose.covariance[0],msg.pose.covariance[7])>.000025:raise ValueError('Rack covariance exceeds 5 mm')
+            stamp=msg.header.stamp.sec*10**9+msg.header.stamp.nanosec
+            if stamp<=self.last_stamp:return
+            if self.candidates and (np.linalg.norm(t[:2,3]-self.candidates[0][:2,3])>.003 or np.linalg.norm(t[:3,:3]-self.candidates[0][:3,:3])>.04):self.candidates=[];self.stable=False
+            self.candidates.append(t);self.candidates=self.candidates[-3:];self.last=time.monotonic();self.last_stamp=stamp
+            if len(self.candidates)==3 and self.ready:
+                avg=t.copy();avg[:2,3]=np.mean([x[:2,3] for x in self.candidates],axis=0)
+                if np.linalg.norm(avg[:2,3]-self.rack[:2,3])>.0015 or np.linalg.norm(avg[:3,:3]-self.rack[:3,:3])>.015:self.move_rack(avg)
+                self.stable=True;self.localised=True
+        except Exception as e:self.stable=False;self.candidates=[];self.get_logger().warning('Rack update rejected: '+str(e))
+    def acquire(self):
+        if not self.ready:raise RuntimeError('Tool/rack scene not ready')
+        if self.pose_mode=='preset':self.stable=True;return
+        with self.mutex:
+            self.locked=False;self.stable=False;self.candidates=[];after=self.get_clock().now().nanoseconds;end=time.monotonic()+12
+        while time.monotonic()<end:
+            with self.mutex:
+                if self.stable and self.last_stamp>after:
+                    centre=np.mean([x[:2,3] for x in self.candidates],axis=0)
+                    if max(np.linalg.norm(x[:2,3]-centre) for x in self.candidates)<=.001:
+                        final=self.rack.copy();final[:2,3]=centre
+                        self.move_rack(final);return
+            time.sleep(.05)
+        raise RuntimeError('No fresh stable YOLO/RGB-D rack pose; check rack overlay/model')
+    def acquire_request(self,req,res):
+        if self.busy:res.message='Tool return owns rack localisation';return res
+        try:self.acquire();res.success=True;res.message='Rack pose accepted by MoveIt'
+        except Exception as e:res.message=str(e)
+        return res
+    def lock_request(self,req,res):
+        if self.busy:res.message='Tool return owns the rack lock until withdrawal';return res
+        if req.data and not self.stable:res.message='Rack not stable';return res
+        self.locked=req.data;self.lock_pub.publish(Bool(data=self.locked));res.success=True;return res
+    def command(self,msg):
+        self.last_command=msg.data
+        if self.ready and not self.releasing and not (msg.data=='released' and self.state=='detached') and not (msg.data=='brush' and self.state=='attached'):
+            self.state='unknown';self.state_pub.publish(String(data=self.state))
+            if self.active_motion is not None:self.active_motion.cancel_goal_async()
+    def confirm_attached(self,req,res):
+        if self.busy or self.last_command!='brush':res.message='Physically attach/lock the tool with ChangeTool brush, then confirm';return res
+        try:self.model(True);self.locked=False;res.success=True;res.message='Operator-confirmed attached tool installed in scene'
+        except Exception as e:res.message=str(e)
+        return res
+    def tick(self):
+        try:
+            if not self.ready:
+                if not self.apply.service_is_ready() or not self.get.service_is_ready():return
+                if not any(o.id=='tool_rack' for o in self.scene().world.collision_objects):return
+                self.model(True);self.ready=True
+            if self.pose_mode!='preset' and not self.locked and time.monotonic()-self.last>1.5:self.stable=False
+            now=self.get_clock().now().to_msg();frames=[]
+            for child,t in [('tool_rack',self.rack)]:
+                m=TransformStamped();m.header.frame_id='base_link';m.header.stamp=now;m.child_frame_id=child;m.transform.translation.x,m.transform.translation.y,m.transform.translation.z=t[:3,3].tolist();m.transform.rotation.x,m.transform.rotation.y,m.transform.rotation.z,m.transform.rotation.w=quaternion(t[:3,:3]).tolist();frames.append(m)
+            root=from_transform(self.buf.lookup_transform('base_link','dental_ee_cad_origin',Time()).transform) if self.model_attached else self.rack@self.seat
+            tip=root@matrix(self.geometry['brush']['tip_xyz_m'],[1,0,0,0]);m=TransformStamped();m.header.frame_id='base_link';m.header.stamp=now;m.child_frame_id='dental_tool_tip';m.transform.translation.x,m.transform.translation.y,m.transform.translation.z=tip[:3,3].tolist();m.transform.rotation.x,m.transform.rotation.y,m.transform.rotation.z,m.transform.rotation.w=quaternion(tip[:3,:3]).tolist();frames.append(m);self.tf.sendTransform(frames)
+            self.stable_pub.publish(Bool(data=self.stable));self.lock_pub.publish(Bool(data=self.locked));p=PoseStamped();p.header.frame_id='base_link';p.header.stamp=now;p.pose=pose(self.rack);self.pose_pub.publish(p)
+        except Exception as e:
+            if time.monotonic()-self.last_error>5:
+                self.get_logger().warning('Rack/tool scene: '+str(e));self.last_error=time.monotonic()
+    def goal(self,request):
+        with self.mutex:
+            if not self.allowed or not self.ready or self.busy or self.state!='attached' or not self.localised or request.tool_id!='brush':return GoalResponse.REJECT
+            self.busy=True;return GoalResponse.ACCEPT
+    def phase(self,h,text):h.publish_feedback(ChangeTool.Feedback(phase=text))
+    def move(self,t,kind='ompl'):
+        if self.state=='unknown':raise RuntimeError('Tool state unknown; operator recovery required')
+        g=MoveToPose.Goal();g.execute=True;g.planning_mode=kind;g.target_pose.header.frame_id='base_link';g.target_pose.pose=pose(t)
+        pending=self.motion.send_goal_async(g,feedback_callback=lambda m:setattr(self,'close_started',True) if kind.startswith('rack_') and m.feedback.phase=='EXECUTING' else None)
+        try:accepted=self.wait(pending,8)
+        except Exception:
+            self.close_started=True
+            def cancel_late(f):
+                try:
+                    handle=f.result()
+                    if handle.accepted:handle.cancel_goal_async()
+                except Exception:pass
+            pending.add_done_callback(cancel_late);raise
+        if not accepted.accepted:raise RuntimeError('Motion rejected rack waypoint')
+        self.active_motion=accepted;f=accepted.get_result_async()
+        try:
+            if self.state=='unknown':accepted.cancel_goal_async();raise RuntimeError('Tool state changed during motion acceptance')
+            r=self.wait(f,180).result
+        except Exception:
+            self.close_started=True
+            self.wait(accepted.cancel_goal_async(),3);raise
+        finally:self.active_motion=None
+        if not r.success or not r.executed:raise RuntimeError(r.message)
+    def deposit(self,h):
+        result=ChangeTool.Result();dispatched=False;self.close_started=False
+        try:
+            if not self.stable and self.pose_mode=='preset':self.stable=True
+            # Survey above the last accepted rack pose before any close movement.
+            self.phase(h,'VERIFYING_RACK');tc=from_transform(self.buf.lookup_transform('tool0','camera_color_optical_frame',Time()).transform);current=from_transform(self.buf.lookup_transform('base_link','camera_color_optical_frame',Time()).transform)
+            heading=current[:3,0];heading[2]=0;heading/=np.linalg.norm(heading);down=np.array([0.,0.,-1.]);view=np.eye(4);view[:3,:3]=np.c_[heading,np.cross(down,heading),down];view[:3,3]=self.rack[:3,3]+[0,0,.45]
+            self.move(view@np.linalg.inv(tc));time.sleep(.5);self.acquire()
+            with self.mutex:self.locked=True;self.lock_pub.publish(Bool(data=True))
+            tool_from_cad=from_transform(self.buf.lookup_transform('tool0','dental_ee_cad_origin',Time()).transform)
+            seated=self.rack@self.seat;above=seated.copy();above[2,3]+=.1
+            self.phase(h,'MOVING_ABOVE_RACK');self.move(above@np.linalg.inv(tool_from_cad))
+            self.phase(h,'INSERTING_TOOL');self.move(seated@np.linalg.inv(tool_from_cad),'rack_insert')
+            self.phase(h,'RELEASING_TOOL');self.releasing=True;g=ChangeTool.Goal(tool_id='released');accepted=self.wait(self.servo.send_goal_async(g),5)
+            if not accepted.accepted:raise RuntimeError('Servo rejected release')
+            dispatched=True;r=self.wait(accepted.get_result_async(),12).result
+            if not r.success:raise RuntimeError(r.message)
+            self.model(False);self.releasing=False
+            self.phase(h,'WITHDRAWING_EMPTY');self.move(above@np.linalg.inv(tool_from_cad),'rack_retract')
+            self.locked=False;result.success=True;result.message='Tool released, stored in rack and empty end effector withdrawn'
+        except Exception as e:
+            # An acknowledged command is not a physical release sensor. Ambiguous
+            # outcomes require recovery; never withdraw or issue another servo command.
+            if dispatched or self.close_started:self.state='unknown';self.state_pub.publish(String(data='unknown'))
+            else:self.locked=False
+            result.message='Tool return stopped: '+str(e);self.get_logger().error(result.message)
+        finally:self.releasing=False;self.busy=False
+        if result.success:h.succeed()
+        else:h.abort()
+        return result
+
+def main():
+    rclpy.init();node=RackManager();executor=MultiThreadedExecutor(num_threads=6);executor.add_node(node)
+    try:executor.spin()
+    except KeyboardInterrupt:pass
+    finally:executor.shutdown();node.destroy_node();rclpy.shutdown()

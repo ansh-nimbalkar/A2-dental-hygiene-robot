@@ -45,7 +45,7 @@ from action_msgs.srv import CancelGoal
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, WrenchStamped, Pose
 from sensor_msgs.msg import Image, PointCloud2
 from shape_msgs.msg import SolidPrimitive
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, String
 from std_srvs.srv import SetBool
 from moveit_msgs.srv import ApplyPlanningScene, GetPlanningScene, GetPositionFK
 from moveit_msgs.msg import PlanningSceneComponents
@@ -222,12 +222,15 @@ def eventually(predicate, seconds=6):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--moveit", action="store_true")
+    parser.add_argument("--tool-return", action="store_true", help="Full persistent-blemish cycle then R11 deposit/release on fake hardware")
     parser.add_argument("--brushing", action="store_true",help="Contact strokes and synthetic force-stop checks on fake UR hardware")
     parser.add_argument("--rehearsal",action="store_true",help="Full non-contact brushing rehearsal on fake UR hardware")
     parser.add_argument("--rviz", action="store_true", help="Show the --moveit regression in RViz")
     parser.add_argument("--execution-disabled", action="store_true",
                         help="With --moveit, check the default plan-only workflow and all tooth hovers")
     args = parser.parse_args()
+    if args.tool_return and (not args.moveit or args.execution_disabled):
+        parser.error("--tool-return requires --moveit with fake execution")
     if args.execution_disabled and not args.moveit:
         parser.error("--execution-disabled requires --moveit")
     if args.rviz and not args.moveit:
@@ -288,6 +291,7 @@ def main():
                 config_path=logs/"virtual_brushing.yaml";config_path.write_text(yaml.safe_dump(config))
                 options=["treatment_mode:=brush","brushing_config:="+str(config_path)]
             if args.rehearsal:options=["treatment_mode:=brush_rehearsal"]
+            if args.tool_return:options += ["enable_tool_return:=true"]
             workflow = start("workflow", ["ros2", "launch", "dental_bringup", "fake_workflow.launch.py",
                   "enable_perception:=true", "allow_fake_execution:="+str(not args.execution_disabled).lower(),
                   "launch_rviz:="+str(args.rviz).lower(), "ros_domain_id:=96", "reliable_images:=true"]+options)
@@ -306,6 +310,29 @@ def main():
         deadline = time.monotonic()+60
         time.sleep(3)
         print("Camera subscriber counts:", node.rgb_pub.get_subscription_count(), node.depth_pub.get_subscription_count(), flush=True)
+        if args.tool_return:
+            states=[];phases=[]
+            state_sub=node.monitor.create_subscription(String,"/dental/tools/attachment_state",lambda m:states.append(m.data),QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
+            eventually(lambda:states and states[-1]=='attached',seconds=30)
+            node.scenario='persistent'
+            acquired=wait(cycle.send_goal_async(RunCycle.Goal(execute=True),feedback_callback=lambda m:phases.append(m.feedback.phase)))
+            assert acquired.accepted
+            result=wait(acquired.get_result_async(),600).result
+            assert not result.success and result.treated_count==3 and 'tool deposited' in result.message,result
+            for phase in ['LOCALISING_RACK','INSERTING_TOOL','RELEASING_TOOL','WITHDRAWING_EMPTY','RETURNING_TO_OVERVIEW']:assert phase in phases,phases
+            eventually(lambda:states[-1]=='detached')
+            client=node.monitor.create_client(GetPlanningScene,'/get_planning_scene');req=GetPlanningScene.Request();req.components.components=0x3ff
+            scene=wait(client.call_async(req)).scene
+            assert not scene.robot_state.attached_collision_objects
+            stored={o.id:o for o in scene.world.collision_objects}
+            assert {'dental_tool_body','dental_tool_bristles'}<=stored.keys()
+            body=stored['dental_tool_body'];rack=stored['tool_rack']
+            assert abs(body.pose.position.z-rack.pose.position.z-.187)<1e-6
+            tip=node.buffer.lookup_transform('tool_rack','dental_tool_tip',Time()).transform.translation
+            assert np.linalg.norm([tip.x,tip.y,tip.z-.006])<1e-5,'Detached tip must stay in the rack'
+            assert not wait(cycle.send_goal_async(RunCycle.Goal(execute=True))).accepted,'Empty arm must not start cleaning'
+            print('PASS: three unresolved visits -> rack insert -> servo release -> detached scene -> empty withdrawal -> overview; empty-arm cycle rejected',flush=True)
+            return
         if not args.execution_disabled:
             # No separate world-fixed camera: the arm must first acquire the jaw.
             if not args.moveit:

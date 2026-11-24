@@ -55,10 +55,11 @@ class ToolControlNode final : public rclcpp::Node {
     baud_ = declare_parameter<int>("baud_rate", 9600);
     ack_timeout_sec_ = declare_parameter<double>("ack_timeout_sec", 3.0);
     fake_move_sec_ = declare_parameter<double>("fake_move_sec", 1.0);
+    open_on_goal_ = declare_parameter<bool>("open_serial_on_goal", false);
     tool_ids_ = declare_parameter<std::vector<std::string>>(
-        "tool_ids", std::vector<std::string>{"brush"});
+        "tool_ids", std::vector<std::string>{"brush", "released"});
     tool_angles_ = declare_parameter<std::vector<int64_t>>(
-        "tool_angles", std::vector<int64_t>{90});
+        "tool_angles", std::vector<int64_t>{80, 0});
 
     speed_t speed{};
     const std::set<std::string> unique_ids(tool_ids_.begin(), tool_ids_.end());
@@ -81,7 +82,7 @@ class ToolControlNode final : public rclcpp::Node {
     current_pub_ = create_publisher<std_msgs::msg::String>(
         "/dental/tools/current", rclcpp::QoS(1).reliable().transient_local());
 
-    if (mode_ == "real") {
+    if (mode_ == "real" && !open_on_goal_) {
       openSerial(speed);
     }
 
@@ -123,7 +124,7 @@ class ToolControlNode final : public rclcpp::Node {
       RCLCPP_WARN(get_logger(), "Reject ChangeTool: unknown tool '%s'", goal.tool_id.c_str());
       return rclcpp_action::GoalResponse::REJECT;
     }
-    if (mode_ == "real" && fd_ < 0) {
+    if (mode_ == "real" && fd_ < 0 && !open_on_goal_) {
       RCLCPP_ERROR(get_logger(), "Reject ChangeTool: serial port %s is not open", port_.c_str());
       return rclcpp_action::GoalResponse::REJECT;
     }
@@ -146,6 +147,7 @@ class ToolControlNode final : public rclcpp::Node {
     auto result = std::make_shared<Action::Result>();
     result->success = success;
     result->message = msg;
+    busy_.store(false);
     if (success) {
       RCLCPP_INFO(get_logger(), "[TOOL] SUCCESS: %s", msg.c_str());
       h->succeed(result);
@@ -153,7 +155,6 @@ class ToolControlNode final : public rclcpp::Node {
       RCLCPP_ERROR(get_logger(), "[TOOL] FAILED: %s", msg.c_str());
       h->abort(result);
     }
-    busy_.store(false);
   }
 
   void execute(const std::shared_ptr<GoalHandle> h) {
@@ -169,6 +170,8 @@ class ToolControlNode final : public rclcpp::Node {
       }
       if (stopping_.load()) error = "node shutting down";
     } else {
+      if(fd_<0){speed_t speed{};baudToSpeed(baud_,speed);openSerial(speed);}
+      if(fd_<0){finish(h,false,"Cannot open tool-control serial port");return;}
       phase(h, "WAITING_ACK");
       sendAndWaitAck(angle, error);
     }
@@ -255,6 +258,7 @@ class ToolControlNode final : public rclcpp::Node {
   int baud_{9600};
   double ack_timeout_sec_{3.0};
   double fake_move_sec_{1.0};
+  bool open_on_goal_{false};
   std::vector<std::string> tool_ids_;
   std::vector<int64_t> tool_angles_;
   int fd_{-1};

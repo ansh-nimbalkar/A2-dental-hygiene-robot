@@ -32,6 +32,9 @@
 #include "dental_interfaces/action/treat_target.hpp"
 #include "geometry_msgs/msg/pose.hpp"
 #include "moveit/move_group_interface/move_group_interface.h"
+#include "rack_motion.hpp"
+#include "std_msgs/msg/string.hpp"
+#include "std_msgs/msg/bool.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp_action/rclcpp_action.hpp"
 
@@ -100,6 +103,9 @@ class MotionNode : public rclcpp::Node {
     planning_group_ = get_parameter("planning_group").as_string();
     target_link_ = get_parameter("target_link").as_string();
     brushing_=std::make_unique<dental_motion::BrushingMotion>(*this);
+    if(!has_parameter("enable_tool_return"))declare_parameter<bool>("enable_tool_return",false);
+    tool_state_sub_=create_subscription<std_msgs::msg::String>("/dental/tools/attachment_state",rclcpp::QoS(1).transient_local(),[this](std_msgs::msg::String::ConstSharedPtr m){tool_state_=m->data=="attached"?0:m->data=="detached"?1:2;});
+    rack_lock_sub_=create_subscription<std_msgs::msg::Bool>("/dental/workcell/rack_locked",rclcpp::QoS(1).transient_local(),[this](std_msgs::msg::Bool::ConstSharedPtr m){rack_locked_=m->data;});
 
     // Generic pose motion action.
     move_server_ = rclcpp_action::create_server<MoveAction>(
@@ -113,6 +119,7 @@ class MotionNode : public rclcpp::Node {
             RCLCPP_ERROR(get_logger(),"MoveToPose rejected: contact recovery required before further motion");
             return rclcpp_action::GoalResponse::REJECT;
           }
+          if(get_parameter("enable_tool_return").as_bool() && tool_state_==2)return rclcpp_action::GoalResponse::REJECT;
           if (goal->execute) {
             const auto mode = get_parameter("robot_mode").as_string();
 
@@ -135,7 +142,8 @@ class MotionNode : public rclcpp::Node {
           if (goal->target_pose.header.frame_id.empty() ||
               !valid_pose(goal->target_pose.pose) ||
               (!goal->planning_mode.empty() && goal->planning_mode != "ompl" &&
-               goal->planning_mode != "cartesian")) {
+               goal->planning_mode != "cartesian" &&
+               !(get_parameter("enable_tool_return").as_bool() && (goal->planning_mode=="rack_insert" || goal->planning_mode=="rack_retract")))) {
             RCLCPP_WARN(
                 get_logger(),
                 "MoveToPose rejected: invalid target pose or frame");
@@ -191,6 +199,7 @@ class MotionNode : public rclcpp::Node {
             const rclcpp_action::GoalUUID &,
             std::shared_ptr<const TreatAction::Goal> goal) {
           std::string reason;
+          if(get_parameter("enable_tool_return").as_bool() && tool_state_!=0)return rclcpp_action::GoalResponse::REJECT;
           if(!brushing_->validate(*goal,reason)){RCLCPP_WARN(get_logger(),"TreatTarget rejected: %s",reason.c_str());return rclcpp_action::GoalResponse::REJECT;}
           if(busy_.exchange(true)){RCLCPP_WARN(get_logger(),"TreatTarget rejected: motion node busy");return rclcpp_action::GoalResponse::REJECT;}
           return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
@@ -261,7 +270,7 @@ class MotionNode : public rclcpp::Node {
     // Use the same snapshot for the IK seed and the planning start state.
     // Resolve workcell/tooth frames in MoveIt's scene, and require an exact,
     // collision-free IK solution before fixing the joint-space endpoint.
-    move_group_->setStartState(*state);
+    move_group_->setStartStateToCurrentState();
     using IK = moveit_msgs::srv::GetPositionIK;
     auto client = create_client<IK>("/compute_ik");
     if (!client->wait_for_service(std::chrono::seconds(2))) {
@@ -331,6 +340,7 @@ class MotionNode : public rclcpp::Node {
       seed.setJointGroupPositions(group, seeds[seed_index]);
       seed.enforceBounds(group);
       moveit::core::robotStateToRobotStateMsg(seed, ik.robot_state);
+      ik.robot_state.is_diff=true;  // Preserve the live scene's attached tool.
       auto future = client->async_send_request(request);
       if (future.wait_for(std::chrono::seconds(3)) != std::future_status::ready) {
         client->remove_pending_request(future);
@@ -381,6 +391,7 @@ class MotionNode : public rclcpp::Node {
           probe->avoid_collisions = true;
           probe->waypoints.push_back(continuation.pose);
           moveit::core::robotStateToRobotStateMsg(candidate, probe->start_state);
+          probe->start_state.is_diff=true;
           auto future = cartesian->async_send_request(probe);
           if (future.wait_for(std::chrono::seconds(3)) != std::future_status::ready) {
             cartesian->remove_pending_request(future);
@@ -645,7 +656,9 @@ class MotionNode : public rclcpp::Node {
       bool planning_success = false;
       std::string planning_error;
 
-      if (planning_mode == "cartesian") {
+      if(planning_mode=="rack_insert" || planning_mode=="rack_retract"){
+        planning_success=dental_motion::rack_cartesian(*this,*move_group_,target,planning_mode=="rack_insert",tool_state_==0,rack_locked_,plan,planning_error);
+      } else if (planning_mode == "cartesian") {
         RCLCPP_INFO(
             get_logger(), "Planning Cartesian TCP movement");
 
@@ -845,7 +858,7 @@ class MotionNode : public rclcpp::Node {
       return false;
     }
 
-    move_group_->setStartState(*current_state);
+    move_group_->setStartStateToCurrentState();  // Keep attached bodies in the server's scene.
     move_group_->setPoseReferenceFrame(target.header.frame_id);
 
     // The start of the Cartesian path is the current
@@ -924,6 +937,7 @@ class MotionNode : public rclcpp::Node {
       auto request = std::make_shared<Validity::Request>();
       request->group_name = planning_group_;
       moveit::core::robotStateToRobotStateMsg(timed_trajectory.getWayPoint(i), request->robot_state);
+      request->robot_state.is_diff=true;
       auto future = validity->async_send_request(request);
       if (std::chrono::steady_clock::now() >= deadline ||
           future.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
@@ -941,6 +955,10 @@ class MotionNode : public rclcpp::Node {
   }
 
   std::unique_ptr<dental_motion::BrushingMotion> brushing_;
+  std::atomic<int> tool_state_{2};
+  std::atomic<bool> rack_locked_{false};
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr tool_state_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr rack_lock_sub_;
   std::string planning_group_;
   std::string target_link_;
 

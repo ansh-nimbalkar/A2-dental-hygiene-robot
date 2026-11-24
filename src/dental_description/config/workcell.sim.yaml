@@ -145,7 +145,7 @@ dental_workcell:
         mesh_scale: [0.001, 0.001, 0.001]
 
         # Temporary simulation placement relative to base_link.
-        # The mesh origin is at the bottom centre of the rack.
+        # R11 CAD origin: entrance axis on the bottom plane.
         position_m: [0.35, -0.23, 0.0]
 
         orientation_xyzw: [0.0, 0.0, 0.0, 1.0]
