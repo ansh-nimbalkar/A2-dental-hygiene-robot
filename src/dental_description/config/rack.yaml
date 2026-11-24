@@ -1,11 +1,12 @@
 # R11_motorised_rack_1station_full.stl, native CAD mm -> metres.
-# Keypoints are the four recessed screw centres and the virtual entrance centre.
+# Keypoints are the OUTER LID fasteners at Y=+/-52 mm, Z=68.8 mm.
+# The separate inner pattern at Y=+/-44 mm, Z=64.8 mm is not the labelled lid.
 keypoint_names: [screw_xmin_ymin, screw_xmax_ymin, screw_xmax_ymax, screw_xmin_ymax, entrance]
 keypoints_m:
-  - [-0.027, -0.044, 0.0648]
-  - [0.070, -0.044, 0.0648]
-  - [0.070, 0.044, 0.0648]
-  - [-0.027, 0.044, 0.0648]
+  - [-0.027, -0.052, 0.0688]
+  - [0.070, -0.052, 0.0688]
+  - [0.070, 0.052, 0.0688]
+  - [-0.027, 0.052, 0.0688]
   - [0.0, 0.0, 0.100]
 entrance_m: [0.0, 0.0, 0.100]
 # Confirmed flange-on-rim seat. Tool underside CAD Z=-87 mm meets rim Z=100 mm.

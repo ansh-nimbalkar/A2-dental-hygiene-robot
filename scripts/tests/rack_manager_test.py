@@ -61,7 +61,7 @@ class RackReturnTest(unittest.TestCase):
         self.assertFalse(m.deposit(h).success)
         self.assertEqual(moves,['ompl']);m.model.assert_not_called()
     @patch('dental_tool_control.rack_manager.time.sleep')
-    def test_rack_remains_clamped_until_empty_withdrawal(self,_):
+    def test_rack_remains_clamped_after_empty_withdrawal(self,_):
         m,h,moves=self.setup_manager();m.use_rack_gripper=True;events=[]
         original=m.move
         def move(t,kind='ompl'):events.append(kind);original(t,kind)
@@ -72,7 +72,7 @@ class RackReturnTest(unittest.TestCase):
         m.rack_hold=S(call_async=hold_rack)
         self.assertTrue(m.deposit(h).success)
         self.assertLess(events.index('open'),events.index('rack_insert'))
-        self.assertGreater(events.index('hold'),events.index('rack_retract'))
+        self.assertNotIn('hold',events)
     @patch('dental_tool_control.rack_manager.time.sleep')
     def test_bad_servo_ack_never_withdraws(self,_):
         m,h,moves=self.setup_manager(servo_success=False);r=m.deposit(h)
@@ -98,6 +98,79 @@ class RackReturnTest(unittest.TestCase):
         for state in ['detached','unknown']:
             m.state=state;self.assertEqual(m.goal(S(tool_id='brush')),GoalResponse.REJECT)
         m.state='attached';self.assertEqual(m.goal(S(tool_id='brush')),GoalResponse.ACCEPT)
+    @patch('dental_tool_control.rack_manager.time.sleep')
+    def test_pickup_attaches_only_after_lock_ack_and_opens_rack(self,_):
+        m,h,moves=self.setup_manager();m.state='detached';m.coarse=None;m.parked=m.seat.copy();m.parked[2,3]+=.003
+        events=[];m.bench=lambda client,data,label:events.append(label);m.key=Mock()
+        m.servo.send_goal_async=Mock(side_effect=lambda goal:events.append('servo '+goal.tool_id) or S(accepted=True,get_result_async=lambda:S(result=S(success=True))))
+        original=m.model
+        m.model=Mock(side_effect=lambda attached:events.append('attach') or original(attached))
+        self.assertTrue(m.pickup(h).success)
+        self.assertEqual(moves,['ompl','ompl','rack_pick_insert','rack_pick_retract'])
+        self.assertEqual(events,['Key UNLOCK','servo brush','attach'])
+        self.assertEqual(m.state,'attached');self.assertFalse(m.locked)
+    @patch('dental_tool_control.rack_manager.time.sleep')
+    def test_pickup_bad_ack_never_attaches_or_lifts(self,_):
+        m,h,moves=self.setup_manager(servo_success=False);m.state='detached';m.coarse=None;m.parked=m.seat.copy();m.parked[2,3]+=.003
+        m.bench=Mock();m.key=Mock()
+        self.assertFalse(m.pickup(h).success)
+        m.model.assert_not_called();self.assertNotIn('rack_pick_retract',moves);self.assertEqual(m.state,'unknown')
+    @patch('dental_tool_control.rack_manager.time.sleep')
+    def test_pickup_insertion_fault_never_locks(self,_):
+        m,h,moves=self.setup_manager(fault='rack_pick_insert');m.state='detached';m.coarse=None;m.parked=m.seat.copy();m.parked[2,3]+=.003
+        m.bench=Mock();m.key=Mock();m.servo.send_goal_async=Mock()
+        self.assertFalse(m.pickup(h).success)
+        m.servo.send_goal_async.assert_not_called();m.model.assert_not_called();self.assertEqual(m.state,'unknown')
+    def test_pickup_requires_parked_tool_and_coarse_target(self):
+        m,h,moves=self.setup_manager();m.busy=False;m.coarse=None;m.pose_mode='yolo';m.state='detached'
+        self.assertEqual(m.pick_goal(S(tool_id='brush')),GoalResponse.REJECT)
+        m.coarse=np.array([.35,-.23,0.]);self.assertEqual(m.pick_goal(S(tool_id='brush')),GoalResponse.ACCEPT)
+        m.busy=False;m.state='attached';self.assertEqual(m.pick_goal(S(tool_id='brush')),GoalResponse.REJECT)
+    @patch('dental_tool_control.rack_manager.time.sleep')
+    def test_pickup_and_return_use_same_rack_relative_orientation(self,_):
+        from dental_perception.rack_geometry import matrix
+        m,h,moves=self.setup_manager();m.state='detached';m.coarse=None;m.parked=m.seat.copy();m.parked[2,3]+=.003
+        m.rack=matrix([.4,.1,0],[0,0,np.sin(.65),np.cos(.65)])
+        m.bench=Mock();m.key=Mock();waypoints=[];original=m.move
+        def move(t,kind='ompl'):waypoints.append((kind,t.copy()));original(t,kind)
+        m.move=move
+        self.assertTrue(m.pickup(h).success);m.busy=True
+        self.assertTrue(m.deposit(h).success)
+        pick=next(t for kind,t in waypoints if kind=='rack_pick_insert')
+        returned=next(t for kind,t in waypoints if kind=='rack_insert')
+        np.testing.assert_allclose(pick,returned,atol=1e-12)
+        np.testing.assert_allclose(pick[:3,:3],m.rack[:3,:3],atol=1e-12)
+    def test_coarse_detection_never_installs_a_docking_pose(self):
+        from geometry_msgs.msg import PoseWithCovarianceStamped
+        m,h,moves=self.setup_manager();m.coarse=None;m.coarse_stamp=0;m.coarse_samples=[]
+        m.table=np.eye(4);m.size=np.array([1.6,1.4,.06]);m.table_z=0.
+        m.get_clock=lambda:S(now=lambda:S(nanoseconds=10100000000))
+        m.move_rack=Mock()
+        for index in range(3):
+            msg=PoseWithCovarianceStamped();msg.header.frame_id='base_link';msg.header.stamp.sec=10;msg.header.stamp.nanosec=index*1000
+            msg.pose.pose.position.x=.4+index*.001;msg.pose.pose.position.y=.1
+            msg.pose.pose.orientation.w=1.;m.coarse_observation(msg)
+        np.testing.assert_allclose(m.coarse,[.401,.1,0])
+        m.move_rack.assert_not_called()
+    def test_coarse_detection_outside_worktop_is_rejected(self):
+        from geometry_msgs.msg import PoseWithCovarianceStamped
+        m,h,moves=self.setup_manager();m.coarse=None;m.coarse_stamp=0;m.coarse_samples=[]
+        m.table=np.eye(4);m.size=np.array([1.6,1.4,.06]);m.table_z=0.
+        m.get_clock=lambda:S(now=lambda:S(nanoseconds=10100000000))
+        msg=PoseWithCovarianceStamped();msg.header.frame_id='base_link';msg.header.stamp.sec=10;msg.pose.pose.position.x=5.
+        m.coarse_observation(msg);self.assertIsNone(m.coarse);self.assertEqual(m.coarse_samples,[])
+    @patch('dental_tool_control.rack_manager.time.monotonic',return_value=100.)
+    def test_fine_acquisition_uses_fresh_yaw_despite_scene_deadband(self,_):
+        from dental_perception.rack_geometry import matrix
+        m,h,moves=self.setup_manager();m.pose_mode='yolo';m.candidates=[];m.last_stamp=0
+        m.get_clock=lambda:S(now=lambda:S(nanoseconds=10000000000))
+        m.move_rack=Mock();m.acquire=RackManager.acquire.__get__(m)
+        def fresh(_):
+            m.candidates=[matrix([.35,-.23,0],[0,0,np.sin(yaw/2),np.cos(yaw/2)]) for yaw in [.009,.010,.011]]
+            m.stable=True;m.last_stamp=10000000001
+        with patch('dental_tool_control.rack_manager.time.sleep',side_effect=fresh):m.acquire()
+        final=m.move_rack.call_args.args[0]
+        self.assertAlmostEqual(np.arctan2(final[1,0],final[0,0]),.010)
     def test_late_motion_acceptance_is_cancelled(self):
         m,h,moves=self.setup_manager();m.move=RackManager.move.__get__(m)
         pending=Future();m.motion=Mock();m.motion.send_goal_async.return_value=pending

@@ -1,4 +1,4 @@
-"""R11 scene ownership and guarded tool return; no serial protocol duplication."""
+"""R11 scene ownership and guarded tool pickup/return; no serial protocol duplication."""
 import copy
 import struct
 import threading
@@ -47,7 +47,10 @@ class RackManager(Node):
         self.pose_mode=self.declare_parameter('rack_pose_mode','preset').value
         if self.mode=='real' and self.pose_mode!='yolo':raise ValueError('Real tool return requires live YOLO rack localisation')
         self.allowed=self.declare_parameter('allow_execution',False).value
+        self.pickup_first=self.declare_parameter('pickup_before_cleaning',True).value
         self.use_rack_gripper=self.declare_parameter('use_rack_gripper',True).value
+        if self.pickup_first and not self.use_rack_gripper:
+            raise ValueError('Automatic pickup requires the approved rack gripper; use pickup_before_cleaning=false for the legacy return-only setup')
         self.cfg=yaml.safe_load(Path(self.declare_parameter('rack_config',str(desc/'config/rack.yaml')).value).read_text())
         self.geometry=yaml.safe_load(Path(self.declare_parameter('tool_geometry_file',str(desc/'config/tool_geometry.yaml')).value).read_text())
         scene=yaml.safe_load(Path(self.declare_parameter('workcell_config',str(desc/'config/workcell.sim.yaml')).value).read_text())['dental_workcell']['ros__parameters']['objects']
@@ -60,22 +63,26 @@ class RackManager(Node):
             raise ValueError('Rack release clearance must be 0..10 mm, with at least 100 mm approach')
         self.parked=self.seat.copy()
         if self.use_rack_gripper:self.parked[2,3]+=self.release_clearance
+        self.coarse=None;self.coarse_stamp=0;self.coarse_samples=[]
         self.body=mesh(desc/'meshes/end_effector_v7/tool.stl')
         self.apply=self.create_client(ApplyPlanningScene,'/apply_planning_scene',callback_group=self.group)
         self.get=self.create_client(GetPlanningScene,'/get_planning_scene',callback_group=self.group)
         self.motion=ActionClient(self,MoveToPose,'/dental/motion/move_to_pose',callback_group=self.group)
         self.servo=ActionClient(self,ChangeTool,'/dental/tools/change_tool',callback_group=self.group)
         self.rack_servo=self.create_client(SetBool,'/dental/tools/rack_clamp',callback_group=self.group)
-        self.rack_hold=self.create_client(Trigger,'/dental/tools/rack_hold',callback_group=self.group)
+        self.key=self.create_client(SetBool,'/dental/tools/lock',callback_group=self.group)
         self.buf=Buffer();self.listener=TransformListener(self.buf,self);self.tf=TransformBroadcaster(self)
         qos=QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.state_pub=self.create_publisher(String,'/dental/tools/attachment_state',qos);self.stable_pub=self.create_publisher(Bool,'/dental/workcell/rack_stable',qos);self.lock_pub=self.create_publisher(Bool,'/dental/workcell/rack_locked',qos);self.pose_pub=self.create_publisher(PoseStamped,'/dental/workcell/rack_pose',qos)
         self.sub=self.create_subscription(PoseWithCovarianceStamped,'/dental/perception/rack_pose',self.observation,10)
+        self.coarse_sub=self.create_subscription(PoseWithCovarianceStamped,'/dental/perception/rack_coarse_pose',self.coarse_observation,10)
+        self.coarse_srv=self.create_service(Trigger,'/dental/workcell/acquire_rack_coarse',self.coarse_request,callback_group=self.group)
         self.command_sub=self.create_subscription(String,'/dental/tools/current',self.command,qos)
         self.acquire_srv=self.create_service(Trigger,'/dental/workcell/acquire_rack',self.acquire_request,callback_group=self.group)
         self.lock_srv=self.create_service(SetBool,'/dental/workcell/lock_rack',self.lock_request,callback_group=self.group)
         self.confirm_srv=self.create_service(Trigger,'/dental/tools/confirm_attached',self.confirm_attached,callback_group=self.group)
         self.server=ActionServer(self,ChangeTool,'/dental/tools/return_tool',self.deposit,goal_callback=self.goal,cancel_callback=lambda _:CancelResponse.REJECT,callback_group=self.group)
+        self.pick_server=ActionServer(self,ChangeTool,'/dental/tools/pick_tool',self.pickup,goal_callback=self.pick_goal,cancel_callback=lambda _:CancelResponse.REJECT,callback_group=self.group)
         self.last_error=0.;self.timer=self.create_timer(.1,self.tick)
     def wait(self,future,timeout=5):
         end=time.monotonic()+timeout
@@ -151,6 +158,86 @@ class RackManager(Node):
                 if np.linalg.norm(avg[:2,3]-self.rack[:2,3])>.0015 or np.linalg.norm(avg[:3,:3]-self.rack[:3,:3])>.015:self.move_rack(avg)
                 self.stable=True;self.localised=True
         except Exception as e:self.stable=False;self.candidates=[];self.get_logger().warning('Rack update rejected: '+str(e))
+    def coarse_observation(self,msg):
+        with self.mutex:
+            age=(self.get_clock().now().nanoseconds-msg.header.stamp.sec*10**9-msg.header.stamp.nanosec)/1e9
+            p=msg.pose.pose.position
+            if msg.header.frame_id!='base_link' or not -.1<=age<=1. or not np.isfinite([p.x,p.y,p.z]).all():return
+            if abs(p.z-self.table_z)>.002:return
+            local=np.linalg.inv(self.table)@np.array([p.x,p.y,p.z,1.])
+            if np.any(abs(local[:2])>self.size[:2]/2-.08):return
+            stamp=msg.header.stamp.sec*10**9+msg.header.stamp.nanosec
+            if stamp<=self.coarse_stamp:return
+            point=np.array([p.x,p.y,p.z])
+            if self.coarse_samples and np.linalg.norm(point-self.coarse_samples[0])>.025:self.coarse_samples=[]
+            self.coarse_samples.append(point);self.coarse_samples=self.coarse_samples[-3:]
+            self.coarse_stamp=stamp
+            if len(self.coarse_samples)==3:self.coarse=np.mean(self.coarse_samples,axis=0)
+    def coarse_request(self,req,res):
+        if self.busy:res.message='Tool exchange owns rack acquisition';return res
+        if not self.ready:res.message='Tool/rack scene not ready';return res
+        if self.pose_mode=='preset':self.coarse=self.rack[:3,3].copy();res.success=True;res.message='Preset coarse rack location';return res
+        with self.mutex:
+            after=self.get_clock().now().nanoseconds;self.coarse_samples=[];self.coarse=None
+        end=time.monotonic()+12
+        while time.monotonic()<end:
+            with self.mutex:
+                if self.coarse is not None and self.coarse_stamp>after:
+                    res.success=True;res.message='Fresh coarse rack target; fine acquisition still required';return res
+            time.sleep(.05)
+        res.message='No fresh coarse rack detection/depth in overview; check rack overlay';return res
+    def survey(self,h,pickup=False):
+        self.phase(h,'FINE_LOCALISING_RACK')
+        tc=from_transform(self.buf.lookup_transform('tool0','camera_color_optical_frame',Time()).transform)
+        tool_from_cad=from_transform(self.buf.lookup_transform('tool0','dental_ee_cad_origin',Time()).transform)
+        # Use the fixed rack/CAD docking axes, never the incoming wrist heading.
+        aligned=self.rack@self.seat@np.linalg.inv(tool_from_cad)@tc
+        heading=aligned[:3,0].copy();heading[2]=0;heading/=np.linalg.norm(heading)
+        down=np.array([0.,0.,-1.]);view=np.eye(4);view[:3,:3]=np.c_[heading,np.cross(down,heading),down]
+        centre=self.coarse if pickup and self.coarse is not None else self.rack[:3,3]
+        view[:3,3]=centre+[0,0,.45]
+        self.move(view@np.linalg.inv(tc));time.sleep(.5);self.acquire()
+        with self.mutex:self.locked=True;self.lock_pub.publish(Bool(data=True))
+        return tool_from_cad
+    def bench(self,client,data,label):
+        if not client.wait_for_service(timeout_sec=3.):raise RuntimeError(label+' service unavailable')
+        response=self.wait(client.call_async(SetBool.Request(data=data)),6)
+        if not response.success:raise RuntimeError(label+': '+response.message)
+    def select_servo(self,tool_id):
+        self.releasing=True
+        accepted=self.wait(self.servo.send_goal_async(ChangeTool.Goal(tool_id=tool_id)),5)
+        if not accepted.accepted:raise RuntimeError('Servo rejected '+tool_id)
+        result=self.wait(accepted.get_result_async(),15).result
+        if not result.success:raise RuntimeError(result.message)
+    def pick_goal(self,request):
+        with self.mutex:
+            if not self.allowed or not self.ready or self.busy or self.state!='detached' or request.tool_id!='brush' or (self.coarse is None and self.pose_mode!='preset'):return GoalResponse.REJECT
+            self.busy=True;return GoalResponse.ACCEPT
+    def pickup(self,h):
+        result=ChangeTool.Result();self.close_started=False;dispatched=False
+        try:
+            tool_from_cad=self.survey(h,pickup=True)
+            above=self.rack@self.seat;above[2,3]+=self.approach_distance
+            seated=self.rack@self.parked
+            self.phase(h,'MOVING_ABOVE_STORED_TOOL');self.move(above@np.linalg.inv(tool_from_cad))
+            # Opening serial here is safe: the arm is empty and the stored tool
+            # is supported. Initialise the key before using the rack service.
+            self.phase(h,'PREPARING_PICKUP');dispatched=True
+            self.bench(self.key,False,'Key UNLOCK')
+            if self.use_rack_gripper:self.bench(self.rack_servo,True,'Rack CLAMP')
+            self.phase(h,'INSERTING_EMPTY');self.move(seated@np.linalg.inv(tool_from_cad),'rack_pick_insert')
+            self.phase(h,'LOCKING_TOOL');self.select_servo('brush')
+            self.model(True);self.releasing=False
+            self.phase(h,'WITHDRAWING_TOOL');self.move(above@np.linalg.inv(tool_from_cad),'rack_pick_retract')
+            self.locked=False;result.success=True;result.message='Tool locked, rack opened and attached tool withdrawn'
+        except Exception as e:
+            if dispatched or self.close_started:self.state='unknown';self.state_pub.publish(String(data='unknown'))
+            else:self.locked=False
+            result.message='Tool pickup stopped: '+str(e);self.get_logger().error(result.message)
+        finally:self.releasing=False;self.busy=False
+        if result.success:h.succeed()
+        else:h.abort()
+        return result
     def acquire(self):
         if not self.ready:raise RuntimeError('Tool/rack scene not ready')
         if self.pose_mode=='preset':self.stable=True;return
@@ -161,7 +248,9 @@ class RackManager(Node):
                 if self.stable and self.last_stamp>after:
                     centre=np.mean([x[:2,3] for x in self.candidates],axis=0)
                     if max(np.linalg.norm(x[:2,3]-centre) for x in self.candidates)<=.001:
-                        final=self.rack.copy();final[:2,3]=centre
+                        final=self.candidates[-1].copy();final[:2,3]=centre
+                        yaw=np.arctan2(np.mean([x[1,0] for x in self.candidates]),np.mean([x[0,0] for x in self.candidates]))
+                        c,s=np.cos(yaw),np.sin(yaw);final[:3,:3]=[[c,-s,0],[s,c,0],[0,0,1]]
                         self.move_rack(final);return
             time.sleep(.05)
         raise RuntimeError('No fresh stable YOLO/RGB-D rack pose; check rack overlay/model')
@@ -189,7 +278,9 @@ class RackManager(Node):
             if not self.ready:
                 if not self.apply.service_is_ready() or not self.get.service_is_ready():return
                 if not any(o.id=='tool_rack' for o in self.scene().world.collision_objects):return
-                self.model(True);self.ready=True
+                expected='none' if self.pickup_first else 'brush'
+                if self.last_command!=expected:raise RuntimeError('Initial tool controller state must be '+expected+' before installing scene')
+                self.model(not self.pickup_first);self.ready=True
             if self.pose_mode!='preset' and not self.locked and time.monotonic()-self.last>1.5:self.stable=False
             now=self.get_clock().now().to_msg();frames=[]
             for child,t in [('tool_rack',self.rack)]:
@@ -232,31 +323,18 @@ class RackManager(Node):
         result=ChangeTool.Result();dispatched=False;self.close_started=False
         try:
             if not self.stable and self.pose_mode=='preset':self.stable=True
-            # Survey above the last accepted rack pose before any close movement.
-            self.phase(h,'VERIFYING_RACK');tc=from_transform(self.buf.lookup_transform('tool0','camera_color_optical_frame',Time()).transform);current=from_transform(self.buf.lookup_transform('base_link','camera_color_optical_frame',Time()).transform)
-            heading=current[:3,0];heading[2]=0;heading/=np.linalg.norm(heading);down=np.array([0.,0.,-1.]);view=np.eye(4);view[:3,:3]=np.c_[heading,np.cross(down,heading),down];view[:3,3]=self.rack[:3,3]+[0,0,.45]
-            self.move(view@np.linalg.inv(tc));time.sleep(.5);self.acquire()
-            with self.mutex:self.locked=True;self.lock_pub.publish(Bool(data=True))
-            tool_from_cad=from_transform(self.buf.lookup_transform('tool0','dental_ee_cad_origin',Time()).transform)
+            tool_from_cad=self.survey(h)
             seated=self.rack@self.seat;above=seated.copy();above[2,3]+=self.approach_distance
             release=seated.copy();release[2,3]+=self.release_clearance
             if self.use_rack_gripper:
                 self.phase(h,'OPENING_RACK')
-                if not self.rack_servo.wait_for_service(timeout_sec=3.):raise RuntimeError('Rack gripper service unavailable')
-                response=self.wait(self.rack_servo.call_async(SetBool.Request(data=False)),6)
-                if not response.success:raise RuntimeError('Rack opening failed: '+response.message)
+                self.bench(self.rack_servo,False,'Rack OPEN')
             self.phase(h,'MOVING_ABOVE_RACK');self.move(above@np.linalg.inv(tool_from_cad))
             self.phase(h,'INSERTING_TOOL');self.move(release@np.linalg.inv(tool_from_cad),'rack_insert')
-            self.phase(h,'RELEASING_TOOL');self.releasing=True;g=ChangeTool.Goal(tool_id='none');accepted=self.wait(self.servo.send_goal_async(g),5)
-            if not accepted.accepted:raise RuntimeError('Servo rejected release')
-            dispatched=True;r=self.wait(accepted.get_result_async(),12).result
-            if not r.success:raise RuntimeError(r.message)
+            self.phase(h,'RELEASING_TOOL');dispatched=True;self.select_servo('none')
             self.model(False);self.releasing=False
             self.phase(h,'WITHDRAWING_EMPTY');self.move(above@np.linalg.inv(tool_from_cad),'rack_retract')
-            if self.use_rack_gripper:
-                self.phase(h,'HOLDING_STORED_TOOL')
-                response=self.wait(self.rack_hold.call_async(Trigger.Request()),6)
-                if not response.success:raise RuntimeError('Rack HOLD failed: '+response.message)
+            # Rack stays CLAMPED until the next pickup's key LOCK succeeds.
             self.locked=False;result.success=True;result.message='Tool released, stored in rack and empty end effector withdrawn'
         except Exception as e:
             # An acknowledged command is not a physical release sensor. Ambiguous

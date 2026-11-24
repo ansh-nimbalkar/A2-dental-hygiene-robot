@@ -46,23 +46,7 @@ def grounded_pose(pixels,confidence,cad,k,d,base_from_camera,table_z=0.,max_erro
     return out,rms
 
 
-def depth_support(depth,pixels,cad,confidence,k,d,base_from_camera,tolerance=.010):
-    """Check actual screw surfaces, never the empty centre of the round entrance."""
-    support=0
-    for pixel,point,score in zip(pixels[:4],cad[:4],confidence[:4]):
-        if score<.5:continue
-        x,y=np.rint(pixel).astype(int);x0,x1=max(0,x-2),min(depth.shape[1],x+3);y0,y1=max(0,y-2),min(depth.shape[0],y+3)
-        if x0>=x1 or y0>=y1:continue
-        yy,xx=np.mgrid[y0:y1,x0:x1];z=depth[y0:y1,x0:x1].reshape(-1);valid=np.isfinite(z)&(z>0)
-        if valid.sum()<4:continue
-        rays=np.c_[cv2.undistortPoints(np.c_[xx.ravel(),yy.ravel()].astype(float),k,d).reshape(-1,2),np.ones(len(z))]
-        world=(rays[valid]*z[valid,None])@base_from_camera[:3,:3].T+base_from_camera[:3,3]
-        if abs(np.median(world[:,2])-point[2])<=tolerance:support+=1
-    if support<2:raise ValueError(f'Insufficient registered rack surface depth: {support}/4 screws')
-    return support
-
-
-def decode_pose_output(output,shape,original_shape,keypoints=5,threshold=.6):
+def decode_pose_output(output,shape,original_shape,keypoints=5,threshold=.6,with_box=False):
     """YOLOv8 pose ONNX, single class; export without NMS or dynamic shapes."""
     a=np.asarray(output).squeeze()
     channels=5+keypoints*3
@@ -79,7 +63,102 @@ def decode_pose_output(output,shape,original_shape,keypoints=5,threshold=.6):
     scale=min(side/w,side/h);pad=np.array([(side-round(w*scale))//2,(side-round(h*scale))//2])
     pts=row[5:].reshape(keypoints,3).copy();pts[:,:2]=(pts[:,:2]-pad)/scale
     if not np.isfinite(pts).all():raise ValueError('Non-finite rack keypoints')
-    return pts[:,:2],pts[:,2],float(row[4])
+    result=(pts[:,:2],pts[:,2],float(row[4]))
+    box=np.r_[(row[:2]-row[2:4]/2-pad)/scale,row[2:4]/scale]
+    return (*result,box) if with_box else result
+
+
+def rack_cloud(depth,box,k,d,base):
+    """Registered metric samples inside the detected object, without hole filling."""
+    x,y,w,h=box
+    x0,x1=max(0,int(x)),min(depth.shape[1],int(np.ceil(x+w)))
+    y0,y1=max(0,int(y)),min(depth.shape[0],int(np.ceil(y+h)))
+    if x0>=x1 or y0>=y1:raise ValueError('Rack bounding box is outside the image')
+    yy,xx=np.mgrid[y0:y1,x0:x1];z=depth[y0:y1,x0:x1].ravel()
+    good=np.isfinite(z)&(z>.15)&(z<1.5)
+    if good.sum()<150:raise ValueError('Insufficient valid depth inside rack detection')
+    rays=np.c_[cv2.undistortPoints(np.c_[xx.ravel()[good],yy.ravel()[good]].astype(float),k,d).reshape(-1,2),np.ones(good.sum())]
+    return (rays*z[good,None])@base[:3,:3].T+base[:3,3]
+
+
+def coarse_rack_pose(depth,box,k,d,base,table_z):
+    cloud=rack_cloud(depth,box,k,d,base)
+    top=cloud[abs(cloud[:,2]-table_z-.100)<.012]
+    if len(top)<100:raise ValueError('No rack-height surface in the detection')
+    pose=np.eye(4);pose[:2,3]=np.median(top[:,:2],axis=0);pose[2,3]=table_z
+    return pose
+
+
+def fine_rack_pose(depth,box,k,d,base,table_z):
+    """Near-vertical CAD fit from the top annulus and asymmetric lid footprint.
+
+    Learned landmarks do not set docking coordinates. The 41 mm outer rim fixes
+    XY; the 105 x 112 mm lid and its offset fix yaw, including the 180 degree
+    ambiguity. Both height bands and at least three lid corners must be supported.
+    The empty entrance contributes no depth samples.
+    """
+    if base[2,2]>-.94:raise ValueError('Fine rack view must be within 20 degrees of vertical')
+    cloud=rack_cloud(depth,box,k,d,base)
+    top=cloud[abs(cloud[:,2]-table_z-.100)<.004]
+    if len(top)<150:raise ValueError('Rack upper rim depth missing or height inconsistent with table')
+    # Rasterise in the tabletop plane; morphology removes isolated depth speckles.
+    resolution=.00075
+    centre=np.median(top[:,:2],axis=0)
+    def raster(points,origin,half):
+        side=int(np.ceil(2*half/resolution))+1
+        indices=np.rint((points-origin+half)/resolution).astype(int)
+        good=(indices>=0).all(1)&(indices<side).all(1)
+        mask=np.zeros((side,side),np.uint8);mask[indices[good,1],indices[good,0]]=255
+        mask=cv2.morphologyEx(mask,cv2.MORPH_CLOSE,np.ones((3,3),np.uint8))
+        count,labels,stats,_=cv2.connectedComponentsWithStats(mask)
+        if count<2:raise ValueError('No connected rack surface')
+        best=1+np.argmax(stats[1:,cv2.CC_STAT_AREA]);mask=(labels==best).astype(np.uint8)*255
+        return mask
+    half=.075;mask=raster(top[:,:2],centre,half)
+    contours,_=cv2.findContours(mask,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_NONE)
+    boundary=max(contours,key=cv2.contourArea).reshape(-1,2)*resolution+centre-half
+    if len(boundary)<100:raise ValueError('Incomplete upper rack rim')
+    # Free circle first detects wrong-size objects; robust fixed-radius refinement
+    # then supplies the entrance axis independently of the network keypoints.
+    a=np.c_[2*boundary,np.ones(len(boundary))];b=(boundary**2).sum(1)
+    fit=np.linalg.lstsq(a,b,rcond=None)[0];c=fit[:2]
+    radius=np.sqrt(max(0.,fit[2]+c@c))
+    if abs(radius-.041)>.002:raise ValueError(f'Rack outer rim radius {radius*1000:.1f} mm differs from CAD')
+    for _ in range(12):
+        delta=c-boundary;length=np.linalg.norm(delta,axis=1);residual=length-.041
+        weight=np.minimum(1.,.0008/np.maximum(abs(residual),1e-8))
+        step=np.linalg.lstsq(delta/length[:,None]*weight[:,None],-residual*weight,rcond=None)[0];c+=step
+        if np.linalg.norm(step)<1e-7:break
+    delta=boundary-c;residual=np.linalg.norm(delta,axis=1)-.041;good=abs(residual)<.0012
+    bins=np.unique(np.floor((np.arctan2(delta[good,1],delta[good,0])+np.pi)*24/(2*np.pi)).astype(int))
+    if good.mean()<.8 or len(bins)<22:raise ValueError('Incomplete/inconsistent rack outer rim; obtain an unobstructed view')
+    # Confirm material in the annulus rather than a filled disk or a table patch.
+    distance=np.linalg.norm(top[:,:2]-c,axis=1)
+    if np.mean((distance>.026)&(distance<.043))<.85:raise ValueError('Rack annulus depth does not match the CAD entrance')
+    lid=cloud[(abs(cloud[:,2]-table_z-.0688)<.004)&(np.linalg.norm(cloud[:,:2]-c,axis=1)<.11)]
+    if len(lid)<150:raise ValueError('Rack lid depth insufficient to resolve docking orientation')
+    half=.115;mask=raster(lid[:,:2],c,half)
+    yy,xx=np.nonzero(mask);points=np.c_[xx,yy]*resolution+c-half
+    rect=cv2.minAreaRect(points.astype(np.float32));angle=np.deg2rad(rect[2])
+    points=points[::max(1,int(np.ceil(len(points)/2500)))]
+    field=cv2.distanceTransform(255-mask,cv2.DIST_L2,5)*resolution
+    corners=np.array([[-.031,-.056],[.074,-.056],[.074,.056],[-.031,.056]])
+    candidates=[]
+    for quadrant in range(4):
+        for yaw in angle+quadrant*np.pi/2+np.deg2rad(np.arange(-8,8.01,.25)):
+            co,si=np.cos(yaw),np.sin(yaw);rot=np.array([[co,-si],[si,co]])
+            local=(points-c)@rot
+            outside=np.maximum(np.maximum(np.array([-.031,-.056])-local,local-np.array([.074,.056])),0)
+            indexes=np.rint(((corners@rot.T)+half)/resolution).astype(int)
+            errors=field[indexes[:,1],indexes[:,0]]
+            score=np.mean(np.minimum(np.linalg.norm(outside,axis=1),.010)**2)+np.mean(np.sort(np.minimum(errors,.010))[:3]**2)
+            candidates.append((score,yaw,errors))
+    candidates.sort(key=lambda a:a[0]);score,yaw,errors=candidates[0]
+    if np.count_nonzero(errors<=.003)<3 or np.sqrt(score)>.002:raise ValueError('Rack lid corners/footprint do not match CAD; orientation not verified')
+    alternatives=[x[0] for x in candidates if abs(np.arctan2(np.sin(x[1]-yaw),np.cos(x[1]-yaw)))>np.deg2rad(15)]
+    if alternatives and min(alternatives)<score+(.0015**2):raise ValueError('Rack docking yaw ambiguous')
+    co,si=np.cos(yaw),np.sin(yaw);pose=np.eye(4);pose[:3,:3]=[[co,-si,0],[si,co,0],[0,0,1]];pose[:2,3]=c;pose[2,3]=table_z
+    return pose,float(np.sqrt(np.mean(residual[good]**2)))
 
 
 def refine_entrance(image, rack, k, d, base_from_camera):

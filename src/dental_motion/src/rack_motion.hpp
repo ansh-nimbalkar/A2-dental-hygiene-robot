@@ -19,7 +19,7 @@ inline Eigen::Isometry3d rack_pose(const geometry_msgs::msg::Pose &p) {
 }
 inline bool rack_cartesian(
     rclcpp::Node &node, moveit::planning_interface::MoveGroupInterface &group,
-    const geometry_msgs::msg::PoseStamped &target, bool inserting, bool locked,
+    const geometry_msgs::msg::PoseStamped &target, bool inserting, bool pickup, bool locked,
     moveit::planning_interface::MoveGroupInterface::Plan &plan,
     std::string &error) {
   try {
@@ -61,7 +61,7 @@ inline bool rack_cartesian(
         std::any_of(attachments.begin(), attachments.end(), [](const auto &a) {
           return a.object.id == "dental_tool_body";
         });
-    if (attached != inserting)
+    if (attached != (inserting != pickup))
       throw std::runtime_error("Rack insertion/withdrawal disagrees with the "
                                "verified tool attachment in MoveIt");
     planning_scene::PlanningScene scene(model);
@@ -97,12 +97,12 @@ inline bool rack_cartesian(
     auto normal_acm = scene.getAllowedCollisionMatrix();
     auto contact_acm = normal_acm;
     const double stored_z =
-        inserting
+        attached
             ? .187
             : (rack.inverse() * scene.getFrameTransform("dental_tool_body"))
                   .translation()
                   .z();
-    if (inserting)
+    if (attached)
       contact_acm.setEntry("dental_tool_body", "tool_rack", true);
     else
       contact_acm.setEntry("dental_ee_cad_origin", "dental_tool_body", true);
@@ -112,7 +112,7 @@ inline bool rack_cartesian(
       s->setJointGroupPositions(g, q);
       s->update();
       const auto pose = rack.inverse() * s->getGlobalLinkTransform(cad);
-      const bool contact = inserting
+      const bool contact = attached
                                ? pose.translation().z() <= .1871
                                : pose.translation().z() <= stored_z + .030;
       scene.getAllowedCollisionMatrixNonConst() =

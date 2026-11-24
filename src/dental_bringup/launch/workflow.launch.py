@@ -169,6 +169,7 @@ def _setup(context):
                 "allow_execution_requests": ParameterValue(allow_execution, value_type=bool),
                 "robot_mode": mode,
                 "enable_tool_return": tool_return,
+                "pickup_before_cleaning": ParameterValue(LaunchConfiguration("pickup_before_cleaning"), value_type=bool),
                 "brush_tip_calibrated": tool_geometry["brush"].get("calibrated") is True,
                 "marker_layout_verified": perception_config.get("marker_layout_verified") is True,
                 "workcell_calibrated": config.get("profile") == "real" and config.get("calibrated") is True,
@@ -185,13 +186,14 @@ def tool_nodes(context, enabled, fake, workcell_path, geometry_file, config):
     shared = {"robot_mode": "fake" if fake else "real", "rack_pose_mode": pose_mode,
               "rack_config": LaunchConfiguration("rack_config"),
               "use_rack_gripper": ParameterValue(LaunchConfiguration("use_rack_gripper"), value_type=bool),
-              "tool_geometry_file": geometry_file, "workcell_config": workcell_path}
+              "tool_geometry_file": geometry_file, "workcell_config": workcell_path,
+              "pickup_before_cleaning": ParameterValue(LaunchConfiguration("pickup_before_cleaning"), value_type=bool)}
     tabletop = config["objects"]["tabletop"]
     return [
         Node(package="dental_tool_control", executable="tool_control_node", output="screen",
              parameters=[str(Path(get_package_share_directory("dental_tool_control"))/"config/tool_control.yaml"),
                          {"robot_mode": "fake" if fake else "real", "use_motion": False, "defer_rack_hold": True,
-                          "initial_tool": "brush",
+                          "initial_tool": "none" if LaunchConfiguration("pickup_before_cleaning").perform(context)=="true" else "brush",
                           "use_rack_gripper": ParameterValue(LaunchConfiguration("use_rack_gripper"), value_type=bool),
                           "serial_port": LaunchConfiguration("tool_serial_port"),
                           "open_serial_on_goal": True}]),
@@ -215,7 +217,9 @@ def generate_launch_description():
         DeclareLaunchArgument("tool_geometry_file", default_value=str(Path(get_package_share_directory("dental_description")) / "config/tool_geometry.yaml")),
         DeclareLaunchArgument("enable_perception", default_value="false", choices=["true", "false"]),
         DeclareLaunchArgument("enable_tool_return", default_value="false", choices=["true", "false"],
-                              description="Localise R11 rack and deposit brush after cleaning; starts tool control"),
+                              description="Localise R11 rack, pick up brush, clean and return tool; starts tool control"),
+        DeclareLaunchArgument("pickup_before_cleaning", default_value="true", choices=["true", "false"],
+                              description="Start empty with parked tool; false retains the earlier return-only cycle"),
         DeclareLaunchArgument("rack_config", default_value=str(Path(get_package_share_directory("dental_description")) / "config/rack.yaml")),
         DeclareLaunchArgument("rack_model", default_value="", description="Trained YOLOv8 pose ONNX; required for live rack localisation"),
         DeclareLaunchArgument("use_rack_gripper", default_value="true", choices=["true", "false"],

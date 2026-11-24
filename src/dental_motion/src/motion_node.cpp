@@ -146,7 +146,7 @@ class MotionNode : public rclcpp::Node {
               !valid_pose(goal->target_pose.pose) ||
               (!goal->planning_mode.empty() && goal->planning_mode != "ompl" &&
                goal->planning_mode != "cartesian" &&
-               !(get_parameter("enable_tool_return").as_bool() && (goal->planning_mode=="rack_insert" || goal->planning_mode=="rack_retract")))) {
+               !(get_parameter("enable_tool_return").as_bool() && (goal->planning_mode=="rack_insert" || goal->planning_mode=="rack_retract" || goal->planning_mode=="rack_pick_insert" || goal->planning_mode=="rack_pick_retract")))) {
             RCLCPP_WARN(
                 get_logger(),
                 "MoveToPose rejected: invalid target pose or frame");
@@ -659,8 +659,8 @@ class MotionNode : public rclcpp::Node {
       bool planning_success = false;
       std::string planning_error;
 
-      if(planning_mode=="rack_insert" || planning_mode=="rack_retract"){
-        planning_success=dental_motion::rack_cartesian(*this,*move_group_,target,planning_mode=="rack_insert",rack_locked_,plan,planning_error);
+      if(planning_mode=="rack_insert" || planning_mode=="rack_retract" || planning_mode=="rack_pick_insert" || planning_mode=="rack_pick_retract"){
+        planning_success=dental_motion::rack_cartesian(*this,*move_group_,target,planning_mode=="rack_insert" || planning_mode=="rack_pick_insert",planning_mode=="rack_pick_insert" || planning_mode=="rack_pick_retract",rack_locked_,plan,planning_error);
       } else if (planning_mode == "cartesian") {
         RCLCPP_INFO(
             get_logger(), "Planning Cartesian TCP movement");

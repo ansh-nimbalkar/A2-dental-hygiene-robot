@@ -317,13 +317,13 @@ def main():
         if args.tool_return:
             states=[];phases=[]
             state_sub=node.monitor.create_subscription(String,"/dental/tools/attachment_state",lambda m:states.append(m.data),QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
-            eventually(lambda:states and states[-1]=='attached',seconds=30)
+            eventually(lambda:states and states[-1]=='detached',seconds=30)
             node.scenario='persistent'
             acquired=wait(cycle.send_goal_async(RunCycle.Goal(execute=True),feedback_callback=lambda m:phases.append(m.feedback.phase)))
             assert acquired.accepted
             result=wait(acquired.get_result_async(),600).result
             assert not result.success and result.treated_count==3 and 'tool deposited' in result.message,result
-            for phase in ['LOCALISING_RACK','INSERTING_TOOL','RELEASING_TOOL','WITHDRAWING_EMPTY','RETURNING_TO_OVERVIEW']:assert phase in phases,phases
+            for phase in ['COARSE_LOCALISING_RACK','INSERTING_EMPTY','LOCKING_TOOL','WITHDRAWING_TOOL','RETURNING_TO_OVERVIEW_WITH_TOOL','INSERTING_TOOL','RELEASING_TOOL','WITHDRAWING_EMPTY','RETURNING_TO_OVERVIEW']:assert phase in phases,phases
             eventually(lambda:states[-1]=='detached')
             client=node.monitor.create_client(GetPlanningScene,'/get_planning_scene');req=GetPlanningScene.Request();req.components.components=0x3ff
             scene=wait(client.call_async(req)).scene
@@ -336,8 +336,15 @@ def main():
             assert abs(body.pose.position.z-rack.pose.position.z-parked_height)<1e-6
             tip=node.buffer.lookup_transform('tool_rack','dental_tool_tip',Time()).transform.translation
             assert np.linalg.norm([tip.x,tip.y,tip.z-(.006+rack_cfg['release_clearance_m'])])<1e-5,'Detached tip must stay in the rack'
-            assert not wait(cycle.send_goal_async(RunCycle.Goal(execute=True))).accepted,'Empty arm must not start cleaning'
-            print('PASS: three unresolved visits -> rack insert -> servo release -> detached scene -> empty withdrawal -> overview; empty-arm cycle rejected',flush=True)
+            assert 'attached' in states,'Pickup must attach the tool before treatment'
+            node.scenario='clean';phases.clear()
+            second=wait(cycle.send_goal_async(RunCycle.Goal(execute=True),feedback_callback=lambda m:phases.append(m.feedback.phase)))
+            assert second.accepted,'Parked tool must support another complete cycle'
+            repeated=wait(second.get_result_async(),600).result
+            assert repeated.success and repeated.treated_count==0,repeated
+            assert 'LOCKING_TOOL' in phases and 'RELEASING_TOOL' in phases
+            eventually(lambda:states[-1]=='detached')
+            print('PASS: empty startup -> coarse/fine rack -> pickup -> three unresolved cleaning visits -> return -> empty overview; second pickup/clean/return cycle succeeded',flush=True)
             return
         if not args.execution_disabled:
             # No separate world-fixed camera: the arm must first acquire the jaw.

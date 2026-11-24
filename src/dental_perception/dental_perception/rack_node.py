@@ -14,7 +14,7 @@ from sensor_msgs.msg import Image,CameraInfo
 from geometry_msgs.msg import PoseWithCovarianceStamped
 from tf2_ros import Buffer,TransformListener
 from ament_index_python.packages import get_package_share_directory
-from .rack_geometry import grounded_pose,depth_support,decode_pose_output,from_transform,quaternion,refine_entrance
+from .rack_geometry import coarse_rack_pose,fine_rack_pose,decode_pose_output,from_transform,quaternion
 
 class RackPerception(Node):
     def __init__(self):
@@ -28,6 +28,7 @@ class RackPerception(Node):
         self.bridge=CvBridge();self.rgb=deque(maxlen=6);self.depth=deque(maxlen=6);self.info=None;self.last=0
         self.buf=Buffer();self.listener=TransformListener(self.buf,self)
         self.pub=self.create_publisher(PoseWithCovarianceStamped,'/dental/perception/rack_pose',10)
+        self.coarse_pub=self.create_publisher(PoseWithCovarianceStamped,'/dental/perception/rack_coarse_pose',10)
         self.overlay=self.create_publisher(Image,'/dental/perception/rack_overlay',1)
         self.subs=[self.create_subscription(Image,'/camera/camera/color/image_raw',self.rgb.append,qos_profile_sensor_data),self.create_subscription(Image,'/camera/camera/aligned_depth_to_color/image_raw',self.depth.append,qos_profile_sensor_data),self.create_subscription(CameraInfo,'/camera/camera/color/camera_info',lambda m:setattr(self,'info',m),qos_profile_sensor_data)]
         self.net=None;self.warned=0
@@ -35,13 +36,21 @@ class RackPerception(Node):
             self.net=cv2.dnn.readNetFromONNX(self.model)
         elif self.mode not in ('preset','yolo'):raise ValueError('rack_pose_mode must be preset or yolo')
         self.timer=self.create_timer(.5,self.detect)
+    def publish_pose(self,publisher,pose,colour,sigma):
+        if (self.get_clock().now().nanoseconds-self.last)>1.e9:raise ValueError('Rack frame is stale')
+        msg=PoseWithCovarianceStamped();msg.header.stamp=colour.header.stamp;msg.header.frame_id='base_link'
+        msg.pose.pose.position.x,msg.pose.pose.position.y,msg.pose.pose.position.z=pose[:3,3].tolist()
+        q=quaternion(pose[:3,:3]);msg.pose.pose.orientation.x,msg.pose.pose.orientation.y,msg.pose.pose.orientation.z,msg.pose.pose.orientation.w=q.tolist()
+        for axis in range(3):msg.pose.covariance[axis*7]=sigma**2
+        msg.pose.covariance[35]=np.deg2rad(1.)**2 if sigma<.005 else np.pi**2
+        publisher.publish(msg)
     @staticmethod
     def stamp(m):return m.header.stamp.sec*10**9+m.header.stamp.nanosec
     def detect(self):
         if self.mode=='preset' or not self.rgb:return
         colour=self.rgb[-1]
         if self.stamp(colour)==self.last:return
-        self.last=self.stamp(colour);image=self.bridge.imgmsg_to_cv2(colour,'bgr8').copy()
+        self.last=self.stamp(colour);image=self.bridge.imgmsg_to_cv2(colour,'bgr8').copy();coarse_valid=False
         try:
             if self.net is None:raise ValueError('Set rack_model to the trained five-keypoint YOLOv8 ONNX file')
             if self.info is None or not self.depth:raise ValueError('Waiting for registered rack RGB-D/CameraInfo')
@@ -50,31 +59,40 @@ class RackPerception(Node):
             if colour.header.frame_id!=depth.header.frame_id or self.info.header.frame_id!=colour.header.frame_id:raise ValueError('Rack depth must be colour registered')
             h,w=image.shape[:2];scale=min(self.side/w,self.side/h);resized=cv2.resize(image,(round(w*scale),round(h*scale)));canvas=np.full((self.side,self.side,3),114,np.uint8);x=(self.side-resized.shape[1])//2;y=(self.side-resized.shape[0])//2;canvas[y:y+resized.shape[0],x:x+resized.shape[1]]=resized
             self.net.setInput(cv2.dnn.blobFromImage(canvas,1/255.,swapRB=True));out=self.net.forward()
-            pixels,scores,confidence=decode_pose_output(out,self.side,image.shape)
+            pixels,scores,confidence,box=decode_pose_output(out,self.side,image.shape,with_box=True)
             k=np.array(self.info.k).reshape(3,3);d=np.array(self.info.d)
             base=from_transform(self.buf.lookup_transform('base_link',colour.header.frame_id,Time.from_msg(colour.header.stamp)).transform)
-            pose,rms=grounded_pose(pixels,scores,self.cad,k,d,base,self.table_z,3.*min(k[0,0],k[1,1])/607.65)
-            pose,rim_error=refine_entrance(image,pose,k,d,base)
             metric=self.bridge.imgmsg_to_cv2(depth).astype(np.float32)
+            if metric.shape!=image.shape[:2] or self.info.width!=w or self.info.height!=h:
+                raise ValueError('Rack RGB, aligned depth and CameraInfo resolutions must match')
             if depth.encoding=='16UC1':metric*=.001
             elif depth.encoding!='32FC1':raise ValueError('Unsupported rack depth encoding')
-            cad=self.cad.copy();cad[:,2]+=self.table_z
-            supports=depth_support(metric,pixels,cad,scores,k,d,base)
-            # Output time remains acquisition time, never processing time.
+            coarse=coarse_rack_pose(metric,box,k,d,base,self.table_z)
+            self.publish_pose(self.coarse_pub,coarse,colour,.02)
+            coarse_valid=True
+            x,y,w,h=np.rint(box).astype(int);cv2.rectangle(image,(x,y),(x+w,y+h),(255,180,0),2)
+            # Geometry uses the original RGB-D, never the annotated image.
+            pose,rim_error=fine_rack_pose(metric,box,k,d,base,self.table_z)
             if (self.get_clock().now().nanoseconds-self.last)>1.e9:raise ValueError('Rack inference too slow; frame is stale')
-            msg=PoseWithCovarianceStamped();msg.header.stamp=colour.header.stamp;msg.header.frame_id='base_link';msg.pose.pose.position.x,msg.pose.pose.position.y,msg.pose.pose.position.z=pose[:3,3].tolist();q=quaternion(pose[:3,:3]);msg.pose.pose.orientation.x,msg.pose.pose.orientation.y,msg.pose.pose.orientation.z,msg.pose.pose.orientation.w=q.tolist()
-            for axis in range(3):msg.pose.covariance[axis*7]=max(.0003,rim_error)**2
-            self.pub.publish(msg)
+            self.publish_pose(self.pub,pose,colour,max(.0007,rim_error))
             for i,(p,s) in enumerate(zip(pixels,scores)):
                 if s>=.5:cv2.circle(image,tuple(np.rint(p).astype(int)),4,(0,200,255),2);cv2.putText(image,str(i),tuple(np.rint(p+[5,-5]).astype(int)),0,.5,(0,200,255),1)
             cam=np.linalg.inv(base)@pose
+            projected=cv2.projectPoints(self.cad[:4],cv2.Rodrigues(cam[:3,:3])[0],cam[:3,3],k,d)[0].reshape(-1,2)
+            for point in np.rint(projected).astype(int):cv2.drawMarker(image,tuple(point),(40,230,40),cv2.MARKER_CROSS,12,2)
             angles=np.linspace(0,2*np.pi,100)
             ring=np.c_[.0275*np.cos(angles),.0275*np.sin(angles),np.full(100,.100)]
             drawn=cv2.projectPoints(ring,cv2.Rodrigues(cam[:3,:3])[0],cam[:3,3],k,d)[0]
             cv2.polylines(image,[np.rint(drawn).astype(np.int32)],True,(40,230,40),2)
-            text=f'RACK | {confidence:.0%} | RMS {rms:.2f}px | rim {rim_error*1000:.2f}mm | depth {supports}/4'
+            lid=np.array([[-.031,-.056,.0688],[.074,-.056,.0688],[.074,.056,.0688],[-.031,.056,.0688]])
+            drawn=cv2.projectPoints(lid,cv2.Rodrigues(cam[:3,:3])[0],cam[:3,3],k,d)[0]
+            cv2.polylines(image,[np.rint(drawn).astype(np.int32)],True,(40,230,40),2)
+            axis=cv2.projectPoints(np.array([[0.,0.,.100],[.060,0.,.100]]),cv2.Rodrigues(cam[:3,:3])[0],cam[:3,3],k,d)[0].reshape(-1,2)
+            start,end=np.rint(axis).astype(int);cv2.arrowedLine(image,tuple(start),tuple(end),(40,230,40),2)
+            cv2.putText(image,'motor +X',tuple(end),0,.5,(40,230,40),1,cv2.LINE_AA)
+            text=f'RACK FINE | {confidence:.0%} | depth rim {rim_error*1000:.2f}mm | CAD lid yaw verified'
         except Exception as error:
-            text='RACK NOT VALID | '+str(error)
+            text=('RACK COARSE ONLY | ' if coarse_valid else 'RACK NOT VALID | ')+str(error)
             if time.monotonic()-self.warned>5:self.get_logger().warning(text);self.warned=time.monotonic()
         cv2.rectangle(image,(0,0),(image.shape[1],35),(25,25,25),-1);cv2.putText(image,text,(8,24),0,.55,(60,210,255),1,cv2.LINE_AA)
         overlay=self.bridge.cv2_to_imgmsg(image,'bgr8');overlay.header=colour.header;self.overlay.publish(overlay)

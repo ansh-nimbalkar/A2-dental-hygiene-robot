@@ -41,7 +41,7 @@ const int  KEY_SPAN     = 55;   // physical angle of the old "lock" position, wh
 const int PINS[NUM_CH]      = {3, 5};
 const int MIN_DEG[NUM_CH]   = {0, 0};
 const int MAX_DEG[NUM_CH] = {KEY_SPAN, RACK_MAX};  // bounded key span; rack CLAMP + 2
-const int START_DEG[NUM_CH] = {0, RACK_HOLD};       // key unlocked, rack holding a parked tool
+const int START_DEG[NUM_CH] = {0, RACK_CLAMP};      // key unlocked, parked tool stays clamped until pickup
 
 Servo servos[NUM_CH];
 String line;
