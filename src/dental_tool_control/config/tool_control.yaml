@@ -1,0 +1,36 @@
+# Parameters for dental_tool_control/tool_control_node.
+# Load with: ros2 run dental_tool_control tool_control_node --ros-args \
+#   --params-file $(ros2 pkg prefix dental_tool_control)/share/dental_tool_control/config/tool_control.yaml
+tool_control:
+  ros__parameters:
+    robot_mode: "fake"            # "real" opens the serial port
+    serial_port: "/dev/ttyACM0"
+    baud_rate: 9600
+
+    # End effector key (firmware channel 0, Teensy pin 3). Key v10.
+    key_channel: 0
+    key_unlock_deg: 0
+    key_lock_deg: 55
+
+    # Arm motion through the supervisor (keeps its execution permission check).
+    use_motion: true              # false = servo only, the arm never moves
+    motion_action: "/dental/supervisor/move_to_pose"
+    motion_node: "/motion"
+    motion_timeout_sec: 60.0
+    approach_height_m: 0.12       # above the dock; at least 0.10 so bristles clear the seat
+
+    tool_ids: ["brush"]
+    initial_tool: "none"          # what the end effector holds at start-up
+    bench_tool: "brush"
+
+    tools:
+      brush:
+        rack_channel: 1           # firmware channel 1, Teensy pin 23
+        rack_open_deg: 0          # calibrate: Rack v11 assembly step 3
+        rack_hold_deg: 100         # calibrate: jaws just touch a seated shank (= firmware RACK_HOLD)
+        rack_clamp_deg: 102        # HOLD + 2
+        frame: "base_link"
+        # tool0 pose when docked on this station: x y z qx qy qz qw (metres).
+        # Teach it on the robot, then uncomment. Unset = ChangeTool rejected for this tool.
+        # (ROS cannot load an empty list, so leave the line commented until measured.)
+        # dock_pose: [0.35, -0.29, 0.30, 1.0, 0.0, 0.0, 0.0]
