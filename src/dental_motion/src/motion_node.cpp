@@ -1,4 +1,5 @@
 #include "joint_motion.hpp"
+#include "brushing_motion.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -68,6 +69,9 @@ class MotionNode : public rclcpp::Node {
     const double joint_limit=get_parameter("max_real_joint_excursion_rad").as_double();
     if(!std::isfinite(joint_limit) || joint_limit<0 || joint_limit>3.141592653589793)
       throw std::invalid_argument("max_real_joint_excursion_rad must be in [0, pi]; 0 disables the optional commissioning cap");
+    const bool real_speed=get_parameter("robot_mode").as_string()=="real";
+    if(!has_parameter("velocity_scaling"))declare_parameter<double>("velocity_scaling",real_speed?.15:.30);
+    if(!has_parameter("acceleration_scaling"))declare_parameter<double>("acceleration_scaling",real_speed?.10:.20);
     // Explicit permission for future mock-hardware execution.
     // Disabled by default, including when robot_mode is "fake".
     if (!has_parameter("allow_fake_execution")) {
@@ -95,6 +99,7 @@ class MotionNode : public rclcpp::Node {
 
     planning_group_ = get_parameter("planning_group").as_string();
     target_link_ = get_parameter("target_link").as_string();
+    brushing_=std::make_unique<dental_motion::BrushingMotion>(*this);
 
     // Generic pose motion action.
     move_server_ = rclcpp_action::create_server<MoveAction>(
@@ -104,6 +109,10 @@ class MotionNode : public rclcpp::Node {
         [this](
             const rclcpp_action::GoalUUID &,
             std::shared_ptr<const MoveAction::Goal> goal) {
+          if(brushing_->recovery_required()){
+            RCLCPP_ERROR(get_logger(),"MoveToPose rejected: contact recovery required before further motion");
+            return rclcpp_action::GoalResponse::REJECT;
+          }
           if (goal->execute) {
             const auto mode = get_parameter("robot_mode").as_string();
 
@@ -165,6 +174,7 @@ class MotionNode : public rclcpp::Node {
         });
 
     cancel_watchdog_ = create_wall_timer(std::chrono::milliseconds(50), [this]() {
+      brushing_->watchdog(move_group_ready_?move_group_.get():nullptr);
       std::shared_ptr<MoveGoalHandle> active;
       { std::lock_guard<std::mutex> lock(active_goal_mutex_); active = active_goal_.lock(); }
       // Repeat stop until execution returns, including a cancel arriving just
@@ -173,23 +183,29 @@ class MotionNode : public rclcpp::Node {
         move_group_->stop();
     });
 
-    // Preserve the existing treatment interface.
-    // Cleaning motions will be implemented separately.
+    // Contact strokes share the same busy flag and MoveIt execution preflight.
     treat_server_ = rclcpp_action::create_server<TreatAction>(
         this,
         "/dental/motion/treat_target",
         [this](
             const rclcpp_action::GoalUUID &,
-            std::shared_ptr<const TreatAction::Goal>) {
-          RCLCPP_WARN(
-              get_logger(),
-              "TreatTarget rejected: not implemented yet");
-          return rclcpp_action::GoalResponse::REJECT;
+            std::shared_ptr<const TreatAction::Goal> goal) {
+          std::string reason;
+          if(!brushing_->validate(*goal,reason)){RCLCPP_WARN(get_logger(),"TreatTarget rejected: %s",reason.c_str());return rclcpp_action::GoalResponse::REJECT;}
+          if(busy_.exchange(true)){RCLCPP_WARN(get_logger(),"TreatTarget rejected: motion node busy");return rclcpp_action::GoalResponse::REJECT;}
+          return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
         },
         [](const std::shared_ptr<TreatGoalHandle>) {
-          return rclcpp_action::CancelResponse::REJECT;
+          return rclcpp_action::CancelResponse::ACCEPT;
         },
-        [](const std::shared_ptr<TreatGoalHandle>) {});
+        [this](const std::shared_ptr<TreatGoalHandle> handle){
+          auto self=std::static_pointer_cast<MotionNode>(shared_from_this());
+          std::thread([self,handle](){
+            BusyGuard guard{self->busy_};
+            try{self->ensure_move_group();self->brushing_->run(handle,*self->move_group_,[&](std::string &reason){return self->execution_ready(reason);},[&](){guard.release();});}
+            catch(const std::exception &e){auto result=std::make_shared<TreatAction::Result>();result->message=e.what();guard.release();handle->abort(result);}
+          }).detach();
+        });
 
     RCLCPP_INFO(
         get_logger(),
@@ -199,6 +215,12 @@ class MotionNode : public rclcpp::Node {
   }
 
  private:
+  struct BusyGuard {
+    std::atomic<bool> &busy;
+    bool owns = true;
+    void release() { if(owns){owns=false;busy=false;} }
+    ~BusyGuard() { release(); }
+  };
   static bool valid_pose(const geometry_msgs::msg::Pose &pose) {
     const auto &p = pose.position;
     const auto &q = pose.orientation;
@@ -549,20 +571,46 @@ class MotionNode : public rclcpp::Node {
     return true;
   }
 
+  void ensure_move_group() {
+    // Initialise MoveIt on the first request, after the node's
+    // executor is running. Reuse the interface for later requests.
+    if (!move_group_) {
+      move_group_ =
+          std::make_unique<moveit::planning_interface::MoveGroupInterface>(
+              shared_from_this(), planning_group_);
+
+      move_group_->setPlanningTime(
+          get_parameter("planning_time_s").as_double());
+
+      // Compare three explicit plans below using actual raw joint travel.
+      move_group_->setNumPlanningAttempts(1);
+
+      move_group_ready_ = true;
+    }
+    const double velocity=get_parameter("velocity_scaling").as_double();
+    const double acceleration=get_parameter("acceleration_scaling").as_double();
+    if(!std::isfinite(velocity)||!std::isfinite(acceleration)||velocity<=0||velocity>1||acceleration<=0||acceleration>1)
+      throw std::runtime_error("Motion speed scaling must be in (0, 1]");
+    move_group_->setMaxVelocityScalingFactor(velocity);
+    move_group_->setMaxAccelerationScalingFactor(acceleration);
+  }
+
   void plan_pose(const std::shared_ptr<MoveGoalHandle> goal_handle) {
     // Always release the busy flag, including after failures.
-    struct BusyGuard {
-      std::atomic<bool> &busy;
-      ~BusyGuard() { busy.store(false); }
-    } guard{busy_};
+    BusyGuard guard{busy_};
 
     auto result = std::make_shared<MoveAction::Result>();
     { std::lock_guard<std::mutex> lock(active_goal_mutex_); active_goal_ = goal_handle; }
+    auto release_motion = [&]() {
+      if(!guard.owns)return;
+      {std::lock_guard<std::mutex> lock(active_goal_mutex_);active_goal_.reset();}
+      guard.release();
+    };
     auto cancelled = [&]() {
       if (!goal_handle->is_canceling()) return false;
       result->success = false;
       result->message = "Motion cancelled; no further trajectory will be dispatched";
-      goal_handle->canceled(result);
+      release_motion();goal_handle->canceled(result);
       return true;
     };
 
@@ -570,30 +618,7 @@ class MotionNode : public rclcpp::Node {
       if (cancelled()) return;
       publish_phase(goal_handle, "VALIDATING");
 
-      // Initialise MoveIt on the first request, after the node's
-      // executor is running. Reuse the interface for later requests.
-      if (!move_group_) {
-        move_group_ =
-            std::make_unique<
-                moveit::planning_interface::MoveGroupInterface>(
-                shared_from_this(), planning_group_);
-
-        move_group_->setPlanningTime(
-            get_parameter("planning_time_s").as_double());
-
-        // Compare three explicit plans below using actual raw joint travel.
-        move_group_->setNumPlanningAttempts(1);
-
-        // Conservative planning speed settings.
-        const bool real_robot =
-            get_parameter("robot_mode").as_string() == "real";
-
-        const double motion_scale = real_robot ? 0.05 : 0.1;
-
-        move_group_->setMaxVelocityScalingFactor(motion_scale);
-        move_group_->setMaxAccelerationScalingFactor(motion_scale);
-        move_group_ready_ = true;
-      }
+      ensure_move_group();
 
       const auto goal = goal_handle->get_goal();
       const auto &target = goal->target_pose;
@@ -677,7 +702,7 @@ class MotionNode : public rclcpp::Node {
                               : planning_error;
         RCLCPP_WARN(get_logger(), "%s", result->message.c_str());
         move_group_->clearPoseTargets();
-        goal_handle->abort(result);
+        release_motion();goal_handle->abort(result);
         return;
       }
 
@@ -708,7 +733,7 @@ class MotionNode : public rclcpp::Node {
           RCLCPP_ERROR(
               get_logger(), "%s", result->message.c_str());
 
-          goal_handle->abort(result);
+          release_motion();goal_handle->abort(result);
           return;
         }
       }
@@ -740,14 +765,14 @@ class MotionNode : public rclcpp::Node {
           RCLCPP_ERROR(
               get_logger(), "%s", result->message.c_str());
 
-          goal_handle->abort(result);
+          release_motion();goal_handle->abort(result);
           return;
         }
         if(already_at_target){
           if(cancelled())return;
           result->success=true;result->executed=true;
           result->message="Target already reached; no controller trajectory dispatched";
-          publish_phase(goal_handle,"AT_TARGET");goal_handle->succeed(result);return;
+          publish_phase(goal_handle,"AT_TARGET");release_motion();goal_handle->succeed(result);return;
         }
 
         publish_phase(goal_handle, "EXECUTING");
@@ -770,7 +795,7 @@ class MotionNode : public rclcpp::Node {
           RCLCPP_ERROR(
               get_logger(), "%s", result->message.c_str());
 
-          goal_handle->abort(result);
+          release_motion();goal_handle->abort(result);
           return;
         }
 
@@ -786,7 +811,7 @@ class MotionNode : public rclcpp::Node {
           ? "Trajectory planned and executed successfully"
           : "Trajectory planned successfully (not executed)";
 
-      if (!cancelled()) goal_handle->succeed(result);
+      if (!cancelled()){release_motion();goal_handle->succeed(result);}
 
     } catch (const std::exception &e) {
       RCLCPP_ERROR(get_logger(), "Motion planning error: %s", e.what());
@@ -795,7 +820,7 @@ class MotionNode : public rclcpp::Node {
       }
       result->message = e.what();
       if (rclcpp::ok()) {
-        if (!cancelled()) goal_handle->abort(result);
+        if (!cancelled()){release_motion();goal_handle->abort(result);}
       }
     }
   }
@@ -915,6 +940,7 @@ class MotionNode : public rclcpp::Node {
     return true;
   }
 
+  std::unique_ptr<dental_motion::BrushingMotion> brushing_;
   std::string planning_group_;
   std::string target_link_;
 

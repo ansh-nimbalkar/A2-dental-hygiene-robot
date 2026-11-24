@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import yaml
 
 os.environ.update(ROS_DOMAIN_ID="96", ROS_LOCALHOST_ONLY="1")
 os.environ.setdefault("ROS_LOG_DIR", "/tmp/dental-perception-regression-ros")
@@ -36,13 +37,14 @@ from rclpy.qos import qos_profile_sensor_data, QoSProfile, DurabilityPolicy
 from rclpy.time import Time
 from rclpy.parameter import Parameter
 from rcl_interfaces.srv import SetParameters
-from dental_interfaces.action import MoveToPose, RunCycle, InspectTeeth
+from dental_interfaces.action import MoveToPose, RunCycle, InspectTeeth, TreatTarget
 from dental_interfaces.srv import SelectTarget
 from dental_interfaces.msg import DentalFindingArray, JawTracking
 from action_msgs.msg import GoalStatus
 from action_msgs.srv import CancelGoal
-from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
-from sensor_msgs.msg import Image
+from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, WrenchStamped, Pose
+from sensor_msgs.msg import Image, PointCloud2
+from shape_msgs.msg import SolidPrimitive
 from std_msgs.msg import Bool
 from std_srvs.srv import SetBool
 from moveit_msgs.srv import ApplyPlanningScene, GetPlanningScene, GetPositionFK
@@ -64,6 +66,12 @@ class Fixture(SyntheticCameras):
         self.markers = [(i, matrix([x, y, .003], [0., 0., 0., 1.]))
                         for i, x, y in ((0, -.0465, -.06835), (1, -.0465, .06835),
                                         (2, .0465, -.06835), (3, .0465, .06835))]
+        self.force,self.inject_force=0.,False
+        self.force_triggered_at=None
+        self.brush_paths=[]
+        self.depth_preview=None
+        self.corrupt_tooth_depth=False
+        self.wrench_pub=self.monitor_force_publisher()
         self.scene, self.moves, self.scene_colours = {}, [], {}
         self.scenario, self.fail_next = "clean", False
         self.applied, self.stable, self.red, self.findings = None, False, [], None
@@ -74,6 +82,7 @@ class Fixture(SyntheticCameras):
         # Keep assertions/clients separate from the camera's mutually exclusive rendering callback.
         self.monitor=Node("dental_regression_observer")
         self.monitor_group=ReentrantCallbackGroup()
+        self.force_timer=self.monitor.create_timer(.02,self.send_wrench,callback_group=self.monitor_group)
         qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.subs = [self.monitor.create_subscription(PoseStamped, "/dental/workcell/jaw_pose", self.accept_jaw, qos, callback_group=self.monitor_group),
                      self.monitor.create_subscription(Bool, "/dental/workcell/jaw_stable", lambda m: setattr(self, "stable", m.data), qos, callback_group=self.monitor_group),
@@ -88,6 +97,13 @@ class Fixture(SyntheticCameras):
                                      self.accept_localisation, qos_profile_sensor_data, callback_group=self.monitor_group),
             self.monitor.create_subscription(Image, "/dental/perception/overlay",
                                      lambda m: setattr(self, "inspection_preview", m), qos_profile_sensor_data, callback_group=self.monitor_group)])
+        self.subs.extend([
+            self.monitor.create_subscription(PointCloud2,"/dental/perception/depth_cloud",
+                lambda m:setattr(self,"depth_preview",m),qos_profile_sensor_data,callback_group=self.monitor_group),
+            self.monitor.create_subscription(MarkerArray,"/dental/motion/brushing_path",
+                lambda m:self.brush_paths.append(m) if any(x.action==x.ADD and x.type==x.LINE_STRIP for x in m.markers) else None,qos,callback_group=self.monitor_group),
+            self.monitor.create_subscription(TreatTarget.Impl.FeedbackMessage,
+                "/dental/motion/treat_target/_action/feedback",self.treat_feedback,10,callback_group=self.monitor_group)])
         if not moveit:
             group = ReentrantCallbackGroup()
             self.motion = ActionServer(self, MoveToPose, "/dental/motion/move_to_pose", self.move,
@@ -95,6 +111,30 @@ class Fixture(SyntheticCameras):
             self.get_service = self.create_service(GetPlanningScene, "/get_planning_scene", self.get_scene, callback_group=group)
             self.apply_service = self.create_service(ApplyPlanningScene, "/apply_planning_scene", self.apply_scene, callback_group=group)
 
+
+    def monitor_force_publisher(self):
+        return self.create_publisher(WrenchStamped,"/dental/test/contact_wrench",qos_profile_sensor_data)
+
+    def render(self,camera_from_base):
+        image,depth=super().render(camera_from_base)
+        if self.corrupt_tooth_depth:
+            tooth=self.teeth["tooth_05"]
+            pose=camera_from_base@self.jaw@matrix(tooth["position_m"],tooth["orientation_xyzw"])
+            polygon=self.polygon(pose,.003)
+            if polygon is not None:
+                mask=np.zeros(depth.shape,np.uint8)
+                cv2.fillConvexPoly(mask,np.round(polygon).astype(np.int32),255)
+                depth[mask>0]+=.012
+        return image,depth
+
+    def send_wrench(self):
+        m=WrenchStamped();m.header.stamp=self.get_clock().now().to_msg();m.header.frame_id="tool0_controller"
+        m.wrench.force.z=10.+self.force  # Simulated unloaded sensor bias.
+        self.wrench_pub.publish(m)
+
+    def treat_feedback(self,message):
+        if self.inject_force and message.feedback.phase=="BRUSHING":
+            self.force_triggered_at=time.monotonic();self.force=5.
 
     def accept_jaw(self, msg):
         self.applied = msg
@@ -182,6 +222,8 @@ def eventually(predicate, seconds=6):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--moveit", action="store_true")
+    parser.add_argument("--brushing", action="store_true",help="Contact strokes and synthetic force-stop checks on fake UR hardware")
+    parser.add_argument("--rehearsal",action="store_true",help="Full non-contact brushing rehearsal on fake UR hardware")
     parser.add_argument("--rviz", action="store_true", help="Show the --moveit regression in RViz")
     parser.add_argument("--execution-disabled", action="store_true",
                         help="With --moveit, check the default plan-only workflow and all tooth hovers")
@@ -190,6 +232,10 @@ def main():
         parser.error("--execution-disabled requires --moveit")
     if args.rviz and not args.moveit:
         parser.error("--rviz requires --moveit")
+    if args.brushing and (not args.moveit or args.execution_disabled):
+        parser.error("--brushing requires --moveit with fake execution")
+    if args.rehearsal and (not args.moveit or args.execution_disabled or args.brushing):
+        parser.error("--rehearsal requires --moveit and cannot combine with --brushing/--execution-disabled")
     processes = []
     logs = Path(tempfile.mkdtemp(prefix="dental-regression-"))
     print("Synthetic test logs:", logs, flush=True)
@@ -235,9 +281,16 @@ def main():
     thread = threading.Thread(target=spin, daemon=True); thread.start()
     try:
         if args.moveit:
+            options=[]
+            if args.brushing:
+                config=yaml.safe_load((ROOT/"src/dental_motion/config/brushing.yaml").read_text())
+                config["motion"]["ros__parameters"].update({"brushing.maximum_force_n":2.,"brushing.wrench_topic":"/dental/test/contact_wrench"})
+                config_path=logs/"virtual_brushing.yaml";config_path.write_text(yaml.safe_dump(config))
+                options=["treatment_mode:=brush","brushing_config:="+str(config_path)]
+            if args.rehearsal:options=["treatment_mode:=brush_rehearsal"]
             workflow = start("workflow", ["ros2", "launch", "dental_bringup", "fake_workflow.launch.py",
                   "enable_perception:=true", "allow_fake_execution:="+str(not args.execution_disabled).lower(),
-                  "launch_rviz:="+str(args.rviz).lower(), "ros_domain_id:=96", "reliable_images:=true"])
+                  "launch_rviz:="+str(args.rviz).lower(), "ros_domain_id:=96", "reliable_images:=true"]+options)
         else:
             perception=start("perception", ["ros2", "run", "dental_perception", "perception_node", "--ros-args", "-p", "reliable_images:=true"])
             start("targets", ["ros2", "run", "dental_target_manager", "target_manager_node"])
@@ -263,12 +316,18 @@ def main():
                 assert not node.stable
                 result=wait(wait(cycle.send_goal_async(RunCycle.Goal())).get_result_async(),30).result
                 assert result.success and "Plan-only overview" in result.message and not node.stable,result
+                # Only two markers must not authorise an autonomous acquisition.
+                denied=wait(cycle.send_goal_async(RunCycle.Goal(execute=True)))
+                denied_result=wait(denied.get_result_async(),30).result
+                assert not denied_result.success and "markers 2/4" in denied_result.message,denied_result
+                assert "stable=false" in denied_result.message and "Visible jaw markers" in denied_result.message,denied_result
+                print("PASS: insufficient markers retain acquisition interlock and report the actual readiness details",flush=True)
                 node.markers=all_markers
             node.scenario="clean"
             if not args.moveit:
-                # Reproduce the lab's useful downward view at roughly -96 deg.
-                # Overview should retain that heading rather than force world +X.
-                heading=-np.deg2rad(96.)
+                # Deliberately start facing inwards; overview must select the
+                # calibrated outward mounting orientation instead of keeping it.
+                heading=np.deg2rad(84.)
                 downward=matrix([0.,0.,0.],[np.cos(heading/2),np.sin(heading/2),0.,0.])
                 node.tool[:3,:3]=downward[:3,:3]@node.optical[:3,:3].T
                 time.sleep(.6)  # Publish the artificial starting pose into TF before requesting overview.
@@ -281,8 +340,16 @@ def main():
                 p0=node.moves[overview_index].target_pose.pose
                 overview=matrix([p0.position.x,p0.position.y,p0.position.z],
                                 [p0.orientation.x,p0.orientation.y,p0.orientation.z,p0.orientation.w])@node.optical
-                assert np.allclose(overview[:3,:3],downward[:3,:3],atol=1e-6), "Overview changed the useful camera heading"
-                print("PASS: overview retains -96 degree camera heading without a world-axis wrist turn",flush=True)
+                mount=node.buffer.lookup_transform("tool0","camera_link",Time()).transform
+                offset=np.array([mount.translation.x,mount.translation.y,mount.translation.z])
+                outward=overview[:3,:3]@node.optical[:3,:3].T@offset
+                overview_config=yaml.safe_load((ROOT/"src/dental_perception/config/perception.yaml").read_text())["supervisor"]["ros__parameters"]
+                azimuth=overview_config["overview_mount_azimuth_rad"]
+                assert outward[0]>.09 and np.allclose(outward[:2]/np.linalg.norm(outward[:2]),[np.cos(azimuth),np.sin(azimuth)],atol=1e-6),outward
+                assert np.allclose(overview[:3,2],[0,0,-1],atol=1e-6)
+                assert np.allclose(overview[:3,3],overview_config["overview_position_m"],atol=1e-6)
+                assert not np.allclose(overview[:3,:3],downward[:3,:3],atol=1e-3)
+                print("PASS: inward starting pose -> fixed outward camera mount at the captured live overview",flush=True)
             print("PASS: unknown jaw -> overview camera move -> four-marker acquisition -> inspection",flush=True)
             eventually(lambda:node.applied is not None and node.stable,seconds=15)
             p=node.applied.pose.position
@@ -308,6 +375,28 @@ def main():
         assert len(jaw.meshes[0].triangles) == 53152
         assert abs(jaw.mesh_poses[0].position.x) < 1e-9, "Jaw geometry root must carry absolute pose"
         print("PASS: wrist RGB-D -> grounded jaw scene MOVE -> tooth TF, five scene objects, v12 geometry", flush=True)
+        if not args.execution_disabled:
+            eventually(lambda:node.depth_preview is not None and node.depth_preview.width>0)
+            cloud=node.depth_preview
+            assert cloud.header.frame_id=="camera_color_optical_frame" and cloud.height==1
+            assert {f.name for f in cloud.fields}=={"x","y","z","rgb"}
+            assert node.width*node.height/4<cloud.width<=node.width*node.height
+            samples=np.frombuffer(cloud.data,dtype=np.float32).reshape(-1,cloud.point_step//4)[:,:3]
+            assert np.isfinite(samples).all() and (samples[:,2]>0).all()
+            colours=np.frombuffer(cloud.data,dtype=np.uint32).reshape(-1,cloud.point_step//4)[:,3]
+            assert np.any(colours==0xF0F0F0),"Calibrated cloud must retain the white jaw's RGB colour"
+            print("PASS: full-resolution calibrated RGB cloud publishes without an SDK point-cloud filter",flush=True)
+
+        if not args.moveit and not args.execution_disabled:
+            original_jaw=node.jaw.copy()
+            node.jaw[1,3]=.36  # Entire v12 footprint did not fit the old table's Y<=.40 edge.
+            relocated=wait(wait(cycle.send_goal_async(RunCycle.Goal(execute=True))).get_result_async(),60).result
+            assert relocated.success and abs(node.applied.pose.position.y-.36)<.003,relocated
+            assert node.scene['jaw_model'].pose.position.y>.35
+            node.jaw=original_jaw
+            restored=wait(wait(cycle.send_goal_async(RunCycle.Goal(execute=True))).get_result_async(),60).result
+            assert restored.success and abs(node.applied.pose.position.y-.01)<.003,restored
+            print("PASS: captured overview reacquires a relocated jaw beyond the old table footprint and returns to the original fixture",flush=True)
 
         if not args.moveit:
             # Reproduce the photographed mismatch without changing detector settings.
@@ -337,7 +426,7 @@ def main():
                 time.sleep(.2)
             assert any(e.node_name == "rviz2_moveit" for e in endpoints), "RViz is not subscribed to the blemish MarkerArray topic"
             print("PASS: RViz subscribes to dental blemish markers", flush=True)
-            for topic in ('/dental/perception/localisation_overlay','/dental/perception/overlay'):
+            for topic in ('/dental/perception/localisation_overlay','/dental/perception/overlay','/dental/motion/brushing_path','/dental/perception/depth_cloud'):
                 eventually(lambda:any(e.node_name=='rviz2_moveit' for e in node.get_subscriptions_info_by_topic(topic)),seconds=15)
             print("PASS: RViz opens and subscribes to both annotated camera views",flush=True)
 
@@ -404,15 +493,27 @@ def main():
             print("PASS: all ten tooth hover plans; execution disabled at supervisor/cycle", flush=True)
             return
 
+        acm_request=GetPlanningScene.Request()
+        acm_request.components.components=PlanningSceneComponents.ALLOWED_COLLISION_MATRIX
+        original_acm=wait(scene_client.call_async(acm_request)).scene.allowed_collision_matrix
         scenarios = ["persistent"] if args.moveit else ["clean", "clears", "persistent"]
         for scenario in scenarios:
             node.scenario, node.near_visits, node.moves = scenario, 0, []
+            if scenario=="persistent" and not args.moveit:
+                # First batch has invalid crown depth; after recovery, simulate
+                # one missed stain. A clean confirmation must recover it.
+                node.corrupt_tooth_depth=True;node.scenario="clean"
             goal = RunCycle.Goal(); goal.execute = True
             phases = []
             phase_times=[]
             def record_phase(message):
                 phases.append(message.feedback.phase)
                 phase_times.append((message.feedback.phase,time.monotonic()))
+                if not args.moveit and scenario=="persistent":
+                    if message.feedback.phase.startswith("RETRYING_INSPECTION"):
+                        node.corrupt_tooth_depth=False
+                    if message.feedback.phase=="CONFIRMING_CLEAN":
+                        node.scenario="persistent"
             handle = wait(cycle.send_goal_async(goal, feedback_callback=record_phase))
             assert handle.accepted, "Cycle rejected"
             response = wait(handle.get_result_async(), 600)
@@ -429,7 +530,34 @@ def main():
             if not args.moveit:
                 assert node.near_visits == expected
                 assert [m.planning_mode for m in node.moves] == ["ompl","ompl"] + ["ompl","cartesian","cartesian","ompl"]*expected
-            print("PASS:", scenario, "cycle and non-contact attempt bound", flush=True)
+                if scenario=="persistent":
+                    assert any(p.startswith("RETRYING_INSPECTION") for p in phases),phases
+                    assert "CONFIRMING_CLEAN" in phases,phases
+                    print("PASS: transient depth failure retries without motion; clean confirmation recovers a missed stain",flush=True)
+                else:assert "CONFIRMING_CLEAN" in phases,phases
+            if (args.brushing or args.rehearsal) and scenario=="persistent":
+                assert len(node.brush_paths)>=3 and sum(p.startswith("REHEARSING_" if args.rehearsal else "BRUSHING_") for p in phases)==3
+                for path in node.brush_paths:
+                    points=path.markers[0].points
+                    assert len(points)==23
+                    z=[p.z for p in points[:-1]]
+                    assert max(z)-min(z)<.0001
+                    if args.rehearsal:
+                        assert abs(points[-1].z-points[0].z)<.0001
+                        assert .034<points[0].z<.039
+                    else:assert .009<points[-1].z-points[0].z<.011
+                begins=[t for phase,t in phase_times if phase.startswith("REHEARSING_" if args.rehearsal else "BRUSHING_")]
+                ends=[t for phase,t in phase_times if phase=="RETRACTING"]
+                durations=[end-start for start,end in zip(begins,ends)]
+                # Contact includes the deliberately slower 3 mm/s descent/retract.
+                limit=15. if args.rehearsal else 35.
+                assert len(durations)==3 and max(durations)<limit,durations
+                print("PASS: ten faster cycles per visit; complete paths/standoff; brush pass durations",durations,flush=True)
+            print("PASS:", scenario, "cycle and bounded attempt count", flush=True)
+
+        if args.brushing or args.rehearsal:
+            assert wait(scene_client.call_async(acm_request)).scene.allowed_collision_matrix==original_acm, "Contact planning changed the live ACM"
+            print("PASS: live collision matrix unchanged by contact planning",flush=True)
 
         assert any(m.action == m.ADD and m.color.r == 1. and m.color.a == 1. for m in node.red), "Missing red blemish marker"
         assert node.localisation_preview is not None and node.inspection_preview is not None, "Missing camera diagnostics"
@@ -465,6 +593,16 @@ def main():
             assert len(node.moves) == 3 and node.moves[-1].cartesian_continuation.header.frame_id == "base_link"
             assert not any(m.execute for m in node.moves)
         print("PASS: plan-only checks use hypothetical continuation without executing or counting visits", flush=True)
+
+        if not args.moveit:
+            node.corrupt_tooth_depth=True;node.moves=[]
+            try:
+                failed=wait(wait(cycle.send_goal_async(RunCycle.Goal(execute=True))).get_result_async(),60).result
+                assert not failed.success and failed.treated_count==0 and "after 3 fresh inspection batches" in failed.message,failed
+                assert len(node.moves)==2,"Invalid depth must not produce an approach"
+            finally:node.corrupt_tooth_depth=False
+            eventually(lambda:node.stable and not node.locked)
+            print("PASS: persistent depth failure stops after three batches before any approach",flush=True)
 
         if args.moveit:
             apply = node.monitor.create_client(ApplyPlanningScene, "/apply_planning_scene")
@@ -585,7 +723,8 @@ def main():
             # Check table-derived bounds independently of camera field of view.
             stop(perception)
             observations=node.create_publisher(PoseWithCovarianceStamped,"/dental/perception/jaw_pose",10)
-            supported=copy.deepcopy(node.applied.pose);supported.position.y=.28
+            table_max_y=node.table[1,3]+node.table_dimensions[1]/2
+            supported=copy.deepcopy(node.applied.pose);supported.position.y=table_max_y-.12
             def offer(pose,count=1,covariance=.00000625):
                 for _ in range(count):
                     message=PoseWithCovarianceStamped();message.header.frame_id="base_link"
@@ -593,17 +732,17 @@ def main():
                     for axis in range(3):message.pose.covariance[axis*7]=covariance
                     observations.publish(message);time.sleep(.5)
             offer(supported,count=3)
-            eventually(lambda:node.stable and abs(node.applied.pose.position.y-.28)<.001)
-            outside=copy.deepcopy(supported);outside.position.y=.35
+            eventually(lambda:node.stable and abs(node.applied.pose.position.y-supported.position.y)<.001)
+            outside=copy.deepcopy(supported);outside.position.y=table_max_y-.05
             offer(outside,count=3);assert not node.stable
             floating=copy.deepcopy(supported);floating.position.z=.03
             offer(floating,count=3);assert not node.stable
             offer(supported,count=3,covariance=.001);assert not node.stable
-            assert abs(node.scene["jaw_model"].pose.position.y-.28)<.001
+            assert abs(node.scene["jaw_model"].pose.position.y-supported.position.y)<.001
             assert abs(node.scene["jaw_model"].pose.position.z)<1e-10
             perception=start("perception_reacquired",["ros2","run","dental_perception","perception_node","--ros-args","-p","reliable_images:=true"])
             eventually(lambda:node.stable and abs(node.applied.pose.position.y-.01)<.003)
-            print("PASS: table-supported Y=.28 accepted; overhanging, floating and high-covariance poses rejected; geometry stays grounded",flush=True)
+            print(f"PASS: expanded table supports Y={supported.position.y:.2f}; overhanging, floating and high-covariance poses rejected",flush=True)
             node.fail_next, node.scenario, node.moves = True, "persistent", []
             goal = RunCycle.Goal(); goal.execute = True
             result = wait(wait(cycle.send_goal_async(goal)).get_result_async()).result
@@ -630,6 +769,90 @@ def main():
             time.sleep(3)
             assert not wait(cycle.send_goal_async(goal)).accepted
             print("PASS: provisional workcell cannot authorize a real autonomous cycle", flush=True)
+        if args.brushing or args.rehearsal:
+            # Real contact remains disallowed, even with fake-only positive test cutoff.
+            treat=ActionClient(node.monitor,TreatTarget,"/dental/motion/treat_target")
+            assert treat.wait_for_server(timeout_sec=5)
+            jaw_lock=node.monitor.create_client(SetBool,"/dental/workcell/lock_jaw")
+            request=SetBool.Request();request.data=True
+            eventually(lambda:node.stable)
+            assert wait(jaw_lock.call_async(request)).success
+            inspector=ActionClient(node.monitor,InspectTeeth,"/dental/perception/inspect")
+            inspected=wait(wait(inspector.send_goal_async(InspectTeeth.Goal())).get_result_async(),15).result
+            assert inspected.success,inspected
+            request=SelectTarget.Request();request.findings=inspected.findings
+            target=wait(selector.call_async(request)).target
+            invalid=TreatTarget.Goal(target=copy.deepcopy(target),tool_id="toothbrush",execute=False)
+            invalid.target.finding.tooth_id="tooth_0A"
+            assert not wait(treat.send_goal_async(invalid)).accepted
+            setting("robot_mode","real");setting("allow_real_execution",True)
+            contact=TreatTarget.Goal(target=target,tool_id="toothbrush",execute=True)
+            assert not wait(treat.send_goal_async(contact)).accepted
+            setting("robot_mode","fake");setting("allow_real_execution",False)
+
+            # Place fake hardware at hover, then obstruct only the rigid body with
+            # additional geometry belonging to jaw_model. The bristle exception
+            # must never permit this rigid-assembly/jaw collision.
+            position=target.finding.position;normal=target.finding.surface_normal
+            current=node.buffer.lookup_transform("base_link","tool0",Time()).transform
+            tool=matrix([0.,0.,0.],[current.rotation.x,current.rotation.y,current.rotation.z,current.rotation.w])
+            desired_tip=np.array([position.x,position.y,position.z])+.01*np.array([normal.x,normal.y,normal.z])
+            xyz=desired_tip-tool[:3,:3]@np.array([-.00985,0.,.2308])
+            hover=MoveToPose.Goal(execute=True);hover.target_pose.header.frame_id="base_link"
+            hover.target_pose.pose.position.x=float(xyz[0]);hover.target_pose.pose.position.y=float(xyz[1]);hover.target_pose.pose.position.z=float(xyz[2])
+            hover.target_pose.pose.orientation=current.rotation
+            reached=wait(wait(manual.send_goal_async(hover)).get_result_async(),90).result
+            assert reached.success,reached
+            planned=TreatTarget.Goal(target=target,tool_id="toothbrush",execute=False,noncontact_rehearsal=args.rehearsal)
+            result=wait(wait(treat.send_goal_async(planned)).get_result_async(),30).result
+            assert result.success and result.planned and not result.contact_started,result
+            # Real-mode rehearsal can plan with contact permission disabled;
+            # the fake hardware must still prevent any real-mode execution.
+            setting("robot_mode","real");setting("allow_real_execution",True)
+            rehearsal=TreatTarget.Goal(target=target,tool_id="toothbrush",execute=False,noncontact_rehearsal=True)
+            reply=wait(wait(treat.send_goal_async(rehearsal)).get_result_async(),30).result
+            assert reply.success and reply.planned and not reply.executed,reply
+            rehearsal.execute=True
+            accepted=wait(treat.send_goal_async(rehearsal));assert accepted.accepted
+            reply=wait(accepted.get_result_async(),30).result
+            assert not reply.success and not reply.contact_started and "hardware" in reply.message.lower(),reply
+            setting("robot_mode","fake");setting("allow_real_execution",False)
+            print("PASS: real rehearsal plans without contact permission; hardware identity still blocks execution on fake driver",flush=True)
+            request_scene=GetPlanningScene.Request();request_scene.components.components=PlanningSceneComponents.WORLD_OBJECT_GEOMETRY
+            original=next(o for o in wait(scene_client.call_async(request_scene)).scene.world.collision_objects if o.id=="jaw_model")
+            blocked=copy.deepcopy(original);blocked.operation=blocked.ADD
+            rigid=node.buffer.lookup_transform("base_link","dental_ee_cad_origin",Time()).transform
+            local=np.linalg.inv(matrix([original.pose.position.x,original.pose.position.y,original.pose.position.z],
+                [original.pose.orientation.x,original.pose.orientation.y,original.pose.orientation.z,original.pose.orientation.w]))@np.array([rigid.translation.x,rigid.translation.y,rigid.translation.z,1.])
+            box=SolidPrimitive(type=SolidPrimitive.BOX,dimensions=[.05,.05,.05]);pose=Pose();pose.orientation.w=1.
+            pose.position.x=float(local[0]);pose.position.y=float(local[1]);pose.position.z=float(local[2])
+            blocked.primitives.append(box);blocked.primitive_poses.append(pose)
+            change=ApplyPlanningScene.Request();change.scene.is_diff=True;change.scene.robot_state.is_diff=True
+            change.scene.world.collision_objects=[blocked];assert wait(apply.call_async(change)).success
+            try:
+                result=wait(wait(treat.send_goal_async(planned)).get_result_async(),30).result
+                assert not result.success and not result.planned and "collision" in result.message,result
+            finally:
+                original.operation=original.ADD;change.scene.world.collision_objects=[original]
+                assert wait(apply.call_async(change)).success
+            print("PASS: full plan-only contact path; rigid assembly/jaw collision rejected before contact",flush=True)
+            request=SetBool.Request();request.data=False
+            assert wait(jaw_lock.call_async(request)).success
+            if args.brushing:
+                # Inject overload only after baseline capture and actual contact-path dispatch.
+                node.force,node.inject_force=0.,True
+                handle=wait(cycle.send_goal_async(RunCycle.Goal(execute=True)))
+                assert handle.accepted
+                failed=wait(handle.get_result_async(),240).result
+                assert node.force_triggered_at is not None and time.monotonic()-node.force_triggered_at<5.
+                assert not failed.success and "force limit exceeded" in failed.message,failed
+                assert node.locked,"Jaw scene must stay frozen after a contact fault"
+                assert not wait(cycle.send_goal_async(RunCycle.Goal(execute=True))).accepted
+                current=node.buffer.lookup_transform("base_link","tool0",Time()).transform.translation
+                time.sleep(.5)
+                stopped=node.buffer.lookup_transform("base_link","tool0",Time()).transform.translation
+                assert np.linalg.norm([current.x-stopped.x,current.y-stopped.y,current.z-stopped.z])<.001
+                print("PASS: real contact denied; synthetic overload stops fake execution, locks scene and blocks restart",flush=True)
         print("All synthetic regression checks passed. No physical hardware was used.", flush=True)
     except KeyboardInterrupt:
         print("Stopping synthetic workflow.", flush=True)

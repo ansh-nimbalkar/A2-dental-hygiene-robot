@@ -2,7 +2,7 @@
 
 Supervisor-mediated planning with the attached locked end effector and workcell
 has been verified in simulation and on the lab UR5e. The subsequent optional
-perception/non-contact cycle is described in [the perception guide](PERCEPTION_HANDOFF.md).
+perception cycle and optional contact strokes are described in [the perception guide](PERCEPTION_HANDOFF.md).
 Physical brushing and tool actuation remain outside this increment.
 
 ## Maintained launch files
@@ -137,13 +137,18 @@ provisional convention selected from *MoveIt! Tips and Tricks*.
 
 | Object | Dimensions XYZ (m) | Centre XYZ (m) |
 | --- | --- | --- |
-| tabletop | 1.20, 0.80, 0.06 | 0.40, 0.00, -0.03 |
-| rear_safety_plane | 1.24, 0.04, 1.60 | 0.38, -0.42, 0.74 |
-| right_safety_plane | 0.04, 0.84, 1.60 | -0.22, -0.02, 0.74 |
-| ceiling (disabled) | 1.24, 0.84, 0.04 | 0.38, -0.02, 1.56 |
+| tabletop | 1.60, 1.40, 0.06 | 0.60, 0.30, -0.03 |
+| rear_safety_plane | 1.64, 0.04, 1.60 | 0.58, -0.42, 0.74 |
+| right_safety_plane | 0.04, 1.44, 1.60 | -0.22, 0.28, 0.74 |
+| ceiling (disabled) | 1.64, 1.44, 0.04 | 0.58, 0.28, 1.56 |
 
-The tabletop spans X=[-0.20,1.00], Y=[-0.40,0.40], Z=[-0.06,0.00]. Wall
-inner faces meet its negative edges and extend to Z=1.54 m. Objects have stable
+The tabletop spans X=[-0.20,1.40], Y=[-0.40,1.00], Z=[-0.06,0.00]. Its provisional
+coverage was expanded to contain the live overview camera footprint captured on
+2026-11-24: X approximately [0.232,0.833], Y [-0.355,0.646] m. These are coverage
+extents, not a new measurement of the physical table. The negative table edges
+and wall collision faces remain at X=-0.20 and Y=-0.40; walls extend parallel to
+those faces to cover the larger worktop. Jaw bounds use this same table geometry.
+Wall inner faces meet its negative edges and extend to Z=1.54 m. Objects have stable
 IDs, independent enable flags and configurable poses/dimensions. Keep disabled
 IDs in `object_ids` so the loader can remove stale objects. Unmanaged objects
 are preserved. Get/ApplyPlanningScene replies have bounded waits and retries.

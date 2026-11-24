@@ -99,12 +99,13 @@ class SyntheticCameras(Node):
         self.depth_pub = self.create_publisher(Image, "/camera/camera/aligned_depth_to_color/image_raw", qos)
         self.info_pub = self.create_publisher(CameraInfo, "/camera/camera/color/camera_info", qos)
         static = []
+        geometry = yaml.safe_load(Path(geometry_file).read_text())
+        link = matrix(geometry["wrist_camera"]["xyz_m"], geometry["wrist_camera"]["quaternion_xyzw"])
         if not use_robot_tf:
             static.extend([transform_message("tool0", "camera_color_optical_frame", self.optical, self.get_clock().now().to_msg()),
+                           transform_message("tool0", "camera_link", link, self.get_clock().now().to_msg()),
                            transform_message("tool0", "dental_brush_tip", matrix([-.00985, 0, .2308], [0, 0, 0, 1]), self.get_clock().now().to_msg())])
         else:
-            geometry = yaml.safe_load(Path(geometry_file).read_text())
-            link = matrix(geometry["wrist_camera"]["xyz_m"], geometry["wrist_camera"]["quaternion_xyzw"])
             static.append(transform_message("camera_link", "camera_color_optical_frame", np.linalg.inv(link)@self.optical, self.get_clock().now().to_msg()))
         self.static.sendTransform(static)
         self.timer = self.create_timer(.2, self.publish)
@@ -118,7 +119,8 @@ class SyntheticCameras(Node):
         return message
 
     def polygon(self, pose, half):
-        points = np.array([[-half, half, 0], [half, half, 0], [half, -half, 0], [-half, -half, 0]])@pose[:3, :3].T+pose[:3, 3]
+        hx, hy = (half, half) if np.isscalar(half) else half
+        points = np.array([[-hx, hy, 0], [hx, hy, 0], [hx, -hy, 0], [-hx, -hy, 0]])@pose[:3, :3].T+pose[:3, 3]
         if np.min(points[:, 2]) <= .01:
             return None
         pixels = cv2.projectPoints(points, np.zeros(3), np.zeros(3), self.k, np.zeros(5))[0].reshape(4, 2)
@@ -165,6 +167,12 @@ class SyntheticCameras(Node):
                                              flags=cv2.INTER_NEAREST, borderValue=255)
                 yy, xx = self.paint_depth(depth, encoded, pose)
                 image[yy, xx] = warped[yy, xx, None]
+        # v12's main plate is 188 x 53.7 mm with its flat top at CAD Z=5 mm.
+        base_pose=camera_from_base@self.jaw@matrix([0,0,.005],[0,0,0,1])
+        base_polygon=self.polygon(base_pose,(.094,.02685))
+        if base_polygon is not None:
+            yy,xx=self.paint_depth(depth,base_polygon,base_pose)
+            image[yy,xx]=240
         for name, data in self.teeth.items():
             pose = camera_from_base@self.jaw@matrix(data["position_m"], data["orientation_xyzw"])
             polygon = self.polygon(pose, .003)

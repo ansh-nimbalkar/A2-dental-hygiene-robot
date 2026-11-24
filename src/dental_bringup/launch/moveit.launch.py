@@ -66,9 +66,14 @@ def _setup(context):
             return yaml.safe_load(stream)
 
     description = {"robot_description": ParameterValue(model, value_type=str)}
-    semantic = {"robot_description_semantic": xacro.process_file(
+    semantic_model = xacro.process_file(
         str(share / "srdf/ur.srdf.xacro"), mappings={"name": "ur", "prefix": ""},
-    ).toxml()}
+    )
+    adjacent = semantic_model.createElement("disable_collisions")
+    for key, value in {"link1": "dental_ee_cad_origin", "link2": "dental_ee_bristles", "reason": "Adjacent"}.items():
+        adjacent.setAttribute(key, value)
+    semantic_model.documentElement.appendChild(adjacent)
+    semantic = {"robot_description_semantic": semantic_model.toxml()}
     kinematics = str(share / "config/kinematics.yaml")
     planning = {"robot_description_planning": config("joint_limits.yaml")}
     ompl = config("ompl_planning.yaml")
@@ -116,6 +121,12 @@ def _setup(context):
         "Topic": {"Value": "/dental/perception/blemishes", "Depth": 1,
                          "Reliability Policy": "Reliable", "Durability Policy": "Transient Local"},
     })
+    manager["Displays"].append({
+        "Class": "rviz_default_plugins/MarkerArray", "Name": "Brush contact path",
+        "Enabled": True, "Value": True,
+        "Topic": {"Value": "/dental/motion/brushing_path", "Depth": 1,
+                  "Reliability Policy": "Reliable", "Durability Policy": "Transient Local"},
+    })
     for name, topic in (("Jaw localisation - ArUco", "/dental/perception/localisation_overlay"),
                         ("Tooth inspection - blemishes", "/dental/perception/overlay")):
         manager["Displays"].append({
@@ -134,11 +145,11 @@ def _setup(context):
         "Frames": {"All Enabled": False, **{frame: {"Value": True} for frame in frames}},
     })
     manager["Displays"].append({
-        "Class": "rviz_default_plugins/PointCloud2", "Name": "Live wrist depth - toggle to verify alignment",
-        "Enabled": False, "Value": False, "Style": "Points", "Size (Pixels)": 2,
-        "Alpha": 0.6, "Decay Time": 0.0, "Color Transformer": "RGB8",
+        "Class": "rviz_default_plugins/PointCloud2", "Name": "Live wrist depth",
+        "Enabled": True, "Value": True, "Style": "Points", "Size (Pixels)": 2,
+        "Alpha": 1.0, "Decay Time": 0.0, "Color Transformer": "RGB8",
         "Position Transformer": "XYZ",
-        "Topic": {"Value": "/camera/camera/depth/color/points", "Depth": 1,
+        "Topic": {"Value": "/dental/perception/depth_cloud", "Depth": 1,
                   "Reliability Policy": "Best Effort", "Durability Policy": "Volatile"},
     })
     temporary_view = tempfile.TemporaryDirectory(prefix="dental_rviz_")
@@ -187,7 +198,10 @@ def _setup(context):
         ),
         Node(
             package="dental_motion", executable="motion_node", name="motion", output="screen",
-            parameters=shared + [{
+            parameters=shared + [LaunchConfiguration("brushing_config"), {
+                "allow_real_contact_execution": ParameterValue(LaunchConfiguration("allow_real_contact_execution"), value_type=bool),
+                "velocity_scaling": float(LaunchConfiguration("velocity_scaling").perform(context) or (.30 if fake else .15)),
+                "acceleration_scaling": float(LaunchConfiguration("acceleration_scaling").perform(context) or (.20 if fake else .10)),
                 "robot_mode": mode, "planning_group": "ur_manipulator", "target_link": "tool0",
                 "allow_fake_execution": allow_execution if fake else False,
                 "allow_real_execution": False if fake else allow_execution,
@@ -199,6 +213,10 @@ def _setup(context):
 
 def generate_launch_description():
     return LaunchDescription([
+        DeclareLaunchArgument("velocity_scaling", default_value="", description="Transit joint velocity fraction; default fake=0.30, real=0.15"),
+        DeclareLaunchArgument("acceleration_scaling", default_value="", description="Transit joint acceleration fraction; default fake=0.20, real=0.10"),
+        DeclareLaunchArgument("brushing_config", default_value=str(Path(get_package_share_directory("dental_motion")) / "config/brushing.yaml")),
+        DeclareLaunchArgument("allow_real_contact_execution", default_value="false", choices=["true", "false"]),
         DeclareLaunchArgument("robot_description_file", description="Expanded UR5e and dental assembly URDF"),
         DeclareLaunchArgument("robot_mode", choices=["fake", "real"]),
         DeclareLaunchArgument("allow_execution", default_value="false", choices=["true", "false"]),

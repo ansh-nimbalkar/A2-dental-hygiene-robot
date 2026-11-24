@@ -1,8 +1,17 @@
 # Tool ID must refer to a physical/defined tool calibrated for the UR5e.
 DentalTarget target
 string tool_id
+# Plan the complete contact/stroke/retract path; execute only with explicit permission.
+bool execute
+# Rehearse the pattern 10 mm above the surface; collision checking stays fully enabled.
+bool noncontact_rehearsal
 ---
 bool success
+bool planned
+bool executed
+# True once treatment-path execution was dispatched, including rehearsal/partial execution.
+# This is a recovery flag, not evidence of physical contact.
+bool contact_started
 string message
 ---
 string phase

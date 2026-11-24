@@ -33,7 +33,7 @@
 
   <xacro:macro name="dental_end_effector" params="prefix:=dental_ee_ geometry:=${xacro.load_yaml('$(find dental_description)/config/tool_geometry.yaml')}">
     <xacro:property name="dental_geometry" value="${geometry}"/>
-    <!-- One rigid link owns the complete locked assembly collision model.
+    <!-- One rigid link owns the rigid locked assembly collision model.
          Frame-only children do not create collisions between touching parts.
          No mass/inertia or moving-joint limits have been inferred from CAD. -->
     <link name="${prefix}cad_origin">
@@ -49,7 +49,10 @@
       <xacro:dental_ee_part_geometry prefix="${prefix}" part="shim" rgba="0.80 0.80 0.85 1"/>
       <xacro:dental_ee_part_geometry prefix="${prefix}" part="key" rgba="0.90 0.50 0.20 1"/>
       <xacro:dental_ee_part_geometry prefix="${prefix}" part="tool" rgba="0.25 0.70 0.65 1"/>
-      <!-- Simple bristle envelope; the tip remains a separate fixed datum. -->
+    </link>
+    <!-- Separate compliant bristles from the rigid assembly for narrowly scoped
+         bristle/jaw contact planning. The verified CAD/TCP transforms are unchanged. -->
+    <link name="${prefix}bristles">
       <visual name="${prefix}bristles_visual">
         <origin xyz="${dental_geometry['brush']['tip_xyz_m'][0]} ${dental_geometry['brush']['tip_xyz_m'][1]} ${dental_geometry['brush']['tip_xyz_m'][2] + dental_geometry['brush']['extension_m']/2}"/>
         <geometry><cylinder radius="${dental_geometry['brush']['envelope_radius_m']}" length="${dental_geometry['brush']['extension_m']}"/></geometry>
@@ -60,6 +63,10 @@
         <geometry><cylinder radius="${dental_geometry['brush']['envelope_radius_m']}" length="${dental_geometry['brush']['extension_m']}"/></geometry>
       </collision>
     </link>
+    <joint name="${prefix}bristles_joint" type="fixed">
+      <parent link="${prefix}cad_origin"/><child link="${prefix}bristles"/>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+    </joint>
 
     <xacro:dental_ee_part_frame prefix="${prefix}" part="lid" xyz="0 0 0.0009"/>
     <xacro:dental_ee_part_frame prefix="${prefix}" part="frame" xyz="-0.00855 0 -0.02775"/>

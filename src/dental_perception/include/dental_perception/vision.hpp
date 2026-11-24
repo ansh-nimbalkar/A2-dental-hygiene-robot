@@ -1,4 +1,5 @@
 #pragma once
+#include <utility>
 
 #include <opencv2/core.hpp>
 #include <string>
@@ -53,6 +54,8 @@ struct Finding {
 struct Inspection {
   std::vector<Finding> findings;
   cv::Mat overlay;
+  double depth_reference_bias_m = 0.;
+  int depth_reference_patches = 0;
 };
 struct Settings {
   double crown_half_size_m = 0.003;
@@ -63,6 +66,15 @@ struct Settings {
   int minimum_blob_pixels = 3;
   double black_threshold = 70;
 };
+// Three distinct, registered observations. Invalid depth requires a valid majority;
+// persistent surface bias is deliberately preserved for the existing depth gate.
+std::pair<cv::Mat,cv::Mat> median_rgbd(const std::vector<cv::Mat> &rgb,
+                                      const std::vector<cv::Mat> &depth,
+                                      double maximum_spread_m=.004);
+// Diagnostic geometry and its original colour-image pixels. Never modifies depth.
+std::vector<cv::Point3f> depth_cloud_points(const cv::Mat &depth_m,
+                                          const Camera &camera,int stride=1,
+                                          std::vector<cv::Point> *source_pixels=nullptr);
 // Shared, resolution-aware camera diagnostic banner; never modifies detector input.
 void draw_hud(cv::Mat &image, const std::string &title, const std::string &detail,
               const cv::Scalar &accent);
@@ -74,5 +86,6 @@ JawEstimate localise(const cv::Mat &bgr, const Camera &camera,
                      const cv::Mat *registered_depth_m = nullptr, double depth_tolerance_m = .01);
 Inspection inspect(const cv::Mat &bgr, const cv::Mat &depth_m,
                    const Camera &camera, const std::vector<Tooth> &teeth,
-                   const Settings &settings = {}, cv::Mat *diagnostic_overlay = nullptr);
+                   const Settings &settings = {}, cv::Mat *diagnostic_overlay = nullptr,
+                   const Transform *camera_from_jaw = nullptr);
 } // namespace dental_perception

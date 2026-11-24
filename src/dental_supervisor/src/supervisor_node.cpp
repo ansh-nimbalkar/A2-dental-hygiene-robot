@@ -15,6 +15,7 @@
 #include "dental_interfaces/action/inspect_teeth.hpp"
 #include "dental_interfaces/action/move_to_pose.hpp"
 #include "dental_interfaces/action/run_cycle.hpp"
+#include "dental_interfaces/action/treat_target.hpp"
 #include "dental_interfaces/msg/jaw_tracking.hpp"
 #include "dental_interfaces/srv/select_target.hpp"
 #include "geometry_msgs/msg/pose_stamped.hpp"
@@ -32,6 +33,7 @@ public:
   using MoveServerHandle = rclcpp_action::ServerGoalHandle<MoveAction>;
   using MoveClientHandle = rclcpp_action::ClientGoalHandle<MoveAction>;
 
+  using Treat = dental_interfaces::action::TreatTarget;
   using Inspect = dental_interfaces::action::InspectTeeth;
   using Select = dental_interfaces::srv::SelectTarget;
   using Lock = std_srvs::srv::SetBool;
@@ -41,13 +43,21 @@ public:
 
   SupervisorNode() : Node("supervisor") {
     declare_parameter<bool>("allow_execution_requests", false);
+    declare_parameter<bool>("allow_real_contact_execution", false);
+    declare_parameter<std::string>("treatment_mode", "noncontact");
+    declare_parameter<double>("brushing_timeout_s",900.);
+    const auto treatment=get_parameter("treatment_mode").as_string();
+    if(treatment!="noncontact" && treatment!="brush" && treatment!="brush_rehearsal")throw std::runtime_error("Invalid treatment_mode");
 
     declare_parameter<std::string>("robot_mode", "fake");
     declare_parameter<bool>("brush_tip_calibrated", false);
     declare_parameter<bool>("marker_layout_verified", false);
     declare_parameter<bool>("workcell_calibrated", false);
-    declare_parameter<std::vector<double>>("overview_position_m", {.54,.08,.55});
+    declare_parameter<std::vector<double>>("overview_position_m", {.5201,.1445,.6900});
+    declare_parameter<std::string>("overview_mount_frame","camera_link");
+    declare_parameter<double>("overview_mount_azimuth_rad",.228345);
     declare_parameter<double>("overview_settle_s",1.);
+    declare_parameter<int>("inspection_retry_attempts",3);
     declare_parameter<double>("inspection_height_m", .35);
     declare_parameter<double>("inspection_settle_s", 1.);
     declare_parameter<double>("approach_distance_m", .06);
@@ -79,6 +89,7 @@ public:
     tf_buffer_ = std::make_unique<tf2_ros::Buffer>(get_clock());
     tf_listener_ =
         std::make_unique<tf2_ros::TransformListener>(*tf_buffer_, this, true);
+    treat_client_ = rclcpp_action::create_client<Treat>(this,"/dental/motion/treat_target");
     inspect_client_ = rclcpp_action::create_client<Inspect>(
         this, "/dental/perception/inspect");
     select_client_ = create_client<Select>("/dental/targets/select");
@@ -107,6 +118,10 @@ public:
 
         [this](const rclcpp_action::GoalUUID &,
                std::shared_ptr<const MoveAction::Goal> goal) {
+          if(contact_recovery_required_) {
+            RCLCPP_ERROR(get_logger(),"Contact recovery required: clear brush and restart");
+            return rclcpp_action::GoalResponse::REJECT;
+          }
           // Execution requires explicit launch permission.
           if (goal->execute &&
               !get_parameter("allow_execution_requests").as_bool()) {
@@ -150,6 +165,18 @@ public:
         this, "/dental/supervisor/run_cycle",
         [this](const rclcpp_action::GoalUUID &,
                std::shared_ptr<const RunCycle::Goal> goal) {
+          if(contact_recovery_required_) {
+            RCLCPP_ERROR(get_logger(),"RunCycle rejected: clear brush and restart after contact fault");
+            return rclcpp_action::GoalResponse::REJECT;
+          }
+          const auto treatment=get_parameter("treatment_mode").as_string();
+          if(treatment!="noncontact" && treatment!="brush" && treatment!="brush_rehearsal")return rclcpp_action::GoalResponse::REJECT;
+          if(treatment!="noncontact" && (!treat_client_->action_server_is_ready() ||
+             (treatment=="brush" && goal->execute && get_parameter("robot_mode").as_string()=="real" &&
+              !get_parameter("allow_real_contact_execution").as_bool()))) {
+            RCLCPP_ERROR(get_logger(),"RunCycle rejected: contact server unavailable or real contact permission disabled");
+            return rclcpp_action::GoalResponse::REJECT;
+          }
           if (motion_stop_unconfirmed_) {
             RCLCPP_ERROR(get_logger(), "RunCycle rejected: previous motion stop is unconfirmed; verify the arm is stopped before restarting");
             return rclcpp_action::GoalResponse::REJECT;
@@ -229,6 +256,7 @@ private:
   geometry_msgs::msg::PoseStamped wait_for_jaw(int64_t not_before=0,int markers=3) {
     const auto end =
         std::chrono::steady_clock::now() + std::chrono::seconds(12);
+    std::string reason="No tracking data received";
     std::unique_lock<std::mutex> lock(jaw_mutex_);
     while (rclcpp::ok() && std::chrono::steady_clock::now() < end) {
       const double age =
@@ -239,9 +267,24 @@ private:
           rclcpp::Time(tracking_.header.stamp).nanoseconds()>not_before &&
           (now()-rclcpp::Time(tracking_.header.stamp)).seconds()<.8)
         return jaw_pose_;
+      const double tracking_age=rclcpp::Time(tracking_.header.stamp).nanoseconds()>0
+          ?(now()-rclcpp::Time(tracking_.header.stamp)).seconds():-1.;
+      std::ostringstream detail;
+      detail<<"markers "<<static_cast<int>(tracking_.marker_count)<<"/"<<markers
+            <<", stable="<<(jaw_stable_?"true":"false")
+            <<", tracking state="<<static_cast<int>(tracking_.state)
+            <<", tracking age="<<tracking_age<<" s, scene age="
+            <<(rclcpp::Time(jaw_pose_.header.stamp).nanoseconds()>0?age:-1.)<<" s";
+      if(rclcpp::Time(jaw_pose_.header.stamp).nanoseconds()<=not_before ||
+         rclcpp::Time(tracking_.header.stamp).nanoseconds()<=not_before)
+        detail<<", waiting for observations captured after overview";
+      if(!tracking_.detail.empty())detail<<"; "<<tracking_.detail;
+      reason=detail.str();
+      if(std::chrono::steady_clock::now()>end-std::chrono::seconds(10))
+        RCLCPP_INFO_THROTTLE(get_logger(),*get_clock(),3000,"Jaw acquisition waiting: %s",reason.c_str());
       jaw_cv_.wait_for(lock, std::chrono::milliseconds(100));
     }
-    throw std::runtime_error("No fresh settled jaw accepted by workcell with "+std::to_string(markers)+" visible markers");
+    throw std::runtime_error("No fresh settled jaw accepted by workcell with "+std::to_string(markers)+" visible markers: "+reason);
   }
   tf2::Transform link_transform(const std::string &from) {
     const auto message = tf_buffer_->lookupTransform(
@@ -317,51 +360,104 @@ private:
       throw std::runtime_error(response.result ? response.result->message
                                                : "Missing motion result");
   }
+  void brush(const dental_interfaces::msg::DentalTarget &target,bool rehearsal) {
+    const double configured_timeout=get_parameter("brushing_timeout_s").as_double();
+    if(!std::isfinite(configured_timeout)||configured_timeout<30||configured_timeout>1800)
+      throw std::runtime_error("brushing_timeout_s must be between 30 and 1800 seconds");
+    Treat::Goal goal;goal.target=target;goal.tool_id="toothbrush";goal.execute=true;
+    goal.noncontact_rehearsal=rehearsal;
+    motion_stop_unconfirmed_=true;
+    auto future=treat_client_->async_send_goal(goal);
+    auto accepted=await(future,10,"Brushing acceptance");
+    if(!accepted){motion_stop_unconfirmed_=false;throw std::runtime_error("Brushing request rejected");}
+    auto result_future=treat_client_->async_get_result(accepted);
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::duration<double>(configured_timeout);
+    while(result_future.wait_for(std::chrono::milliseconds(50))!=std::future_status::ready){
+      if(!jaw_stable_ || std::chrono::steady_clock::now()>deadline){
+        auto cancellation=treat_client_->async_cancel_goal(accepted);(void)cancellation;
+        contact_recovery_required_=true;
+        if(result_future.wait_for(std::chrono::seconds(5))!=std::future_status::ready)
+          throw std::runtime_error("Brush stop unconfirmed; clear brush before restarting");
+        break;
+      }
+    }
+    const auto response=result_future.get();
+    motion_stop_unconfirmed_=false;
+    if(response.code!=rclcpp_action::ResultCode::SUCCEEDED || !response.result ||
+       !response.result->success || !response.result->planned || !response.result->executed){
+      if(!response.result || response.result->contact_started)contact_recovery_required_=true;
+      throw std::runtime_error(response.result?response.result->message:"Missing brushing result");
+    }
+  }
   dental_interfaces::msg::DentalFindingArray
-  inspect(const std::string &region) {
-    Inspect::Goal goal;
-    goal.region_id = region;
-    auto future = inspect_client_->async_send_goal(goal);
-    auto accepted = await(future, 5, "Inspection acceptance");
-    if (!accepted)
-      throw std::runtime_error("Inspection rejected");
-    auto result_future = inspect_client_->async_get_result(accepted);
-    auto response = await(result_future, 12, "Inspection result");
-    if (response.code != rclcpp_action::ResultCode::SUCCEEDED ||
-        !response.result || !response.result->success)
-      throw std::runtime_error(response.result ? response.result->message
-                                               : "Missing inspection result");
-    return response.result->findings;
+  inspect(const std::shared_ptr<RunCycleHandle> &cycle,int treated) {
+    const int attempts=get_parameter("inspection_retry_attempts").as_int();
+    if(attempts<1 || attempts>3)throw std::runtime_error("inspection_retry_attempts must be 1-3");
+    for(int attempt=1;attempt<=attempts;++attempt){
+      if(!jaw_stable_)throw std::runtime_error("Jaw scene invalidated before inspection");
+      Inspect::Goal goal;goal.region_id=cycle->get_goal()->region_id;
+      auto future=inspect_client_->async_send_goal(goal);
+      auto accepted=await(future,5,"Inspection acceptance");
+      if(!accepted)throw std::runtime_error("Inspection rejected");
+      auto result_future=inspect_client_->async_get_result(accepted);
+      auto response=await(result_future,12,"Inspection result");
+      if(response.code==rclcpp_action::ResultCode::SUCCEEDED && response.result && response.result->success)
+        return response.result->findings;
+      const std::string reason=response.result?response.result->message:"Missing inspection result";
+      const bool transient=response.code==rclcpp_action::ResultCode::ABORTED &&
+          (reason.rfind("Insufficient registered surface depth:",0)==0 ||
+           reason.rfind("Unstable tooth depth:",0)==0 ||
+           reason.rfind("Insufficient stable jaw-base depth reference:",0)==0 ||
+           reason.rfind("Camera moved during inspection batch;",0)==0 ||
+           reason=="No three fresh synchronised RGB-D/CameraInfo frames received" ||
+           reason=="Fused RGB-D batch is stale");
+      if(!transient)throw std::runtime_error(reason);
+      if(attempt==attempts)
+        throw std::runtime_error(reason+" (after "+std::to_string(attempts)+" fresh inspection batches)");
+      RCLCPP_WARN(get_logger(),"Inspection batch %d/%d rejected; taking a fresh stationary batch: %s",
+                  attempt,attempts,reason.c_str());
+      cycle_phase(cycle,"RETRYING_INSPECTION_"+std::to_string(attempt+1),treated);
+      std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    }
+    throw std::runtime_error("Inspection attempts exhausted");
   }
   void run_cycle(const std::shared_ptr<RunCycleHandle> &handle) {
     struct Guard {
       std::atomic<bool> &busy;
-      ~Guard() { busy = false; }
+      bool owns=true;
+      void release(){if(owns){owns=false;busy=false;}}
+      ~Guard() { release(); }
     } guard{busy_};
     auto result = std::make_shared<RunCycle::Result>();
     bool locked = false;
+    const auto treatment=get_parameter("treatment_mode").as_string();
+    const bool brushing=treatment!="noncontact",rehearsal=treatment=="brush_rehearsal";
     try {
       const bool execute = handle->get_goal()->execute;
       lock_jaw(false);  // Overview is the explicit live-localisation stage of each cycle.
       cycle_phase(handle,"MOVING_TO_OVERVIEW",0);
       const auto position=get_parameter("overview_position_m").as_double_array();
-      // ArUco does not require a world-aligned image. Retain the current
-      // camera heading while looking down, avoiding a needless wrist turn.
+      // Fix the calibrated camera mount on the outward side of tool0,
+      // independently of the arm's starting orientation. Solve the
+      // optical heading from the actual mounting offset, not a guessed wrist yaw.
       const auto optical_frame=get_parameter("wrist_optical_frame").as_string();
-      const auto current_camera=tf_buffer_->lookupTransform(
-          "base_link",optical_frame,tf2::TimePointZero,tf2::durationFromSec(1));
-      tf2::Transform base_from_camera;tf2::fromMsg(current_camera.transform,base_from_camera);
-      auto heading=base_from_camera.getBasis().getColumn(0);
-      if(std::hypot(heading.x(),heading.y())<1e-3)heading=tf2::Vector3(1,0,0);
+      const auto tool_from_optical=link_transform(optical_frame);
+      const auto tool_from_mount=link_transform(get_parameter("overview_mount_frame").as_string());
+      const auto offset=tool_from_optical.getBasis().transpose()*tool_from_mount.getOrigin();
+      const double azimuth=get_parameter("overview_mount_azimuth_rad").as_double();
+      if(!std::isfinite(azimuth) || std::hypot(offset.x(),offset.y())<.001)
+        throw std::runtime_error("Overview needs a finite mount azimuth and a calibrated lateral camera offset");
+      const double yaw=azimuth+std::atan2(offset.y(),offset.x());
+      const tf2::Vector3 heading(std::cos(yaw),std::sin(yaw),0);
       const tf2::Transform overview(facing(tf2::Vector3(0,0,1),heading),
                                     tf2::Vector3(position[0],position[1],position[2]));
       // Bootstrap uses the existing table/boundary scene, before the jaw can be observed.
-      move(tool_pose(overview,link_transform(get_parameter("wrist_optical_frame").as_string())),
+      move(tool_pose(overview,tool_from_optical),
            execute,"ompl",geometry_msgs::msg::PoseStamped(),false);
       if(!execute && !jaw_stable_){
         result->success=true;
         result->message="Plan-only overview checked; camera has not moved, so jaw acquisition/inspection was not performed";
-        handle->succeed(result);return;
+        guard.release();handle->succeed(result);return;
       }
       int64_t acquired_after=0;
       if(execute){
@@ -405,9 +501,14 @@ private:
           std::this_thread::sleep_for(std::chrono::duration<double>(settle));
         }
         cycle_phase(handle, "INSPECTING", result->treated_count);
-        auto findings = inspect(handle->get_goal()->region_id);
+        auto findings = inspect(handle,result->treated_count);
         if (!jaw_stable_)
           throw std::runtime_error("Jaw tracking lost during inspection");
+        if(findings.findings.empty()){
+          cycle_phase(handle,"CONFIRMING_CLEAN",result->treated_count);
+          std::this_thread::sleep_for(std::chrono::milliseconds(300));
+          findings=inspect(handle,result->treated_count);
+        }
         if (findings.findings.empty()) {
           result->success = true;
           result->message = "Completed RGB-D inspection: no blemishes remain";
@@ -433,7 +534,7 @@ private:
             unresolved.insert(f.tooth_id);
           std::ostringstream text;
           text << "Unresolved blemishes after at most " << maximum
-               << " non-contact attempts per tooth:";
+               << (rehearsal?" rehearsal visits per tooth:":(brushing?" brushing attempts per tooth:":" non-contact attempts per tooth:"));
           for (const auto &id : unresolved)
             text << " " << id;
           result->message = text.str();
@@ -471,6 +572,10 @@ private:
         cycle_phase(handle, "NONCONTACT_" + finding.tooth_id,
                     result->treated_count);
         move(near, execute, "cartesian");
+        if(brushing){
+          cycle_phase(handle,(rehearsal?"REHEARSING_":"BRUSHING_")+finding.tooth_id,result->treated_count);
+          brush(selected->target,rehearsal);
+        }
         if (execute) {
           ++attempts[finding.tooth_id];
           ++result->treated_count;
@@ -484,12 +589,13 @@ private:
         result->message = "Cycle stopped at bounded inspection limit";
       lock_jaw(false);
       locked = false;
+      guard.release();
       if (result->success)
         handle->succeed(result);
       else
         handle->abort(result);
     } catch (const std::exception &e) {
-      if (locked && !motion_stop_unconfirmed_ && rclcpp::ok()) {
+      if (locked && !motion_stop_unconfirmed_ && !contact_recovery_required_ && rclcpp::ok()) {
         try {
           lock_jaw(false);
         } catch (const std::exception &) {
@@ -499,6 +605,7 @@ private:
       result->message =
           std::string("Cycle stopped; no further motion requested: ") +
           e.what();
+      guard.release();
       if (rclcpp::ok())
         handle->abort(result);
       RCLCPP_ERROR(get_logger(), "%s", result->message.c_str());
@@ -522,8 +629,8 @@ private:
 
     RCLCPP_ERROR(get_logger(), "%s", reason.c_str());
 
-    handle->abort(result);
     busy_.store(false);
+    handle->abort(result);
   }
 
   void forward_motion(const std::shared_ptr<MoveServerHandle> &handle) {
@@ -564,6 +671,7 @@ private:
             result->message = "Motion node returned no result";
           }
 
+          busy_.store(false);
           if (response.code == rclcpp_action::ResultCode::SUCCEEDED &&
               result->success) {
             RCLCPP_INFO(get_logger(), "Supervised motion planning succeeded");
@@ -574,7 +682,6 @@ private:
             handle->abort(result);
           }
 
-          busy_.store(false);
         };
 
     try {
@@ -605,6 +712,8 @@ private:
 
   std::atomic<bool> busy_{false};
 
+  std::atomic<bool> contact_recovery_required_{false};
+  rclcpp_action::Client<Treat>::SharedPtr treat_client_;
   rclcpp_action::Client<MoveAction>::SharedPtr motion_client_;
   rclcpp_action::Server<MoveAction>::SharedPtr move_server_;
   rclcpp_action::Server<RunCycle>::SharedPtr run_cycle_server_;

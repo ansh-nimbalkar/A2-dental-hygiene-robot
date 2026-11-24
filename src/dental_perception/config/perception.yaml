@@ -38,5 +38,7 @@ supervisor:
     noncontact_gap_m: 0.01
     maximum_attempts: 3
     wrist_optical_frame: camera_color_optical_frame
-    overview_position_m: [0.54, 0.08, 0.55]  # Camera optical centre in base_link, pointing down.
+    overview_position_m: [0.5201, 0.1445, 0.6900]  # Live camera optical centre captured 2026-11-24, base_link.
+    overview_mount_frame: camera_link
+    overview_mount_azimuth_rad: 0.228345  # Fixed captured heading, levelled downward; mount points outward (+X/+Y).
     overview_settle_s: 1.0
