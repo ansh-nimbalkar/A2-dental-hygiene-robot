@@ -2,8 +2,8 @@
 
 The supervisor, pose-motion planner and configured workcell form the working
 pipeline. Optional perception now localises the jaw, produces RGB-D blemish
-findings and drives a bounded non-contact inspection cycle. Physical tool
-actuation remains incomplete; see [PERCEPTION_HANDOFF.md](PERCEPTION_HANDOFF.md).
+findings and drives a bounded inspection cycle with default non-contact visits
+and optional guarded contact strokes. Physical tool actuation remains incomplete; see [PERCEPTION_HANDOFF.md](PERCEPTION_HANDOFF.md).
 
 ## Package ownership (Tentative)
 
@@ -33,7 +33,10 @@ actuation remains incomplete; see [PERCEPTION_HANDOFF.md](PERCEPTION_HANDOFF.md)
   after successful TF2 transform and validations.
 - `/dental/supervisor/run_cycle`: `dental_interfaces/action/RunCycle`.
   Explicit execute flag; camera overview, four-marker localisation, inspection, non-contact visit, retract,
-  reinspect, at most three visits per affected tooth. No brushing/actuation.
+  reinspect, at most three visits per affected tooth. treatment_mode=brush adds
+  contact strokes at each visit; brush_rehearsal runs the same pattern at a
+  10 mm TCP standoff with full collisions and contact execution disabled.
+  Tool actuation remains separate.
 - `/dental/targets/select`: `dental_interfaces/srv/SelectTarget` accepts exact
   inspection findings and exhausted tooth IDs, avoiding topic/service races.
 - `/dental/perception/jaw_pose` -> workcell ApplyPlanningScene ->
@@ -49,6 +52,11 @@ actuation remains incomplete; see [PERCEPTION_HANDOFF.md](PERCEPTION_HANDOFF.md)
 - `/dental/supervisor/move_to_pose`: `dental_interfaces/action/MoveToPose`;
   forwards validated requests and feedback to `/dental/motion/move_to_pose`.
 - `/dental/motion/treat_target`: `dental_interfaces/action/TreatTarget`.
+  Explicit execute flag and full contact/stroke/retract planning from an aligned
+  hover. Contact uses a local bristle/jaw collision exception; the live scene
+  stays unchanged. Real execution requires a tested wrench cutoff and explicit
+  contact permission. A fault after dispatch requires operator recovery.
+  `/dental/motion/brushing_path` publishes the cyan RViz path while the jaw is locked.
 - `/dental/tools/change_tool`: `dental_interfaces/action/ChangeTool`.
 
 ## Coordinate and interpretation contract for perception
@@ -84,7 +92,10 @@ MoveIt and motion node use the same attached UR5e/end-effector description.
 - `enable_perception:=true` adds localisation/inspection/target selection and
   the non-contact cycle. Real approaches require verified marker layout, TCP
   and calibrated real workcell geometry.
-  `TreatTarget`/`ChangeTool` remain unimplemented; no physical brushing is requested. The
+  `TreatTarget` implements optional surface-tangent brushing with zero intentional
+  compression and software wrench monitoring. Real contact defaults to disabled
+  pending a tested force limit; physical cleaning efficacy is unverified.
+  `ChangeTool` remains unimplemented. The
   previous generic `nodes.launch.py` and standalone `scripts/launch` files
   have been removed.
 

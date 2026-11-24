@@ -5,9 +5,9 @@ ArUco localisation and registered RGB-D inspection; no overhead camera is used.
 Its mount is fixed to tool0, and the robot TF at image acquisition time supplies
 its changing pose in base_link.
 
-This protocol covers inspection and non-contact visits, not brushing, force
-control or tool actuation. The software has been checked offline with fake
-hardware. Actual camera/TCP/workcell alignment must be checked at the bench.
+The default protocol covers inspection and non-contact visits. Optional contact
+strokes are described below; physical cleaning efficacy has not been verified.
+Actual camera/TCP/workcell alignment must be checked at the bench.
 The repository's brush, marker-layout and workcell verification flags are false;
 a default real autonomous request is therefore deliberately rejected.
 
@@ -52,6 +52,178 @@ Synthetic images use compact, reliable RGB-D transport with scaled intrinsics
 preserving the optical field of view. Live camera resolution and sensor-data
 QoS are unchanged.
 
+## Optional contact-stroke simulation and commissioning
+
+Rebuild all packages through dental_bringup after this increment: TreatTarget's
+interface now includes execute/planned/executed/contact_started fields. Restart
+existing nodes after rebuilding.
+
+```bash
+ros2 launch dental_bringup simulation.launch.py \
+  allow_fake_execution:=true treatment_mode:=brush
+```
+
+Send the same RunCycle goal on domain 96 shown above. After NONCONTACT, expect
+BRUSHING_tooth_05, then retraction and reinspection. The bristle tip reaches the
+RGB-D measured surface plane and translates along the tooth tangent, initially
++/-2 mm, for ten back-and-forth cycles with a 30 mm/s stroke cap. Stroke
+timing uses 20% joint velocity and 30% acceleration scaling before applying
+the TCP speed cap; reversals still stop completely. Contact
+approach and withdrawal keep a 3 mm/s cap. Each straight leg is timed separately
+with zero boundary velocity/acceleration at reversals. Stroke endpoints
+are clipped to the crown interior. There is zero intentional compression and no
+rotation during contact. The complete contact/stroke/retract trajectory is
+planned before dispatch. Only the separate bristle link may contact jaw_model
+in a local planning snapshot; rigid assembly, robot and other workcell collisions
+remain checked. The live scene's allowed-collision matrix is unchanged.
+RViz's cyan Brush contact path display and normal trajectory preview show the
+planned pass; the cyan line clears when live localisation resumes. RunCycle
+execute=false retains the existing partial overview/approach dry-run semantics;
+it does not certify an entire hypothetical contact cycle. TreatTarget with
+execute=false plans the complete stroke from the current aligned hover.
+Default synthetic ink persists, so three visits end unresolved;
+simulation does not model bristle deformation, contact forces or ink removal.
+
+After closing simulation, the fake-hardware regression also injects a virtual
+wrench overload (its 2 N threshold is a test fixture only):
+
+```bash
+/usr/bin/python3 scripts/tests/perception_workflow.py --moveit --brushing --rviz
+```
+
+For a complete non-contact rehearsal, use treatment_mode:=brush_rehearsal in
+simulation.launch.py or real_workflow.launch.py. It runs the stroke pattern with
+the existing dental_brush_tip TCP 10 mm above the measured surface; the transform
+is unchanged. RViz labels the cyan path REHEARSAL +10 mm and the supervisor
+reports REHEARSING_tooth_XX. Bristle/jaw collisions remain checked in rehearsal.
+A tested force cutoff/contact permission is only needed for actual contact mode.
+The TreatTarget goal now has an immutable noncontact_rehearsal flag (default false);
+rebuild/restart consumers after changing the interface. Its legacy contact_started
+result is a trajectory-dispatch recovery flag, including for rehearsal, rather
+than proof of physical contact.
+
+Transit joint velocity/acceleration fractions now default to 0.30/0.20 on fake
+hardware and 0.15/0.10 on real hardware. velocity_scaling/acceleration_scaling
+launch arguments override these. Updating the corresponding /motion parameters
+between requests affects subsequent transit plans. Pendant speed scaling also
+slows real execution. Tooth-adjacent Cartesian transits keep their existing low
+limits. These settings do not change inspection settling or depth consistency.
+
+The rehearsal regression uses fake hardware exclusively:
+
+```bash
+/usr/bin/python3 scripts/tests/perception_workflow.py --moveit --rehearsal --rviz
+```
+
+The recorded-session command below applies only to that same arm, wrist mount
+and station. A different robot needs a fresh factory-kinematics file; a changed
+station also needs its table/rack/boundary geometry checked. The previous +2 mm
+table datum and verification flags are not a calibration for a different setup.
+Use the commissioning stages below for a new station.
+
+To test the complete cycle on the existing lab setup with the brush head absent,
+stop old launches and use the recorded 23 November geometry/calibration:
+
+```bash
+cd ~/Desktop/4231/A2-dental-hygiene-robot
+source scripts/source_ros.sh
+export ROS_DOMAIN_ID=87 ROS_LOCALHOST_ONLY=1
+export DENTAL_LAB_DIR="$PWD/calibration/lab_20261123"
+
+ros2 launch dental_bringup real_workflow.launch.py \
+  robot_ip:=192.168.0.100 \
+  kinematics_params_file:="$DENTAL_LAB_DIR/ur5e_kinematics_new.yaml" \
+  workcell_config:="$DENTAL_LAB_DIR/workcell.yaml" \
+  tool_geometry_file:="$DENTAL_LAB_DIR/tool_geometry.yaml" \
+  perception_config:="$DENTAL_LAB_DIR/perception.yaml" \
+  enable_perception:=true launch_cameras:=true \
+  publish_pointcloud:=false launch_rviz:=true \
+  treatment_mode:=brush_rehearsal \
+  allow_real_contact_execution:=false allow_real_execution:=true
+```
+
+Require Calibration checked successfully for the connected arm. Load/play the
+pendant's External Control program, starting near 20% pendant speed scaling.
+In another sourced repository terminal on domain 87:
+
+```bash
+ros2 control list_controllers
+ros2 topic echo /io_and_status_controller/robot_program_running --once
+ros2 param get /supervisor treatment_mode
+ros2 param get /motion allow_real_contact_execution
+
+ros2 action send_goal /dental/supervisor/run_cycle \
+  dental_interfaces/action/RunCycle '{region_id: "", execute: true}' --feedback
+```
+
+Require active scaled_joint_trajectory_controller, program_running=true,
+brush_rehearsal mode and contact permission=false. Jaw stability can be false
+until overview acquisition. Expect overview, localisation, inspection,
+REHEARSING_tooth_XX, retraction and reinspection. Examine ArUco/crown overlays,
+red findings, model alignment and the cyan rehearsal path in RViz. Remaining
+ink is expected with an absent brush, so three visits may end unresolved.
+Do not switch to contact mode until the brush is fitted and the tested force
+cutoff is supplied. The rehearsal offset preserves a further 10 mm virtual-tip
+clearance even with the assumed bristle geometry displayed.
+
+Real contact is disabled by default. A tested maximum force is still pending.
+Keep using the existing non-contact real workflow until that value is supplied.
+The new configuration is src/dental_motion/config/brushing.yaml; use a session
+copy via brushing_config. To commission real contact later, that copy must hold
+the tested positive brushing.maximum_force_n and the actual wrench topic;
+treatment_mode=brush and allow_real_contact_execution=true are also required,
+in addition to the existing real execution/calibration permissions.
+Do not enable those contact permissions without the tested cutoff.
+
+The UR driver publishes tool-frame force on
+/force_torque_sensor_broadcaster/ft_data. Before starting a pass, the motion node
+captures ten fresh unloaded samples at hover and subtracts that baseline. It
+holds orientation constant and monitors the norm of the change in force.
+An overload, invalid/changing wrench frame, or a stream older than 250 ms stops
+execution via a 50 ms watchdog. This is a software cutoff on position-controlled
+motion, not force regulation or a safety-rated force limit; stopping has latency.
+Use the correct installed payload/centre of mass and test cutoff behaviour at
+the bench. See the [UR controller documentation](https://github.com/UniversalRobots/Universal_Robots_ROS2_Driver/blob/main/ur_controllers/doc/index.rst).
+
+The supervisor brushing_timeout_s defaults to 900 seconds so a slow pendant
+speed slider can stretch the controller trajectory without triggering the
+ordinary transit timeout. This deadline is configurable (30-1800 seconds);
+the wrench watchdog remains active throughout contact execution.
+
+A fault after contact-path dispatch keeps the jaw scene locked and blocks new
+motion/cycles. Verify the arm has stopped, clear the brush using the pendant's
+normal recovery procedure, and restart the workflow. It does not automatically
+retract through an unverified contact after a force fault. A planning/baseline
+failure before dispatch does not require contact recovery.
+
+Inspection now combines three distinct fresh, registered RGB-D frames only when
+the camera is stationary. Median RGB/depth removes isolated outliers, requiring
+two agreeing valid depths at each pixel. The existing 4 mm crown consistency
+gate remains. A persistent surface offset or shifted crown outline still fails;
+this requires correcting registration, localisation or the table datum rather
+than hiding it with a larger tolerance. Missing or contradictory depth must not
+be interpreted as a clean tooth.
+
+Inspection fits the surface from bright unmarked crown pixels so IR-biased ink
+depth does not shift the cleaning target. The required depth coverage applies to
+those reference pixels, with the existing six-sample minimum and 4 mm geometric
+gate retained. Black cores grow through connected darker-gray stain pixels;
+fragmented cores are not silently discarded. Gray regions without reliable
+black evidence fail as uncertain rather than reporting a clean tooth.
+
+Keep publish_pointcloud:=false during normal lab operation. Dense textured
+point-cloud generation is optional and can add processing load; the localisation
+and inspection algorithms consume RGB and aligned depth directly. If it was
+enabled, it can be disabled without stopping the driver:
+
+```bash
+ros2 param set /camera/camera pointcloud.enable false
+```
+
+Do not increase image-age or synchronisation tolerances to hide a delayed camera
+pipeline. Perception supplies a separate lightweight depth preview for alignment
+without enabling the driver's dense textured cloud.
+
 ## 2. Common setup in every lab terminal
 
 ```bash
@@ -59,10 +231,17 @@ cd ~/Desktop/4231/A2-dental-hygiene-robot
 source scripts/source_ros.sh
 export ROS_DOMAIN_ID=87 ROS_LOCALHOST_ONLY=1
 export ROBOT_IP=192.168.0.100
-export DENTAL_LAB_DIR="$PWD/calibration/lab_$(TZ=Australia/Sydney date +%Y%m%d)"
-export UR_CALIB="$PWD/calibration/lab_20261118/ur5e_kinematics.yaml"
+export DENTAL_LAB_DIR="$PWD/calibration/lab_$(TZ=Australia/Sydney date +%Y%m%d)_new_robot"
+export UR_CALIB="$DENTAL_LAB_DIR/ur5e_kinematics.yaml"
 mkdir -p "$DENTAL_LAB_DIR"
 ```
+
+Choose a separate directory for each physical arm and station, including when
+switching robots on the same day. Extract its factory calibration before the
+main launch; do not carry another arm's file or calibrated workcell flags over.
+The factory file does not calibrate wrist-camera extrinsics, tool geometry or
+table/rack/boundary poses. Reuse the wrist transform only with the same physical
+mount and clocking; the RealSense supplies its own camera intrinsics.
 
 Use terminal 1 for the main launch, terminal 2 for actions/checks, and optionally
 terminal 3 for continuous topic monitoring/recording. Use one driver and one
@@ -100,9 +279,7 @@ from a different/uncertain arm, before starting the driver:
 ```bash
 ros2 launch dental_bringup calibrate_robot.launch.py \
   robot_ip:="$ROBOT_IP" \
-  target_filename:="$DENTAL_LAB_DIR/ur5e_kinematics_new.yaml"
-
-export UR_CALIB="$DENTAL_LAB_DIR/ur5e_kinematics_new.yaml"
+  target_filename:="$UR_CALIB"
 ```
 
 The extractor sends no robot motion and refuses to overwrite a file. If that
@@ -120,7 +297,7 @@ This copies the existing defaults only when session files do not already exist:
 
 ```bash
 /usr/bin/python3 - <<'PY'
-import os, shutil
+import os, shutil, yaml
 from pathlib import Path
 lab = Path(os.environ["DENTAL_LAB_DIR"])
 sources = {
@@ -132,9 +309,17 @@ for name, source in sources.items():
     destination = lab / name
     if not destination.exists():
         shutil.copy2(source, destination)
+        if name == "perception.yaml":
+            data = yaml.safe_load(destination.read_text())
+            data["perception"]["ros__parameters"]["allow_assumed_marker_layout"] = True
+            destination.write_text(yaml.safe_dump(data, sort_keys=False))
     print(destination)
 PY
 ```
+
+The provisional copy allows the agreed marker-layout assumptions for sensor-only
+inspection; marker_layout_verified remains false and autonomous execution stays
+disabled until the station checks are completed.
 
 The default mounting transform remains tool0 -> CAD:
 XYZ [0,0,0.0498] m, RPY [pi,0,0]. It combines the 5 mm camera plate, measured
@@ -165,9 +350,9 @@ a shared local horizontal approximation of base_link Z=+0.002 m: all ten crown
 checks passed in both views, with unchanged 4 mm depth and 4 px/10 px reprojection
 limits (RMS about 3.82 px in the first view and 3.12 px at inspection). That day's
 session table, nominal jaw and rack use this common datum. The session overview
-camera position is [0.54,0.08,0.55] m, shifted towards the configured table
-centre [0.40,0.00] while covering the jaw-search area; this is also the supervisor
-and perception-YAML overview default. The table-datum adjustment stays local to
+camera position was [0.54,0.08,0.55] m, shifted towards the configured table
+centre [0.40,0.00] while covering the jaw-search area. The current default is
+[0.5201,0.1445,0.6900] m, captured from the live camera on 2026-11-24. The table-datum adjustment stays local to
 the session. This remains a camera-derived approximation: residual
 table-normal differences across wrist poses need physical alignment checks;
 do not keep retuning the datum from individual views or loosen depth rejection.
@@ -185,7 +370,7 @@ ros2 launch dental_bringup real_workflow.launch.py \
   perception_config:="$DENTAL_LAB_DIR/perception.yaml" \
   allow_provisional_workcell:=true \
   enable_perception:=true launch_cameras:=true \
-  publish_pointcloud:=true launch_rviz:=true \
+  publish_pointcloud:=false launch_rviz:=true \
   max_real_joint_excursion_rad:=0.0 \
   allow_real_execution:=false
 ```
@@ -251,7 +436,7 @@ standalone perception launch. Integrated bringup derives it from the table box.
 For cameras separately, use launch_cameras:=false on the main workflow and:
 
 ```bash
-ros2 launch dental_bringup cameras.launch.py publish_pointcloud:=true
+ros2 launch dental_bringup cameras.launch.py publish_pointcloud:=false
 ```
 
 Do not start duplicate camera or perception processes.
@@ -265,14 +450,49 @@ RViz opens with:
 - Jaw localisation - ArUco and Tooth inspection - blemishes image panels;
 - red 3D stain spheres with tooth/confidence labels;
 - selected dental/camera/brush/tooth TF axes;
-- an optional Live wrist depth display, initially disabled to keep the scene clear.
+- a Live wrist depth display, enabled by default for alignment checks.
 
-The fixed frame is base_link. Enable the Live wrist depth checkbox when checking
-alignment; it uses /camera/camera/depth/color/points. Turn it off again for an
-uncluttered motion view. If dock panels overlap on a small screen, drag the two
-image panels beside the 3D view. No second RViz process is needed.
+The fixed frame is base_link. Live wrist depth uses
+/dental/perception/depth_cloud with Best Effort reliability and RGB8 colouring.
+The existing perception node projects full-resolution aligned depth with matching
+RGB at 2 Hz, only while a cloud subscriber exists. It does not require the camera
+driver's dense pointcloud filter. Invalid ranges are omitted; raw XYZ is retained
+so physical alignment offsets remain visible. This restores the detail/colour
+needed to compare teeth and ink with the collision mesh. The camera still supplies
+RGB-D at 15 Hz for perception. If necessary, set `depth_cloud_stride` to `2` on
+`/perception` to reduce only display density; `1` restores full density.
+Turn off the display for an uncluttered motion view. If dock panels overlap on a
+small screen, drag the two image panels beside the 3D view. No second RViz process
+is needed.
 The cloud is an alignment visualisation; it does not add live obstacles to an
 Octomap. Collision planning uses the configured workcell and attached tool.
+
+If acquisition stops with "No fresh settled jaw accepted by workcell", the
+supervisor reports the latest marker count, stable flag, tracking state, observation
+ages and perception detail. Four visible markers and observations captured after
+the overview move are required; a previously accepted pose alone cannot start a
+cycle. Check the localisation overlay and that detail before changing calibration.
+
+Inspection also checks four known flat patches of the v12 main plate, whose top
+is CAD Z=5 mm. Cyan rectangles show these patches in the inspection overlay.
+At least three need sufficient bright, stable depth; their offsets must agree
+within 4 mm and the common normal offset must stay within 10 mm. The current
+batch's median offset becomes a depth datum, shown in the overlay. It adjusts
+inspection residuals only: camera TF, accepted jaw pose, collision mesh and raw
+point cloud do not move. No previous inspection's correction is reused.
+
+Possible stains still need the 4 mm crown-depth check before yielding a 3D target.
+For the known flat v12 teeth, their RGB rays intersect the CAD crown planes after
+this validation. Targets stay on the verified tooth-frame surface rather than
+following millimetre-scale depth fluctuations; measured ink depth must still agree
+with the surrounding measured white surface.
+Clearly white, unmarked regions use a 6 mm presence check; they produce no contact
+point. This remains smaller than the 9 mm CAD crown-to-arch-support step. Missing
+base/crown depth, unstable reference patches, background/support depth and uncertain
+dark regions fail inspection. This separates visibility checks on clean teeth from
+the more precise depth required for a treatment target. The reference does not
+establish hand-eye calibration accuracy on a different station; inspect the raw
+cloud against the table/jaw before physical contact commissioning.
 
 With robot motion disabled, use freedrive and release it before observing:
 
@@ -431,7 +651,7 @@ ros2 launch dental_bringup real_workflow.launch.py \
   perception_config:="$DENTAL_LAB_DIR/perception.yaml" \
   allow_provisional_workcell:=false \
   enable_perception:=true launch_cameras:=true \
-  publish_pointcloud:=true launch_rviz:=true \
+  publish_pointcloud:=false launch_rviz:=true \
   max_real_joint_excursion_rad:=0.0 \
   allow_real_execution:=true
 ```
@@ -472,11 +692,32 @@ This is a preference among sampled candidates, not a proof of a globally shortes
 collision-free path. Review the selected path before commissioning execution.
 Restart the rebuilt workflow before using 0.0: the old node rejected that value.
 
-Overview retains the current camera's horizontal heading while pointing down;
-it does not align the image to world +X. This avoids an unnecessary wrist turn
-before the jaw-aligned inspection view. Joint-limit rejection messages report
+Overview uses the live camera position captured on 2026-11-24:
+base_link [0.5201,0.1445,0.6900] m. Its captured horizontal heading is fixed,
+with roll/pitch levelled to look down. The outward tool0-to-camera_link direction
+is `overview_mount_azimuth_rad=0.228345` (about 13.08 degrees from +X towards +Y);
+the live optical heading is about -86.68 degrees. It does not depend on the
+starting wrist orientation. `overview_mount_frame` defaults to camera_link.
+The current lab_20261124_robot2 session configuration uses the same values.
+
+At the active 1280x720 intrinsics this view covers approximately 0.97 x 0.55 m
+on the tabletop. The 1.60 x 1.40 m worktop covers its full projected footprint.
+It is a provisional coverage model; detection still needs all four markers in
+view and treatment still needs a reachable collision-free target. The accepted
+downward pose passed the live calibrated robot's read-only IK and state-validity
+checks; no real motion was commanded by that verification.
+
+Joint-limit rejection messages report
 the peak raw excursion over the entire trajectory, not the first threshold
 crossing; do not infer the required bound from the older message format.
+
+Transient inspection failures (insufficient/unstable depth or a settling RGB-D
+batch) get up to three fresh action requests at the same pose. RETRYING_INSPECTION
+feedback identifies these retries. Persistent failure still stops before an
+approach; frame/calibration errors, inconsistent base reference and motion faults
+are not retried. `inspection_retry_attempts` may be 1-3, default 3. Two independent
+clean inspections are needed to finish; CONFIRMING_CLEAN identifies the second.
+If it redetects a stain, the normal target/attempt-limit workflow continues.
 
 ## 10. Plan and execute one high hover, then the cycle
 

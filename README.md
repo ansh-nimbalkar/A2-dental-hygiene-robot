@@ -111,15 +111,41 @@ RViz and fake execution enabled:
 ros2 launch dental_bringup simulation.launch.py allow_fake_execution:=true
 ```
 
+To simulate contact strokes, add `treatment_mode:=brush` to that launch.
+`treatment_mode:=brush_rehearsal` rehearses the same stroke pattern with the
+virtual TCP 10 mm above the measured surface, including on the real arm with
+contact execution disabled. The existing TCP/mount transform is retained.
+The cyan RViz line shows the contact/stroke/retract path: +/-2 mm, ten back-and-forth
+cycles with a 30 mm/s stroke cap, clipped to the target crown. Stroke timing uses
+higher acceleration for faster reversals. Contact approach
+and withdrawal retain a 3 mm/s cap. Each leg is timed independently. For the automated contact
+and software force-stop regression, close simulation first and run
+`/usr/bin/python3 scripts/tests/perception_workflow.py --moveit --brushing`.
+
 Use domain 96 in client terminals for this simulation. Send a RunCycle action
 to move to a configurable table overview, acquire all four markers, then inspect
 and visit affected teeth; the launch stays open until Ctrl+C. `scenario:=clean` selects
 a jaw without ink; the default persistent mark remains unresolved after three visits.
 The regression runner under `scripts/tests` is separate from normal startup.
-The default overview camera optical centre is base_link [0.54,0.08,0.55] m;
-`overview_position_m` in the perception configuration can override it.
+Transit joint velocity/acceleration defaults are 0.30/0.20 in simulation and
+0.15/0.10 on the real arm. Launch arguments `velocity_scaling` and
+`acceleration_scaling` override these fractions; the corresponding motion-node
+parameters can also be changed between requests. Close approaches retain their
+separate low speed settings.
+The default overview camera optical centre is base_link [0.5201,0.1445,0.6900] m,
+captured from the user's live robot position. `overview_position_m` can override it.
+Overview fixes the captured heading while pointing down, independently of the
+starting wrist orientation. `overview_mount_azimuth_rad` defaults to 0.228345 rad,
+with the camera mount outward from tool0 towards +X/+Y. The 1.60 x 1.40 m tabletop
+covers the captured view; its top remains at Z=0. Detection requires the complete
+marker assembly in view; treatment also requires a reachable, collision-free pose.
+Transient inspection-depth failures get at most three fresh stationary batches;
+two clean inspections are required before the supervisor reports no blemishes.
 RViz includes both annotated camera panels, dental TF axes, labelled red findings
-and a coloured workcell. The optional live depth cloud helps check physical alignment.
+and a coloured workcell. Live wrist depth shows full-resolution RGB-coloured depth
+at 2 Hz for alignment checks; keep the camera driver's `publish_pointcloud:=false`.
+Inspection references depth to three or more flat v12 base patches before checking
+target crowns, so a bounded shared depth offset does not invalidate every tooth.
 
 Execution is disabled by default. `allow_fake_execution:=true` enables mock
 execution. The fake/real workflow entry points use domain 87; the full simulation
@@ -146,10 +172,12 @@ by the fake workflow. All maintained launch files are in `dental_bringup/launch`
 
 **Supervisor, motion planning and integrated workcell verified in simulation and on the lab UR5e.**
 
-The optional perception increment adds v12 marker localisation, registered RGB-D
-black blemish detection, target selection and a bounded non-contact inspection
-cycle. Physical perception accuracy and the assumed brush TCP need lab verification;
-tool actuation and physical brushing are not implemented. See the
+The perception increment adds v12 marker localisation, registered RGB-D
+black blemish detection, target selection and a bounded inspection cycle.
+`treatment_mode:=brush` adds surface-tangent contact strokes with zero intentional
+compression; the default remains non-contact. Real contact stays disabled pending
+a tested force cutoff. Camera, TCP and workcell alignment require bench verification;
+physical brushing efficacy has not been verified. See the
 [perception setup and verification guide](docs/Important%20Markdowns/PERCEPTION_HANDOFF.md).
 That guide includes the ordered lab runbook: factory calibration extraction,
 the wrist camera, separate perception checks and integrated execution. Overview

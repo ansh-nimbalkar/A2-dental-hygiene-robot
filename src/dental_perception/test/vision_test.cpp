@@ -1,5 +1,7 @@
 #include "dental_perception/vision.hpp"
 #include <gtest/gtest.h>
+#include <limits>
+#include <cmath>
 #include <opencv2/aruco.hpp>
 #include <opencv2/calib3d.hpp>
 #include <opencv2/imgproc.hpp>
@@ -12,6 +14,11 @@ protected:
   cv::Mat rgb = cv::Mat(240, 320, CV_8UC3, cv::Scalar(240, 240, 240));
   cv::Mat depth = cv::Mat(240, 320, CV_32F, cv::Scalar(.3));
   std::vector<dp::Tooth> teeth{{"tooth_01", {{1, 0, 0, 0, -1, 0, 0, 0, -1}, {0, 0, .3}}}};
+  dp::Transform jaw{{1,0,0,0,-1,0,0,0,-1},{0,0,.326}};
+  void measured_base(double bias=0.) {
+    depth.setTo(.321-bias);
+    cv::rectangle(depth,{145,105},{175,135},cv::Scalar(.3-bias),-1);
+  }
 };
 TEST_F(InspectionTest, CleanNeedsValidSurfaceDepth) {
   EXPECT_TRUE(dp::inspect(rgb, depth, camera, teeth).findings.empty());
@@ -151,4 +158,147 @@ TEST(Localisation, RotatedMarkersRecoverPoseAndWrongLayoutFails) {
   EXPECT_GT(cv::norm(overlay, image, cv::NORM_L1), 0); // Decoded IDs remain visible on a bad layout.
   image.setTo(255);
   EXPECT_THROW(dp::localise(image, camera, layout, .056, 3, 3), std::runtime_error);
+}
+
+TEST_F(InspectionTest, MedianRemovesIsolatedDepthOutlierPreservesInk) {
+  cv::rectangle(rgb,{158,118},{162,122},cv::Scalar(10,10,10),-1);
+  auto outlier=depth.clone();outlier.setTo(.35);
+  auto bright=rgb.clone();bright.setTo(cv::Scalar(240,240,240));
+  const auto fused=dp::median_rgbd({rgb,bright,rgb},{depth,outlier,depth});
+  EXPECT_EQ(cv::norm(fused.first,rgb,cv::NORM_INF),0.);
+  auto result=dp::inspect(fused.first,fused.second,camera,teeth);
+  ASSERT_EQ(result.findings.size(),1u);EXPECT_NEAR(result.findings[0].point[2],.3,.0001);
+}
+TEST_F(InspectionTest, MedianDoesNotHidePersistentSurfaceBias) {
+  depth.setTo(.306);
+  const auto fused=dp::median_rgbd({rgb,rgb,rgb},{depth,depth,depth});
+  EXPECT_THROW(dp::inspect(fused.first,fused.second,camera,teeth),std::runtime_error);
+}
+TEST_F(InspectionTest, MedianNeedsTwoAgreeingValidDepths) {
+  auto missing=depth.clone();missing.setTo(0);
+  auto other=depth.clone();other.setTo(.35);
+  auto fused=dp::median_rgbd({rgb,rgb,rgb},{missing,missing,depth});
+  EXPECT_EQ(cv::countNonZero(fused.second),0);
+  fused=dp::median_rgbd({rgb,rgb,rgb},{missing,depth,other});
+  EXPECT_EQ(cv::countNonZero(fused.second),0);
+  fused=dp::median_rgbd({rgb,rgb,rgb},{missing,depth,depth});
+  EXPECT_NEAR(fused.second.at<float>(120,160),.3,1e-6);
+}
+
+TEST_F(InspectionTest, FragmentedBlackCoreGrowsOneStainInsteadOfClaimingClean) {
+  cv::rectangle(rgb,{157,117},{163,123},cv::Scalar(110,110,110),-1);
+  for(const cv::Point p:std::vector<cv::Point>{{158,118},{161,118},{158,121}})
+    rgb.at<cv::Vec3b>(p)={10,10,10};
+  const auto result=dp::inspect(rgb,depth,camera,teeth);
+  ASSERT_EQ(result.findings.size(),1u);
+  EXPECT_EQ(result.findings[0].tooth_id,"tooth_01");
+  EXPECT_NEAR(result.findings[0].point[2],.3,.0001);
+}
+TEST_F(InspectionTest, BiasedInkDepthDoesNotMoveTheWhiteCrownPlane) {
+  cv::rectangle(rgb,{156,116},{164,124},cv::Scalar(10,10,10),-1);
+  cv::rectangle(depth,{156,116},{164,124},cv::Scalar(.2965),-1);
+  const auto result=dp::inspect(rgb,depth,camera,teeth);
+  ASSERT_EQ(result.findings.size(),1u);
+  EXPECT_NEAR(result.findings[0].point[2],.3,.0001);
+}
+TEST_F(InspectionTest, InkWithMissingDepthUsesSufficientWhiteRimSupport) {
+  cv::rectangle(rgb,{155,115},{164,124},cv::Scalar(10,10,10),-1);
+  cv::rectangle(depth,{155,115},{164,125},cv::Scalar(0),-1);
+  const auto result=dp::inspect(rgb,depth,camera,teeth);
+  ASSERT_EQ(result.findings.size(),1u);
+  EXPECT_NEAR(result.findings[0].point[2],.3,.0001);
+}
+TEST_F(InspectionTest, SmallUncertainGrayRegionCannotClaimClean) {
+  cv::rectangle(rgb,{159,119},{161,121},cv::Scalar(110,110,110),-1);
+  EXPECT_THROW(dp::inspect(rgb,depth,camera,teeth),std::runtime_error);
+}
+TEST_F(InspectionTest, QuantizedDepthAtMadBoundaryIsStableButLargerSpreadFails) {
+  for(int y=0;y<depth.rows;++y)for(int x=0;x<depth.cols;++x)
+    depth.at<float>(y,x)=.3f+(x%3-1)*.002f;
+  EXPECT_TRUE(dp::inspect(rgb,depth,camera,teeth).findings.empty());
+  for(int y=0;y<depth.rows;++y)for(int x=0;x<depth.cols;++x)
+    depth.at<float>(y,x)=.3f+(x%3-1)*.003f;
+  EXPECT_THROW(dp::inspect(rgb,depth,camera,teeth),std::runtime_error);
+}
+
+TEST_F(InspectionTest, RoiCoordinatesPreserveOffCentreMeasuredTarget) {
+  teeth[0].camera_from_tooth.translation[0]=.03;
+  cv::rectangle(rgb,{218,118},{222,122},cv::Scalar(10,10,10),-1);
+  const auto result=dp::inspect(rgb,depth,camera,teeth);
+  ASSERT_EQ(result.findings.size(),1u);
+  EXPECT_LT(cv::norm(result.findings[0].point-cv::Vec3d(.03,0,.3)),.0005);
+}
+
+TEST_F(InspectionTest, HeavilyMarkedSingleToothKeepsItsWhiteReference) {
+  cv::rectangle(rgb,{155,115},{165,125},cv::Scalar(110,110,110),-1);
+  for(int y=119;y<=125;++y)rgb.at<cv::Vec3b>(y,165)={240,240,240};
+  for(const cv::Point p:std::vector<cv::Point>{{158,118},{161,118},{158,121}})
+    rgb.at<cv::Vec3b>(p)={60,60,60};
+  const auto result=dp::inspect(rgb,depth,camera,teeth);
+  ASSERT_EQ(result.findings.size(),1u);
+  EXPECT_EQ(result.findings[0].tooth_id,"tooth_01");
+}
+
+TEST_F(InspectionTest, SparseCloudUsesCalibratedDepthWithoutRgbAndOmitsInvalidRanges) {
+  depth.at<float>(0,0)=0.;depth.at<float>(0,80)=std::numeric_limits<float>::quiet_NaN();
+  std::vector<cv::Point> pixels;
+  const auto points=dp::depth_cloud_points(depth,camera,80,&pixels);
+  ASSERT_EQ(points.size(),10u);
+  ASSERT_EQ(pixels.size(),points.size());EXPECT_EQ(pixels.front(),cv::Point(160,0));
+  EXPECT_NEAR(points.front().x,0.,1e-6);
+  EXPECT_NEAR(points.front().y,-.06,1e-6);
+  EXPECT_NEAR(points.front().z,.3,1e-6);
+  for(const auto &p:points){EXPECT_TRUE(std::isfinite(p.x)&&std::isfinite(p.y)&&std::isfinite(p.z));EXPECT_GT(p.z,0.);}
+  EXPECT_THROW(dp::depth_cloud_points(depth,camera,0),std::runtime_error);
+  depth.setTo(0);EXPECT_TRUE(dp::depth_cloud_points(depth,camera).empty());
+}
+
+TEST_F(InspectionTest, KnownBaseDatumCorrectsSharedBiasInBothDirections) {
+  cv::rectangle(rgb,{158,118},{162,122},cv::Scalar(10,10,10),-1);
+  for(double bias:{-.006,0.,.006}){
+    measured_base(bias);
+    const auto result=dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw);
+    EXPECT_EQ(result.depth_reference_patches,4);
+    EXPECT_NEAR(result.depth_reference_bias_m,bias,1e-6);
+    ASSERT_EQ(result.findings.size(),1u);
+    EXPECT_LT(cv::norm(result.findings[0].point-cv::Vec3d(0,0,.3)),1e-6);
+  }
+}
+TEST_F(InspectionTest, BaseDatumDoesNotHideIndependentCrownMisregistration) {
+  measured_base(.006);
+  cv::rectangle(depth,{145,105},{175,135},cv::Scalar(.286),-1);
+  EXPECT_THROW(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw),std::runtime_error);
+}
+TEST_F(InspectionTest, BaseDatumRequiresThreeIndependentStablePatches) {
+  measured_base(.006);
+  depth.colRange(250,320).setTo(0);
+  EXPECT_EQ(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw).depth_reference_patches,3);
+  depth.colRange(0,70).setTo(0);
+  EXPECT_THROW(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw),std::runtime_error);
+}
+TEST_F(InspectionTest, ExcessiveOrInconsistentBaseOffsetCannotAuthoriseInspection) {
+  measured_base(.015);
+  EXPECT_THROW(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw),std::runtime_error);
+  measured_base();depth.colRange(0,100).setTo(.315);
+  EXPECT_THROW(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw),std::runtime_error);
+}
+TEST_F(InspectionTest, CleanVisibilityDoesNotRequireAContactAccurateDepthButStainsDo) {
+  measured_base(.006);
+  cv::rectangle(depth,{145,105},{175,135},cv::Scalar(.299),-1); // -5 mm relative to base datum.
+  EXPECT_TRUE(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw).findings.empty());
+  cv::rectangle(rgb,{158,118},{162,122},cv::Scalar(10,10,10),-1);
+  EXPECT_THROW(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw),std::runtime_error);
+  rgb.setTo(cv::Scalar(240,240,240));
+  cv::rectangle(depth,{145,105},{175,135},cv::Scalar(.303),-1); // The lower arch support is not a crown.
+  EXPECT_THROW(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw),std::runtime_error);
+}
+TEST_F(InspectionTest, ReferencedStainTargetsStayOnCadCrownAndRejectContradictoryInk) {
+  measured_base(.006);
+  cv::rectangle(rgb,{158,118},{162,122},cv::Scalar(10,10,10),-1);
+  cv::rectangle(depth,{145,105},{175,135},cv::Scalar(.297),-1); // Valid residual -3 mm.
+  const auto result=dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw);
+  ASSERT_EQ(result.findings.size(),1u);
+  EXPECT_LT(cv::norm(result.findings[0].point-cv::Vec3d(0,0,.3)),1e-6);
+  depth.at<float>(120,160)=.28;
+  EXPECT_THROW(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw),std::runtime_error);
 }

@@ -26,6 +26,7 @@ def generate_launch_description():
     )
     return LaunchDescription([
         DeclareLaunchArgument("ros_domain_id", default_value="96"),
+        DeclareLaunchArgument("treatment_mode", default_value="noncontact", choices=["noncontact", "brush_rehearsal", "brush"]),
         DeclareLaunchArgument("scenario", default_value="persistent", choices=["persistent", "clean"]),
         DeclareLaunchArgument("launch_rviz", default_value="true", choices=["true", "false"]),
         DeclareLaunchArgument("allow_fake_execution", default_value="false", choices=["true", "false"]),
@@ -42,6 +43,7 @@ def generate_launch_description():
             PythonLaunchDescriptionSource(str(share / "launch/fake_workflow.launch.py")),
             launch_arguments={
                 "enable_perception": "true",
+                "treatment_mode": LaunchConfiguration("treatment_mode"),
                 "reliable_images": "true",
                 "perception_config": LaunchConfiguration("perception_config"),
                 "allow_fake_execution": LaunchConfiguration("allow_fake_execution"),

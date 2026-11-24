@@ -16,10 +16,15 @@ find_package(moveit_msgs REQUIRED)
 find_package(moveit_ros_planning_interface REQUIRED)
 find_package(controller_manager_msgs REQUIRED)
 find_package(moveit_core REQUIRED)
+find_package(tf2_ros REQUIRED)
+find_package(tf2 REQUIRED)
+find_package(std_msgs REQUIRED)
+find_package(visualization_msgs REQUIRED)
 
 # Motion planning node
 add_executable(motion_node
   src/motion_node.cpp
+  src/brushing_motion.cpp
 )
 
 target_compile_features(motion_node PUBLIC cxx_std_17)
@@ -33,6 +38,10 @@ ament_target_dependencies(motion_node
   moveit_ros_planning_interface
   controller_manager_msgs
   moveit_core
+  tf2_ros
+  tf2
+  std_msgs
+  visualization_msgs
 )
 
 install(
@@ -40,11 +49,17 @@ install(
   DESTINATION lib/${PROJECT_NAME}
 )
 
+install(DIRECTORY config DESTINATION share/${PROJECT_NAME})
+
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_gtest(joint_motion_test test/joint_motion_test.cpp)
   target_compile_features(joint_motion_test PUBLIC cxx_std_17)
   target_include_directories(joint_motion_test PRIVATE src)
+  ament_add_gtest(brushing_checks_test test/brushing_checks_test.cpp)
+  target_compile_features(brushing_checks_test PUBLIC cxx_std_17)
+  target_include_directories(brushing_checks_test PRIVATE src)
+  ament_target_dependencies(brushing_checks_test moveit_core)
 endif()
 
 ament_package()

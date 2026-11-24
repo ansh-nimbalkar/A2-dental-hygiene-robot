@@ -36,6 +36,75 @@ cv::Vec3d ray(const cv::Point2d &pixel, const Camera &camera) {
   return {undistorted[0].x, undistorted[0].y, 1};
 }
 } // namespace
+std::pair<cv::Mat,cv::Mat> median_rgbd(const std::vector<cv::Mat> &rgb,
+                                      const std::vector<cv::Mat> &depth,double maximum_spread_m) {
+  if(rgb.size()!=3 || depth.size()!=3 || rgb[0].empty() ||
+     !std::isfinite(maximum_spread_m) || maximum_spread_m<=0)
+    throw std::runtime_error("RGB-D fusion requires three observations");
+  for(int i=0;i<3;++i)
+    if(rgb[i].type()!=CV_8UC3 || depth[i].type()!=CV_32FC1 ||
+       rgb[i].size()!=rgb[0].size() || depth[i].size()!=rgb[0].size())
+      throw std::runtime_error("RGB-D fusion image sizes/types disagree");
+  // OpenCV min/max use vectorised image operations; keep the per-pixel depth
+  // majority check scalar without repeated Mat::at or per-channel access.
+  cv::Mat image,upper,surface(rgb[0].size(),CV_32FC1,cv::Scalar(0));
+  cv::min(rgb[0],rgb[1],image);cv::max(rgb[0],rgb[1],upper);
+  cv::min(upper,rgb[2],upper);cv::max(image,upper,image);
+  for(int y=0;y<image.rows;++y){
+    const auto *a=depth[0].ptr<float>(y),*b=depth[1].ptr<float>(y),*c=depth[2].ptr<float>(y);
+    auto *out=surface.ptr<float>(y);
+    for(int x=0;x<image.cols;++x){
+      float values[3];int count=0;
+      for(float z:{a[x],b[x],c[x]})if(std::isfinite(z)&&z>0)values[count++]=z;
+      if(count==3){
+        std::sort(values,values+3);
+        if(std::min(values[1]-values[0],values[2]-values[1])<=maximum_spread_m)out[x]=values[1];
+      }else if(count==2&&std::abs(values[0]-values[1])<=maximum_spread_m)out[x]=(values[0]+values[1])*.5f;
+    }
+  }
+  return {image,surface};
+}
+std::vector<cv::Point3f> depth_cloud_points(const cv::Mat &depth,const Camera &camera,int stride,
+                                          std::vector<cv::Point> *source_pixels) {
+  camera.validate();
+  if(source_pixels)source_pixels->clear();
+  if(depth.type()!=CV_32FC1 || depth.cols!=camera.width || depth.rows!=camera.height || stride<1)
+    throw std::runtime_error("Diagnostic depth/intrinsics/stride mismatch");
+  const std::size_t capacity=std::size_t((depth.cols+stride-1)/stride)*((depth.rows+stride-1)/stride);
+  std::vector<cv::Point3f> points;points.reserve(capacity);
+  if(source_pixels)source_pixels->reserve(capacity);
+  // RealSense colour-aligned CameraInfo normally has zero distortion. Avoid a
+  // million redundant undistortion solves for the full-resolution preview.
+  if(cv::norm(camera.distortion,cv::NORM_INF)<1e-12){
+    for(int y=0;y<depth.rows;y+=stride){
+      const auto *row=depth.ptr<float>(y);
+      for(int x=0;x<depth.cols;x+=stride){
+        const float z=row[x];if(!std::isfinite(z)||z<=0)continue;
+        const cv::Point3f p((x-camera.k(0,2))*z/camera.k(0,0),(y-camera.k(1,2))*z/camera.k(1,1),z);
+        if(!std::isfinite(p.x)||!std::isfinite(p.y))continue;
+        points.push_back(p);if(source_pixels)source_pixels->emplace_back(x,y);
+      }
+    }
+    return points;
+  }
+  std::vector<cv::Point2d> pixels,normalized;
+  std::vector<float> ranges;
+  pixels.reserve(capacity);ranges.reserve(capacity);
+  for(int y=0;y<depth.rows;y+=stride)for(int x=0;x<depth.cols;x+=stride){
+    const float z=depth.at<float>(y,x);
+    if(std::isfinite(z)&&z>0){pixels.emplace_back(x,y);ranges.push_back(z);}
+  }
+  if(pixels.empty())return points;
+  cv::undistortPoints(pixels,normalized,camera.k,camera.distortion);
+  for(std::size_t i=0;i<ranges.size();++i){
+    const cv::Point3f point(normalized[i].x*ranges[i],normalized[i].y*ranges[i],ranges[i]);
+    if(std::isfinite(point.x)&&std::isfinite(point.y)&&std::isfinite(point.z)){
+      points.push_back(point);
+      if(source_pixels)source_pixels->emplace_back(cvRound(pixels[i].x),cvRound(pixels[i].y));
+    }
+  }
+  return points;
+}
 void draw_hud(cv::Mat &image,const std::string &title,const std::string &detail,
               const cv::Scalar &accent) {
   if(image.empty())return;
@@ -237,7 +306,8 @@ JawEstimate localise(const cv::Mat &bgr, const Camera &camera,
 }
 Inspection inspect(const cv::Mat &bgr, const cv::Mat &depth,
                    const Camera &camera, const std::vector<Tooth> &teeth,
-                   const Settings &s, cv::Mat *diagnostic_overlay) {
+                   const Settings &s, cv::Mat *diagnostic_overlay,
+                   const Transform *camera_from_jaw) {
   camera.validate();
   if (bgr.type() != CV_8UC3 || depth.type() != CV_32FC1 ||
       bgr.size() != depth.size() || bgr.cols != camera.width ||
@@ -277,15 +347,17 @@ Inspection inspect(const cv::Mat &bgr, const cv::Mat &depth,
     if (cv::countNonZero(mask) < s.minimum_tooth_pixels)
       throw std::runtime_error("Insufficient tooth image resolution: " +
                                tooth.id);
-    for (int y = 0; y < mask.rows; ++y)
-      for (int x = 0; x < mask.cols; ++x)
+    const auto bounds=cv::boundingRect(polygon);
+    for (int y = bounds.y; y < bounds.y+bounds.height; ++y)
+      for (int x = bounds.x; x < bounds.x+bounds.width; ++x)
         if (mask.at<unsigned char>(y, x))
           brightness.push_back(grey.at<unsigned char>(y, x));
     masks.push_back(mask);
     crown_polygons.push_back(polygon);
   }
+  // Keep a white reference even when a requested tooth is mostly ink.
   auto white_index = brightness.begin() +
-                     static_cast<std::ptrdiff_t>(brightness.size() * 0.85);
+                     static_cast<std::ptrdiff_t>(brightness.size() * 0.95);
   std::nth_element(brightness.begin(), white_index, brightness.end());
   const double white = *white_index;
   if (white < 110)
@@ -304,71 +376,153 @@ Inspection inspect(const cv::Mat &bgr, const cv::Mat &depth,
   }
   if (diagnostic_overlay)
     *diagnostic_overlay = result.overlay;
+  if(camera_from_jaw){
+    // Independent flat regions verified against the v12 CAD: base top Z=5 mm.
+    // Estimate a shared normal-depth datum, never an arbitrary tooth correction.
+    // Raw cloud and TF remain unchanged so hand-eye errors stay visible in RViz.
+    const auto &jaw=*camera_from_jaw;
+    const auto normal=jaw.rotation*cv::Vec3d(0,0,1);
+    if(normal.dot(-jaw.translation)<=0 ||
+       !cv::checkRange(cv::Mat(jaw.rotation)) || !cv::checkRange(cv::Mat(jaw.translation)))
+      throw std::runtime_error("Invalid jaw base depth reference transform");
+    std::vector<double> patch_offsets;
+    for(const auto &centre:std::vector<cv::Vec3d>{{-.03,-.014,.005},{.03,-.014,.005},
+                                                 {-.075,0,.005},{.075,0,.005}}){
+      std::vector<cv::Point3d> corners;
+      for(const auto &delta:std::vector<cv::Vec3d>{{-.006,-.003,0},{.006,-.003,0},
+                                                  {.006,.003,0},{-.006,.003,0}}){
+        const auto p=jaw.point(centre+delta);
+        if(p[2]<=0)throw std::runtime_error("Jaw base depth reference behind camera");
+        corners.emplace_back(p[0],p[1],p[2]);
+      }
+      std::vector<cv::Point> polygon;bool visible=true;
+      for(const auto &p:project(corners,camera)){
+        if(p.x<1 || p.y<1 || p.x>=bgr.cols-1 || p.y>=bgr.rows-1)visible=false;
+        polygon.emplace_back(cvRound(p.x),cvRound(p.y));
+      }
+      if(!visible)continue;
+      cv::Mat mask=cv::Mat::zeros(bgr.size(),CV_8U);cv::fillConvexPoly(mask,polygon,255);
+      const auto bounds=cv::boundingRect(polygon);std::vector<double> offsets;int bright=0;
+      for(int y=bounds.y;y<bounds.y+bounds.height;++y)for(int x=bounds.x;x<bounds.x+bounds.width;++x){
+        if(!mask.at<unsigned char>(y,x) || grey.at<unsigned char>(y,x)<white*.75)continue;
+        ++bright;const float z=depth.at<float>(y,x);
+        if(std::isfinite(z)&&z>0)offsets.push_back(normal.dot(ray({double(x),double(y)},camera)*z-jaw.point(centre)));
+      }
+      bool supported=offsets.size()>=10 && offsets.size()>=.5*bright;
+      if(supported){
+        const double offset=median(offsets);std::vector<double> deviations;
+        for(double v:offsets)deviations.push_back(std::abs(v-offset));
+        supported=median(deviations)<=s.depth_tolerance_m*.5+1e-6;
+        if(supported)patch_offsets.push_back(offset);
+      }
+      cv::polylines(result.overlay,std::vector<std::vector<cv::Point>>{polygon},true,
+                    supported?cv::Scalar(220,190,50):cv::Scalar(0,165,255),1);
+    }
+    if(patch_offsets.size()<3)
+      throw std::runtime_error("Insufficient stable jaw-base depth reference: "+
+          std::to_string(patch_offsets.size())+"/4 patches; need 3");
+    const double bias=median(patch_offsets);
+    if(std::abs(bias)>.010+1e-6 ||
+       *std::max_element(patch_offsets.begin(),patch_offsets.end())-
+           *std::min_element(patch_offsets.begin(),patch_offsets.end())>s.depth_tolerance_m+1e-6)
+      throw std::runtime_error(cv::format("Jaw-base depth datum inconsistent: offset %.1f mm, patch range %.1f mm; check camera/workcell alignment",
+          bias*1000.,(*std::max_element(patch_offsets.begin(),patch_offsets.end())-
+                      *std::min_element(patch_offsets.begin(),patch_offsets.end()))*1000.));
+    result.depth_reference_bias_m=bias;result.depth_reference_patches=patch_offsets.size();
+  }
   for (std::size_t i = 0; i < teeth.size(); ++i) {
     const auto &tooth = teeth[i];
     const auto &t = tooth.camera_from_tooth;
     const auto inv = t.inverse();
     const cv::Vec3d n = t.rotation * cv::Vec3d(0, 0, 1);
     const auto &mask = masks[i];
+    const auto bounds=cv::boundingRect(crown_polygons[i]);
+    cv::Mat possible_stain;
+    cv::compare(grey(bounds),white*.60,possible_stain,cv::CMP_LT);
+    cv::bitwise_and(possible_stain,mask(bounds),possible_stain);
+    // A white, unmarked crown needs visibility evidence, not a contact point.
+    // Keep its base-referenced presence band below the CAD's 9 mm step to the
+    // arch support. Every possible stain retains the strict target-depth gate.
+    const bool presence_only=camera_from_jaw && cv::countNonZero(possible_stain)<s.minimum_blob_pixels;
+    const double depth_limit=presence_only?std::max(s.depth_tolerance_m,.006):s.depth_tolerance_m;
     std::vector<double> residuals, valid_offsets;
-    for (int y = 0; y < mask.rows; ++y)
-      for (int x = 0; x < mask.cols; ++x) {
-        if (!mask.at<unsigned char>(y, x))
+    int reference_pixels=0;
+    // Ink often has weak/biasing IR depth. Estimate its surface from bright,
+    // unmarked crown pixels, rather than requiring depth through the stain.
+    const double white_surface_threshold=white*.75;
+    for (int y = bounds.y; y < bounds.y+bounds.height; ++y)
+      for (int x = bounds.x; x < bounds.x+bounds.width; ++x) {
+        if (!mask.at<unsigned char>(y, x) || grey.at<unsigned char>(y,x)<white_surface_threshold)
           continue;
+        ++reference_pixels;
         const double z = depth.at<float>(y, x);
         if (!std::isfinite(z) || z <= 0)
           continue;
         const auto p = ray({double(x), double(y)}, camera) * z;
-        valid_offsets.push_back(n.dot(p - t.translation));
+        valid_offsets.push_back(n.dot(p - t.translation)-result.depth_reference_bias_m);
         const auto local = inv.point(p);
-        if (std::abs(local[2]) <= s.depth_tolerance_m &&
+        if (std::abs(local[2]-result.depth_reference_bias_m) <= depth_limit+1e-6 &&
             std::abs(local[0]) <= s.crown_half_size_m &&
             std::abs(local[1]) <= s.crown_half_size_m) {
-          residuals.push_back(n.dot(p - t.translation));
+          residuals.push_back(n.dot(p - t.translation)-result.depth_reference_bias_m);
         }
       }
     if (static_cast<int>(residuals.size()) < s.minimum_depth_pixels ||
-        residuals.size() < 0.15 * cv::countNonZero(mask)) {
+        residuals.size() < 0.15 * reference_pixels) {
       cv::polylines(result.overlay, std::vector<std::vector<cv::Point>>{crown_polygons[i]},
                     true, cv::Scalar(0, 165, 255), 2);
       const std::string offset_text = valid_offsets.empty() ? "unavailable" :
           cv::format("%.1f mm", median(valid_offsets) * 1000.);
       throw std::runtime_error("Insufficient registered surface depth: " +
                                tooth.id + " (valid " + std::to_string(valid_offsets.size()) +
-                               "/" + std::to_string(cv::countNonZero(mask)) +
+                               "/" + std::to_string(reference_pixels) + " bright reference pixels" +
                                ", on crown " + std::to_string(residuals.size()) +
                                ", median normal offset " + offset_text +
-                               cv::format(", tolerance %.1f mm)", s.depth_tolerance_m * 1000.));
+                               cv::format(", tolerance %.1f mm, base datum %.1f mm)",
+                                   depth_limit*1000.,result.depth_reference_bias_m*1000.));
     }
     const double offset = median(residuals);
     std::vector<double> deviation;
     for (double v : residuals)
       deviation.push_back(std::abs(v - offset));
-    if (median(deviation) > s.depth_tolerance_m * .5)
-      throw std::runtime_error("Unstable tooth depth: " + tooth.id);
+    const double spread=median(deviation);
+    // RealSense 16-bit depth is millimetre-quantised; floating-point conversion
+    // must not turn an exactly-at-limit MAD into a spurious instability.
+    if (spread > s.depth_tolerance_m * .5 + 1e-6)
+      throw std::runtime_error("Unstable tooth depth: " + tooth.id +
+          cv::format(" (MAD %.3f mm, limit %.1f mm, median offset %.1f mm, %zu bright samples)",
+                     spread*1000.,s.depth_tolerance_m*500.,offset*1000.,residuals.size()));
     cv::Mat dark, ambiguous;
-    cv::compare(grey, threshold, dark, cv::CMP_LT);
-    cv::bitwise_and(dark, mask, dark);
-    cv::compare(grey, white * .60, ambiguous, cv::CMP_LT);
-    cv::bitwise_and(ambiguous, mask, ambiguous);
-    if (cv::countNonZero(ambiguous) > 0.15 * cv::countNonZero(mask) &&
-        cv::countNonZero(dark) < 0.02 * cv::countNonZero(mask))
-      throw std::runtime_error("Shadow/illumination is ambiguous on " +
-                               tooth.id);
+    const auto gray_region=grey(bounds),mask_region=mask(bounds);
+    cv::compare(gray_region, threshold, dark, cv::CMP_LT);
+    cv::bitwise_and(dark, mask_region, dark);
+    cv::compare(gray_region, white * .60, ambiguous, cv::CMP_LT);
+    cv::bitwise_and(ambiguous, mask_region, ambiguous);
     cv::Mat labels, stats, centroids;
-    const int count = cv::connectedComponentsWithStats(dark, labels, stats,
+    // Hysteresis: grow a gray stain body only when it contains several truly
+    // black pixels. A fragmented core must not disappear into a clean result.
+    const int count = cv::connectedComponentsWithStats(ambiguous, labels, stats,
                                                        centroids, 8, CV_32S);
     for (int c = 1; c < count; ++c) {
       const int area = stats.at<int>(c, cv::CC_STAT_AREA);
       if (area < s.minimum_blob_pixels)
         continue;
-      const cv::Point2d pixel(centroids.at<double>(c, 0),
-                              centroids.at<double>(c, 1));
+      const auto component=labels==c;
+      cv::Mat core;cv::bitwise_and(dark,component,core);
+      if(cv::countNonZero(core)<s.minimum_blob_pixels)
+        throw std::runtime_error("Shadow/illumination is ambiguous on " + tooth.id +
+                                 "; gray region has no reliable black core");
+      const cv::Point2d pixel(bounds.x+centroids.at<double>(c, 0),
+                              bounds.y+centroids.at<double>(c, 1));
       const auto direction = ray(pixel, camera);
       const double denominator = n.dot(direction);
       if (std::abs(denominator) < 1e-6)
         throw std::runtime_error("Grazing surface ray");
-      const double distance = (n.dot(t.translation) + offset) / denominator;
+      // The v12 crown tops are known flat CAD surfaces with verified tooth TF.
+      // Referenced depth validates their presence; it must not jitter a brush
+      // target above/below that surface. Legacy unreferenced inspection still
+      // uses its measured plane.
+      const double distance = (n.dot(t.translation) + (camera_from_jaw?0.:offset)) / denominator;
       const cv::Vec3d point = direction * distance;
       auto local = inv.point(point);
       if (distance <= 0 || std::abs(local[0]) > s.crown_half_size_m ||
@@ -377,14 +531,14 @@ Inspection inspect(const cv::Mat &bgr, const cv::Mat &depth,
             "Blemish does not intersect its tooth surface");
       const double z = depth.at<float>(cvRound(pixel.y), cvRound(pixel.x));
       if (std::isfinite(z) && z > 0 &&
-          std::abs(n.dot(direction * z - point)) > s.depth_tolerance_m)
+          std::abs(n.dot(direction*z-t.translation)-result.depth_reference_bias_m-offset) > s.depth_tolerance_m+1e-6)
         throw std::runtime_error(
             "Blemish depth contradicts the measured tooth plane");
-      const double mean = cv::mean(grey, labels == c)[0];
+      const double mean = cv::mean(gray_region, component)[0];
       const double confidence =
           std::clamp(.70 + .20 * (white - mean) / white +
                          .09 * std::min(1.0, double(residuals.size()) /
-                                                 cv::countNonZero(mask)),
+                                                 std::max(1,reference_pixels)),
                      .0, .99);
       result.findings.push_back({tooth.id, pixel, point, n, confidence});
       cv::circle(result.overlay, pixel, 5, cv::Scalar(0, 0, 255), 2);

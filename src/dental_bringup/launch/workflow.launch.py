@@ -148,6 +148,10 @@ def _setup(context):
             PythonLaunchDescriptionSource(str(bringup / "launch/moveit.launch.py")),
             launch_arguments={
                 "robot_description_file": str(model_path), "robot_mode": mode,
+                "velocity_scaling": LaunchConfiguration("velocity_scaling"),
+                "acceleration_scaling": LaunchConfiguration("acceleration_scaling"),
+                "brushing_config": LaunchConfiguration("brushing_config"),
+                "allow_real_contact_execution": LaunchConfiguration("allow_real_contact_execution"),
                 "allow_execution": allow_execution, "launch_rviz": LaunchConfiguration("launch_rviz"),
                 "max_real_joint_excursion_rad": LaunchConfiguration("max_real_joint_excursion_rad"),
             }.items(),
@@ -155,6 +159,8 @@ def _setup(context):
         Node(
             package="dental_supervisor", executable="supervisor_node", output="screen",
             parameters=[perception_path, {
+                "treatment_mode": LaunchConfiguration("treatment_mode"),
+                "allow_real_contact_execution": ParameterValue(LaunchConfiguration("allow_real_contact_execution"), value_type=bool),
                 "allow_execution_requests": ParameterValue(allow_execution, value_type=bool),
                 "robot_mode": mode,
                 "brush_tip_calibrated": tool_geometry["brush"].get("calibrated") is True,
@@ -168,6 +174,11 @@ def _setup(context):
 
 def generate_launch_description():
     return LaunchDescription([
+        DeclareLaunchArgument("velocity_scaling", default_value="", description="Transit velocity fraction: fake 0.30, real 0.15"),
+        DeclareLaunchArgument("acceleration_scaling", default_value="", description="Transit acceleration fraction: fake 0.20, real 0.10"),
+        DeclareLaunchArgument("treatment_mode", default_value="noncontact", choices=["noncontact", "brush_rehearsal", "brush"]),
+        DeclareLaunchArgument("brushing_config", default_value=str(Path(get_package_share_directory("dental_motion")) / "config/brushing.yaml")),
+        DeclareLaunchArgument("allow_real_contact_execution", default_value="false", choices=["true", "false"]),
         DeclareLaunchArgument("tool_geometry_file", default_value=str(Path(get_package_share_directory("dental_description")) / "config/tool_geometry.yaml")),
         DeclareLaunchArgument("enable_perception", default_value="false", choices=["true", "false"]),
         DeclareLaunchArgument("reliable_images", default_value="false", choices=["true", "false"]),

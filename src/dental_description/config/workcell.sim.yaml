@@ -33,10 +33,10 @@ dental_workcell:
         geometry_type: "box"
 
         # X, Y, Z dimensions
-        dimensions_m: [1.20, 0.80, 0.06]
+        dimensions_m: [1.60, 1.40, 0.06]
 
         # Centre below the mounting datum: top face is base_link Z=0.
-        position_m: [0.40, 0.00, -0.03]
+        position_m: [0.60, 0.30, -0.03]
 
         # Quaternion: x, y, z, w
         orientation_xyzw: [0.0, 0.0, 0.0, 1.0]
@@ -103,22 +103,23 @@ dental_workcell:
       # Use the MoveIt tips' thin-box approach and axis convention:
       # rear = -Y, right = -X in base_link. This convention and all
       # dimensions below must be measured before modelling the lab cell.
-      # The tabletop spans X=[-0.20, 1.00], Y=[-0.40, 0.40].
+      # Expanded provisional worktop covers the captured wrist overview.
+      # The tabletop spans X=[-0.20, 1.40], Y=[-0.40, 1.00].
       # Wall inner faces coincide with its negative edges; both walls
       # span Z=[-0.06, 1.54]. Their thickness extends away from the table.
       # Keep disabled objects in object_ids so the node can remove them.
       rear_safety_plane:
         enabled: true
         geometry_type: "box"
-        dimensions_m: [1.24, 0.04, 1.60]
-        position_m: [0.38, -0.42, 0.74]
+        dimensions_m: [1.64, 0.04, 1.60]
+        position_m: [0.58, -0.42, 0.74]
         orientation_xyzw: [0.0, 0.0, 0.0, 1.0]
 
       right_safety_plane:
         enabled: true
         geometry_type: "box"
-        dimensions_m: [0.04, 0.84, 1.60]
-        position_m: [-0.22, -0.02, 0.74]
+        dimensions_m: [0.04, 1.44, 1.60]
+        position_m: [-0.22, 0.28, 0.74]
         orientation_xyzw: [0.0, 0.0, 0.0, 1.0]
 
       # Optional extra boundary; the course requires table, rear and right.
@@ -126,8 +127,8 @@ dental_workcell:
       ceiling:
         enabled: false
         geometry_type: "box"
-        dimensions_m: [1.24, 0.84, 0.04]
-        position_m: [0.38, -0.02, 1.56]
+        dimensions_m: [1.64, 1.44, 0.04]
+        position_m: [0.58, 0.28, 1.56]
         orientation_xyzw: [0.0, 0.0, 0.0, 1.0]
 
       # --------------------------------------------------

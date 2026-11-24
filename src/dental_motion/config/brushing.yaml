@@ -1,0 +1,10 @@
+motion:
+  ros__parameters:
+    brushing.stroke_amplitude_m: 0.002  # +/-2 mm, clipped to the target crown.
+    brushing.cycles: 10
+    brushing.speed_mps: 0.030
+    brushing.stroke_acceleration_scaling: 0.30  # Small bounded strokes; TCP speed cap still applies.
+    brushing.approach_speed_mps: 0.003  # Contact approach/retract stay slow.
+    # No real force limit has been approved yet. Set a tested value in a session copy.
+    brushing.maximum_force_n: 0.0
+    brushing.wrench_topic: /force_torque_sensor_broadcaster/ft_data
