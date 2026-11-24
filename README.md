@@ -38,7 +38,7 @@ The system is intended to support repeatable testing of dental cleaning tools an
 ## Repository Structure
 
 Optional R11 coarse/fine localisation, tool pickup/return, training and lab commands:
-[Tool pickup/return procedure](docs/tool_return.md).
+[Tool pickup/return procedure and complete lab startup protocol](docs/tool_return.md#complete-lab-protocol).
 
 - `src/` — ROS 2 packages for perception, planning, control, interfaces and launch files.
 - `firmware/end_effector/` — Microcontroller software for the custom end effector.

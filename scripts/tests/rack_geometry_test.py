@@ -74,6 +74,41 @@ class RackGeometryTest(unittest.TestCase):
     def test_table_plane_cannot_become_rack(self):
         depth,box=self.depth_fixture();depth[depth>0]=.6
         with self.assertRaisesRegex(ValueError,'height'):fine_rack_pose(depth,box,self.k,self.d,self.camera,0.)
+    def mesh_depth_fixture(self,parked):
+        import struct
+        def load(path):
+            raw=path.read_bytes();count=struct.unpack_from('<I',raw,80)[0]
+            dtype=np.dtype([('n','<f4',3),('v','<f4',(3,3)),('a','<u2')])
+            return np.frombuffer(raw,dtype=dtype,offset=84,count=count)['v'].astype(float)*.001
+        triangles=load(ROOT/'src/dental_description/meshes/Tool_rack.stl')
+        if parked:
+            tool=load(ROOT/'src/dental_description/meshes/end_effector_v7/tool.stl')+[.00985,0,.190]
+            triangles=np.concatenate([triangles,tool])
+        # Exact downward visibility: paint actual horizontal mesh faces back to
+        # front. This exposes occlusion hidden by the ideal annulus fixture.
+        triangles=triangles[np.ptp(triangles[:,:,2],axis=1)<1e-7]
+        triangles=triangles[np.argsort(triangles[:,:,2].mean(1))]
+        depth=np.full((720,960),self.camera[2,3],np.float32)
+        cam=np.linalg.inv(self.camera)@self.rack
+        for triangle in triangles:
+            points=triangle@cam[:3,:3].T+cam[:3,3]
+            pixel=points[:,:2]/points[:,2,None]*900+[480,360]
+            cv2.fillConvexPoly(depth,np.rint(pixel).astype(np.int32),float(points[0,2]))
+        depth+=np.random.default_rng(44).normal(0,.0007,depth.shape)
+        return depth,[180,30,620,620]
+    def test_actual_mesh_visibility_with_and_without_parked_tool(self):
+        for yaw in [0.,.7,2.2]:
+            self.rack=matrix([.42,.12,0],[0,0,np.sin(yaw/2),np.cos(yaw/2)])
+            for parked in [False,True]:
+                with self.subTest(yaw=yaw,parked=parked):
+                    depth,box=self.mesh_depth_fixture(parked)
+                    fitted,_=fine_rack_pose(depth,box,self.k,self.d,self.camera,0.,parked)
+                    self.assertLess(np.linalg.norm(fitted[:2,3]-self.rack[:2,3]),.001)
+                    actual=np.arctan2(fitted[1,0],fitted[0,0])
+                    self.assertLess(abs(np.arctan2(np.sin(actual-yaw),np.cos(actual-yaw))),np.deg2rad(1.))
+    def test_parked_flange_cannot_be_accepted_as_an_empty_rack(self):
+        depth,box=self.mesh_depth_fixture(True)
+        with self.assertRaises(ValueError):fine_rack_pose(depth,box,self.k,self.d,self.camera,0.,False)
     def test_grounded_rotated_fit(self):
         actual,rms=grounded_pose(self.pixels,np.ones(5),self.cad,self.k,self.d,self.camera)
         np.testing.assert_allclose(actual,self.rack,atol=1e-8);self.assertLess(rms,1e-8)

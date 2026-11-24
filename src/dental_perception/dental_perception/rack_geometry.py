@@ -89,17 +89,22 @@ def coarse_rack_pose(depth,box,k,d,base,table_z):
     return pose
 
 
-def fine_rack_pose(depth,box,k,d,base,table_z):
+def fine_rack_pose(depth,box,k,d,base,table_z,parked=False,clearance=.003):
     """Near-vertical CAD fit from the top annulus and asymmetric lid footprint.
 
     Learned landmarks do not set docking coordinates. The 41 mm outer rim fixes
     XY; the 105 x 112 mm lid and its offset fix yaw, including the 180 degree
     ambiguity. Both height bands and at least three lid corners must be supported.
-    The empty entrance contributes no depth samples.
+    The parked tool hides the rack rim. In that state its coaxial CAD flange
+    supplies the circle: top EE Z=-79 mm, radii 21/41.5 mm. The asymmetric
+    rack lid must still independently verify yaw. The hole supplies no depth.
     """
     if base[2,2]>-.94:raise ValueError('Fine rack view must be within 20 degrees of vertical')
     cloud=rack_cloud(depth,box,k,d,base)
-    top=cloud[abs(cloud[:,2]-table_z-.100)<.004]
+    height=.108+clearance if parked else .100
+    radius_expected=.0415 if parked else .041
+    inner_radius=.021 if parked else .0275
+    top=cloud[abs(cloud[:,2]-table_z-height)<.004]
     if len(top)<150:raise ValueError('Rack upper rim depth missing or height inconsistent with table')
     # Rasterise in the tabletop plane; morphology removes isolated depth speckles.
     resolution=.00075
@@ -123,18 +128,18 @@ def fine_rack_pose(depth,box,k,d,base,table_z):
     a=np.c_[2*boundary,np.ones(len(boundary))];b=(boundary**2).sum(1)
     fit=np.linalg.lstsq(a,b,rcond=None)[0];c=fit[:2]
     radius=np.sqrt(max(0.,fit[2]+c@c))
-    if abs(radius-.041)>.002:raise ValueError(f'Rack outer rim radius {radius*1000:.1f} mm differs from CAD')
+    if abs(radius-radius_expected)>.002:raise ValueError(f'Rack/flange outer radius {radius*1000:.1f} mm differs from CAD')
     for _ in range(12):
-        delta=c-boundary;length=np.linalg.norm(delta,axis=1);residual=length-.041
+        delta=c-boundary;length=np.linalg.norm(delta,axis=1);residual=length-radius_expected
         weight=np.minimum(1.,.0008/np.maximum(abs(residual),1e-8))
         step=np.linalg.lstsq(delta/length[:,None]*weight[:,None],-residual*weight,rcond=None)[0];c+=step
         if np.linalg.norm(step)<1e-7:break
-    delta=boundary-c;residual=np.linalg.norm(delta,axis=1)-.041;good=abs(residual)<.0012
+    delta=boundary-c;residual=np.linalg.norm(delta,axis=1)-radius_expected;good=abs(residual)<.0012
     bins=np.unique(np.floor((np.arctan2(delta[good,1],delta[good,0])+np.pi)*24/(2*np.pi)).astype(int))
     if good.mean()<.8 or len(bins)<22:raise ValueError('Incomplete/inconsistent rack outer rim; obtain an unobstructed view')
     # Confirm material in the annulus rather than a filled disk or a table patch.
     distance=np.linalg.norm(top[:,:2]-c,axis=1)
-    if np.mean((distance>.026)&(distance<.043))<.85:raise ValueError('Rack annulus depth does not match the CAD entrance')
+    if np.mean((distance>inner_radius-.0015)&(distance<radius_expected+.002))<.85:raise ValueError('Rack/flange annulus depth does not match CAD')
     lid=cloud[(abs(cloud[:,2]-table_z-.0688)<.004)&(np.linalg.norm(cloud[:,:2]-c,axis=1)<.11)]
     if len(lid)<150:raise ValueError('Rack lid depth insufficient to resolve docking orientation')
     half=.115;mask=raster(lid[:,:2],c,half)

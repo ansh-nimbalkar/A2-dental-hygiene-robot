@@ -12,6 +12,7 @@ from launch.substitutions import LaunchConfiguration
 def generate_launch_description():
     arguments = {
         "camera_namespace": "camera", "camera_name": "camera",
+        "serial_no": LaunchConfiguration("camera_serial"),
         "align_depth.enable": "true",
         "rgb_camera.color_profile": LaunchConfiguration("color_profile"),
         "depth_module.depth_profile": LaunchConfiguration("depth_profile"),
@@ -20,6 +21,8 @@ def generate_launch_description():
     }
     return LaunchDescription([
         DeclareLaunchArgument("ros_domain_id", default_value="87"),
+        DeclareLaunchArgument("camera_serial", default_value="''",
+                              description="Optional RealSense serial; prefix numeric serials with _ as required by the wrapper"),
         DeclareLaunchArgument("publish_pointcloud", default_value="false", choices=["true", "false"]),
         DeclareLaunchArgument("color_profile", default_value="1280x720x15",
                               description="RealSense RGB width x height x fps; use a profile supported by the device"),

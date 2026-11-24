@@ -8,10 +8,11 @@ import yaml
 import rclpy
 from rclpy.node import Node
 from rclpy.time import Time
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import qos_profile_sensor_data,QoSProfile,DurabilityPolicy
 from cv_bridge import CvBridge
 from sensor_msgs.msg import Image,CameraInfo
 from geometry_msgs.msg import PoseWithCovarianceStamped
+from std_msgs.msg import String
 from tf2_ros import Buffer,TransformListener
 from ament_index_python.packages import get_package_share_directory
 from .rack_geometry import coarse_rack_pose,fine_rack_pose,decode_pose_output,from_transform,quaternion
@@ -24,7 +25,10 @@ class RackPerception(Node):
         self.table_z=self.declare_parameter('table_height_m',0.).value
         self.side=self.declare_parameter('input_size',640).value
         cfg=self.declare_parameter('rack_config',str(Path(get_package_share_directory('dental_description'))/'config/rack.yaml')).value
-        self.cad=np.array(yaml.safe_load(Path(cfg).read_text())['keypoints_m'])
+        config=yaml.safe_load(Path(cfg).read_text());self.cad=np.array(config['keypoints_m'])
+        self.clearance=float(config.get('release_clearance_m',.003)) if self.declare_parameter('use_rack_gripper',True).value else 0.
+        self.attachment='unknown'
+        self.attachment_sub=self.create_subscription(String,'/dental/tools/attachment_state',lambda m:setattr(self,'attachment',m.data),QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.bridge=CvBridge();self.rgb=deque(maxlen=6);self.depth=deque(maxlen=6);self.info=None;self.last=0
         self.buf=Buffer();self.listener=TransformListener(self.buf,self)
         self.pub=self.create_publisher(PoseWithCovarianceStamped,'/dental/perception/rack_pose',10)
@@ -72,7 +76,9 @@ class RackPerception(Node):
             coarse_valid=True
             x,y,w,h=np.rint(box).astype(int);cv2.rectangle(image,(x,y),(x+w,y+h),(255,180,0),2)
             # Geometry uses the original RGB-D, never the annotated image.
-            pose,rim_error=fine_rack_pose(metric,box,k,d,base,self.table_z)
+            if self.attachment not in ('attached','detached'):raise ValueError('Waiting for a known tool attachment state')
+            parked=self.attachment=='detached'
+            pose,rim_error=fine_rack_pose(metric,box,k,d,base,self.table_z,parked,self.clearance)
             if (self.get_clock().now().nanoseconds-self.last)>1.e9:raise ValueError('Rack inference too slow; frame is stale')
             self.publish_pose(self.pub,pose,colour,max(.0007,rim_error))
             for i,(p,s) in enumerate(zip(pixels,scores)):
@@ -81,20 +87,23 @@ class RackPerception(Node):
             projected=cv2.projectPoints(self.cad[:4],cv2.Rodrigues(cam[:3,:3])[0],cam[:3,3],k,d)[0].reshape(-1,2)
             for point in np.rint(projected).astype(int):cv2.drawMarker(image,tuple(point),(40,230,40),cv2.MARKER_CROSS,12,2)
             angles=np.linspace(0,2*np.pi,100)
-            ring=np.c_[.0275*np.cos(angles),.0275*np.sin(angles),np.full(100,.100)]
-            drawn=cv2.projectPoints(ring,cv2.Rodrigues(cam[:3,:3])[0],cam[:3,3],k,d)[0]
-            cv2.polylines(image,[np.rint(drawn).astype(np.int32)],True,(40,230,40),2)
+            height=.108+self.clearance if parked else .100
+            for radius in ((.021,.0415) if parked else (.0275,.041)):
+                ring=np.c_[radius*np.cos(angles),radius*np.sin(angles),np.full(100,height)]
+                drawn=cv2.projectPoints(ring,cv2.Rodrigues(cam[:3,:3])[0],cam[:3,3],k,d)[0]
+                cv2.polylines(image,[np.rint(drawn).astype(np.int32)],True,(40,230,40),2)
             lid=np.array([[-.031,-.056,.0688],[.074,-.056,.0688],[.074,.056,.0688],[-.031,.056,.0688]])
             drawn=cv2.projectPoints(lid,cv2.Rodrigues(cam[:3,:3])[0],cam[:3,3],k,d)[0]
             cv2.polylines(image,[np.rint(drawn).astype(np.int32)],True,(40,230,40),2)
             axis=cv2.projectPoints(np.array([[0.,0.,.100],[.060,0.,.100]]),cv2.Rodrigues(cam[:3,:3])[0],cam[:3,3],k,d)[0].reshape(-1,2)
             start,end=np.rint(axis).astype(int);cv2.arrowedLine(image,tuple(start),tuple(end),(40,230,40),2)
             cv2.putText(image,'motor +X',tuple(end),0,.5,(40,230,40),1,cv2.LINE_AA)
-            text=f'RACK FINE | {confidence:.0%} | depth rim {rim_error*1000:.2f}mm | CAD lid yaw verified'
+            text=f'RACK FINE | {"parked flange" if parked else "empty rim"} | fit {rim_error*1000:.2f}mm | CAD lid yaw verified'
         except Exception as error:
             text=('RACK COARSE ONLY | ' if coarse_valid else 'RACK NOT VALID | ')+str(error)
             if time.monotonic()-self.warned>5:self.get_logger().warning(text);self.warned=time.monotonic()
-        cv2.rectangle(image,(0,0),(image.shape[1],35),(25,25,25),-1);cv2.putText(image,text,(8,24),0,.55,(60,210,255),1,cv2.LINE_AA)
+        status_colour=(70,230,90) if text.startswith('RACK FINE') else ((60,210,255) if coarse_valid else (80,90,255))
+        cv2.rectangle(image,(0,0),(image.shape[1],35),(25,25,25),-1);cv2.putText(image,text,(8,24),0,.55,status_colour,1,cv2.LINE_AA)
         overlay=self.bridge.cv2_to_imgmsg(image,'bgr8');overlay.header=colour.header;self.overlay.publish(overlay)
 
 def main():

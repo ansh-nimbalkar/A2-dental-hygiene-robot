@@ -63,7 +63,7 @@ class RackManager(Node):
             raise ValueError('Rack release clearance must be 0..10 mm, with at least 100 mm approach')
         self.parked=self.seat.copy()
         if self.use_rack_gripper:self.parked[2,3]+=self.release_clearance
-        self.coarse=None;self.coarse_stamp=0;self.coarse_samples=[]
+        self.coarse=None;self.coarse_stamp=0;self.coarse_samples=[];self.coarse_installed=False
         self.body=mesh(desc/'meshes/end_effector_v7/tool.stl')
         self.apply=self.create_client(ApplyPlanningScene,'/apply_planning_scene',callback_group=self.group)
         self.get=self.create_client(GetPlanningScene,'/get_planning_scene',callback_group=self.group)
@@ -134,7 +134,19 @@ class RackManager(Node):
         change=self.change();obj=CollisionObject();obj.id='tool_rack';obj.header.frame_id='base_link';obj.operation=obj.MOVE;obj.pose=pose(t);change.world.collision_objects=[obj]
         if self.state=='detached':
             for obj in self.objects('base_link',t@self.parked):obj.operation=obj.MOVE;change.world.collision_objects.append(obj)
-        self.apply_scene(change);self.rack=t.copy()
+        if self.coarse_installed:
+            obj=CollisionObject();obj.id='tool_rack_coarse';obj.header.frame_id='base_link';obj.operation=obj.REMOVE;change.world.collision_objects.append(obj)
+        self.apply_scene(change);self.rack=t.copy();self.coarse_installed=False
+    def install_coarse_obstacle(self):
+        # Protect the high survey transit before the exact rack/tool pose is
+        # known. Unknown yaw and 3 x 20 mm coarse uncertainty enlarge the CAD.
+        radius=max(np.linalg.norm([x,y]) for x in [self.cfg['bounds_min_m'][0],self.cfg['bounds_max_m'][0]] for y in [self.cfg['bounds_min_m'][1],self.cfg['bounds_max_m'][1]])+.060
+        root=np.eye(4);root[:3,3]=self.coarse+[0,0,.075]
+        obj=CollisionObject();obj.id='tool_rack_coarse';obj.header.frame_id='base_link';obj.operation=obj.ADD;obj.pose=pose(root)
+        obj.primitives=[SolidPrimitive(type=SolidPrimitive.BOX,dimensions=[2*radius,2*radius,.150])];obj.primitive_poses=[pose(np.eye(4))]
+        change=self.change();change.world.collision_objects=[obj]
+        colour=ObjectColor();colour.id=obj.id;colour.color.r,colour.color.g,colour.color.b,colour.color.a=1.,.6,.1,.25
+        change.object_colors=[colour];self.apply_scene(change);self.coarse_installed=True
     def observation(self,msg):
         with self.mutex:self.observe(msg)
     def observe(self,msg):
@@ -176,13 +188,19 @@ class RackManager(Node):
     def coarse_request(self,req,res):
         if self.busy:res.message='Tool exchange owns rack acquisition';return res
         if not self.ready:res.message='Tool/rack scene not ready';return res
-        if self.pose_mode=='preset':self.coarse=self.rack[:3,3].copy();res.success=True;res.message='Preset coarse rack location';return res
+        if self.pose_mode=='preset':
+            try:
+                self.coarse=self.rack[:3,3].copy();self.install_coarse_obstacle();res.success=True;res.message='Preset coarse rack location'
+            except Exception as e:res.message=str(e)
+            return res
         with self.mutex:
             after=self.get_clock().now().nanoseconds;self.coarse_samples=[];self.coarse=None
         end=time.monotonic()+12
         while time.monotonic()<end:
             with self.mutex:
                 if self.coarse is not None and self.coarse_stamp>after:
+                    try:self.install_coarse_obstacle()
+                    except Exception as e:res.message='Coarse rack collision update failed: '+str(e);return res
                     res.success=True;res.message='Fresh coarse rack target; fine acquisition still required';return res
             time.sleep(.05)
         res.message='No fresh coarse rack detection/depth in overview; check rack overlay';return res
@@ -240,7 +258,9 @@ class RackManager(Node):
         return result
     def acquire(self):
         if not self.ready:raise RuntimeError('Tool/rack scene not ready')
-        if self.pose_mode=='preset':self.stable=True;return
+        if self.pose_mode=='preset':
+            if self.coarse_installed:self.move_rack(self.rack)
+            self.stable=True;return
         with self.mutex:
             self.locked=False;self.stable=False;self.candidates=[];after=self.get_clock().now().nanoseconds;end=time.monotonic()+12
         while time.monotonic()<end:

@@ -17,7 +17,7 @@ from rclpy.action import GoalResponse
 class RackReturnTest(unittest.TestCase):
     def setup_manager(self, fault='', servo_success=True):
         m=RackManager.__new__(RackManager)
-        m.state='attached';m.stable=True;m.pose_mode='preset';m.ready=True;m.busy=True
+        m.coarse_installed=False;m.state='attached';m.stable=True;m.pose_mode='preset';m.ready=True;m.busy=True
         m.use_rack_gripper=False;m.release_clearance=.003;m.approach_distance=.100
         m.locked=False;m.allowed=True;m.localised=True;m.releasing=False;m.close_started=False
         import threading
@@ -171,6 +171,19 @@ class RackReturnTest(unittest.TestCase):
         with patch('dental_tool_control.rack_manager.time.sleep',side_effect=fresh):m.acquire()
         final=m.move_rack.call_args.args[0]
         self.assertAlmostEqual(np.arctan2(final[1,0],final[0,0]),.010)
+    def test_coarse_collision_box_covers_unknown_rack_yaw_and_is_removed_atomically(self):
+        m,h,moves=self.setup_manager();m.cfg={'bounds_min_m':[-.041,-.070,0.],'bounds_max_m':[.074,.070,.1]}
+        m.coarse=np.array([.5,.2,0.]);m.apply_scene=Mock()
+        m.install_coarse_obstacle()
+        coarse=m.apply_scene.call_args.args[0].world.collision_objects[0]
+        self.assertEqual(coarse.id,'tool_rack_coarse');self.assertGreater(coarse.primitives[0].dimensions[0],.320)
+        self.assertAlmostEqual(coarse.pose.position.z-.150/2,0.)
+        self.assertTrue(m.coarse_installed)
+        m.move_rack(np.eye(4))
+        update=m.apply_scene.call_args.args[0].world.collision_objects
+        self.assertEqual({o.id for o in update},{'tool_rack','tool_rack_coarse'})
+        self.assertEqual(next(o for o in update if o.id=='tool_rack_coarse').operation,coarse.REMOVE)
+        self.assertFalse(m.coarse_installed)
     def test_late_motion_acceptance_is_cancelled(self):
         m,h,moves=self.setup_manager();m.move=RackManager.move.__get__(m)
         pending=Future();m.motion=Mock();m.motion.send_goal_async.return_value=pending

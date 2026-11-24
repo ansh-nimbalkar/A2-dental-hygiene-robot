@@ -15,7 +15,7 @@ tool_control:
     # Arm motion through the supervisor (keeps its execution permission check).
     use_motion: true              # false = servo only, the arm never moves
     use_rack_gripper: true
-    defer_rack_hold: false        # integrated manager sets true; HOLD follows actual withdrawal
+    defer_rack_hold: false        # integrated manager sets true and leaves the stored tool CLAMPED
     motion_action: "/dental/supervisor/move_to_pose"
     motion_timeout_sec: 60.0
     approach_height_m: 0.12       # above the dock; at least 0.10 so bristles clear the seat

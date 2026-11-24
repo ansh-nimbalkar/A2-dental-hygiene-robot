@@ -2,6 +2,8 @@
 
 import ipaddress
 import math
+import os
+import stat
 from pathlib import Path
 import tempfile
 
@@ -179,9 +181,31 @@ def _setup(context):
     ] + perception_nodes + tool_nodes(context, tool_return, fake, workcell_path, geometry_file, config)
 
 
+def tool_serial_port(value, fake=False):
+    if fake:
+        return "/dev/ttyACM0" if value == "auto" else value
+    if value == "auto":
+        ports = sorted(p for p in Path("/dev/serial/by-id").glob("*") if "teensy" in p.name.lower())
+        if len(ports) != 1:
+            raise RuntimeError("Expected one Teensy under /dev/serial/by-id; connect it with USB Serial firmware, "
+                               "or pass tool_serial_port:=/dev/serial/by-id/<your-device>")
+        value = str(ports[0])
+    port = Path(value).expanduser()
+    if not port.exists() or not stat.S_ISCHR(port.stat().st_mode):
+        raise RuntimeError(f"Tool serial port is not a connected character device: {port}")
+    if not os.access(port, os.R_OK | os.W_OK):
+        raise RuntimeError(f"No read/write access to {port}; check dialout/Teensy udev permissions and log in again")
+    return str(port)
+
+
 def tool_nodes(context, enabled, fake, workcell_path, geometry_file, config):
     if not enabled:
         return []
+    serial_port = tool_serial_port(LaunchConfiguration("tool_serial_port").perform(context), fake)
+    if not fake:
+        model = Path(LaunchConfiguration("rack_model").perform(context)).expanduser()
+        if not model.is_file() or not os.access(model, os.R_OK):
+            raise RuntimeError("Real rack localisation requires a readable rack_model:=/absolute/path/best.onnx")
     pose_mode = "preset" if fake else "yolo"
     shared = {"robot_mode": "fake" if fake else "real", "rack_pose_mode": pose_mode,
               "rack_config": LaunchConfiguration("rack_config"),
@@ -195,13 +219,14 @@ def tool_nodes(context, enabled, fake, workcell_path, geometry_file, config):
                          {"robot_mode": "fake" if fake else "real", "use_motion": False, "defer_rack_hold": True,
                           "initial_tool": "none" if LaunchConfiguration("pickup_before_cleaning").perform(context)=="true" else "brush",
                           "use_rack_gripper": ParameterValue(LaunchConfiguration("use_rack_gripper"), value_type=bool),
-                          "serial_port": LaunchConfiguration("tool_serial_port"),
+                          "serial_port": serial_port,
                           "open_serial_on_goal": True}]),
         Node(package="dental_tool_control", executable="rack_manager.py", output="screen",
              parameters=[shared, {"allow_execution": ParameterValue(
                  LaunchConfiguration("allow_fake_execution" if fake else "allow_real_execution"), value_type=bool)}]),
         Node(package="dental_perception", executable="rack_perception.py", output="screen",
              parameters=[{"rack_pose_mode": pose_mode, "rack_config": LaunchConfiguration("rack_config"),
+                          "use_rack_gripper": ParameterValue(LaunchConfiguration("use_rack_gripper"), value_type=bool),
                           "rack_model": LaunchConfiguration("rack_model"),
                           "table_height_m": tabletop["position_m"][2] + tabletop["dimensions_m"][2]/2}]),
     ]
@@ -224,7 +249,8 @@ def generate_launch_description():
         DeclareLaunchArgument("rack_model", default_value="", description="Trained YOLOv8 pose ONNX; required for live rack localisation"),
         DeclareLaunchArgument("use_rack_gripper", default_value="true", choices=["true", "false"],
                               description="Enable the new channel-1 rack servo during tool return"),
-        DeclareLaunchArgument("tool_serial_port", default_value="/dev/ttyACM0"),
+        DeclareLaunchArgument("tool_serial_port", default_value="auto",
+                              description="Automatically select one Teensy by USB ID, or specify its serial device"),
         DeclareLaunchArgument("reliable_images", default_value="false", choices=["true", "false"]),
         DeclareLaunchArgument("launch_perception_nodes", default_value="true", choices=["true", "false"],
                               description="False permits separately launched perception while keeping jaw localisation enabled"),
