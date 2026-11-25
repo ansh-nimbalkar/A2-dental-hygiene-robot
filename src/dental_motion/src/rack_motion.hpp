@@ -29,12 +29,16 @@ inline bool rack_cartesian(
         node.get_parameter("rack_release_clearance_m").as_double();
     const double approach =
         node.get_parameter("rack_approach_distance_m").as_double();
+    const double extension=node.get_parameter("rack_upper_extension_m").as_double();
+    if(!std::isfinite(extension) || extension<0 || extension>.020)
+      throw std::runtime_error("Rack upper extension must be 0..20 mm");
     if (!std::isfinite(speed) || speed < .001 || speed > .050 ||
         !std::isfinite(clearance) || clearance < 0 || clearance > .010 ||
         !std::isfinite(approach) || approach < .100 || approach > .200)
       throw std::runtime_error("Rack speed must be 1..50 mm/s, release "
                                "clearance 0..10 mm, approach 100..200 mm");
-    const double release_z = .187 + clearance, approach_z = .187 + approach;
+    const double seat_z=.187+extension;
+    const double release_z = seat_z + clearance, approach_z = seat_z + approach;
     if (!locked || target.header.frame_id != "base_link")
       throw std::runtime_error("Rack motion requires locked rack, correct tool "
                                "state and base_link target");
@@ -83,7 +87,7 @@ inline bool rack_cartesian(
     const auto from = rack.inverse() * state->getGlobalLinkTransform(cad);
     const auto to =
         rack.inverse() * base * rack_pose(target.pose) * tool_from_cad;
-    const Eigen::Vector3d seat(.00985, 0, .187);
+    const Eigen::Vector3d seat(.00985, 0, seat_z);
     if ((from.translation().head<2>() - seat.head<2>()).norm() > .001 ||
         (to.translation().head<2>() - seat.head<2>()).norm() > .001 ||
         Eigen::AngleAxisd(from.linear()).angle() > .02 ||
@@ -98,7 +102,7 @@ inline bool rack_cartesian(
     auto contact_acm = normal_acm;
     const double stored_z =
         attached
-            ? .187
+            ? seat_z
             : (rack.inverse() * scene.getFrameTransform("dental_tool_body"))
                   .translation()
                   .z();
@@ -113,7 +117,7 @@ inline bool rack_cartesian(
       s->update();
       const auto pose = rack.inverse() * s->getGlobalLinkTransform(cad);
       const bool contact = attached
-                               ? pose.translation().z() <= .1871
+                               ? pose.translation().z() <= seat_z+.0001
                                : pose.translation().z() <= stored_z + .030;
       scene.getAllowedCollisionMatrixNonConst() =
           contact ? contact_acm : normal_acm;

@@ -701,11 +701,23 @@ class WorkcellNode : public rclcpp::Node {
 
     object.meshes.push_back(*mesh_message);
     object.mesh_poses.push_back(read_pose(prefix, id));
-    if(id=="jaw_model"){
+    if(id=="jaw_model" || id=="tool_rack"){
       // MOVE changes the object frame in this MoveIt version, not mesh_poses.
       object.pose=object.mesh_poses.front();
       object.mesh_poses.front()=geometry_msgs::msg::Pose();
       object.mesh_poses.front().orientation.w=1.0;
+    }
+    if(id=="tool_rack") {
+      const double extension=get_parameter_or<double>(prefix+"mesh_z_extension_m",0.);
+      if(!std::isfinite(extension) || extension<0 || extension>.020)
+        throw std::runtime_error("Rack mesh extension must be 0..20 mm");
+      if(extension>0) {
+        // Conservative envelope until a revised spacer CAD mesh is supplied:
+        // retain the original body and add its raised copy. Base stays at Z=0.
+        object.meshes.push_back(*mesh_message);
+        geometry_msgs::msg::Pose raised;raised.orientation.w=1.;raised.position.z=extension;
+        object.mesh_poses.push_back(raised);
+      }
     }
 
     object.operation = moveit_msgs::msg::CollisionObject::ADD;

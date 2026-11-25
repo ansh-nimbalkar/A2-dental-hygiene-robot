@@ -3,12 +3,19 @@
 Set `enable_tool_return:=true` to run the complete rack/cleaning cycle. It now
 starts with an **empty arm and a tool parked/clamped in the rack**:
 
-1. Overview → coarse YOLO/RGB-D rack acquisition.
-2. Survey directly above the rack → fresh depth/CAD fine localisation.
+1. Overview → fresh four-marker jaw acquisition and coarse colour rack acquisition.
+2. Hold the accepted jaw pose → survey above the rack → fresh colour/depth verification.
 3. Fixed-orientation axial empty insertion → key LOCK → rack OPEN → lift.
-4. Return to overview → existing jaw localisation, inspection and cleaning.
+4. Proceed directly to jaw inspection and the existing cleaning/reinspection loop.
 5. Fresh rack survey/fine localisation → axial insertion → rack CLAMP → key UNLOCK.
 6. Withdraw empty and return home (the existing overview). Leave the rack CLAMPED.
+
+Both fixtures must be acquired before pickup. The jaw is checked again after
+coarse rack acquisition, then its accepted scene/tooth frames are held through
+pickup and cleaning. This uses the existing secured-jaw assumption. There is no
+intermediate overview visit after pickup. Live jaw localisation resumes after
+returning home. Return still performs a fresh close rack acquisition before
+insertion; it does not blindly reuse the pickup pose.
 
 The next cycle automatically picks the same tool up again. A normal unresolved
 three-attempt result still deposits the tool and reports unresolved teeth. Motion,
@@ -16,7 +23,86 @@ inspection or servo faults stop the sequence. `pickup_before_cleaning:=false`
 retains the earlier attached-start, return-only cycle. Disabling `enable_tool_return`
 retains the established jaw-only pipeline.
 
+## Colour tape localisation (default on real hardware)
+
+`rack_localization:=colour` uses OpenCV HSV masks, with no model or training.
+Use four uniform **8 × 8 mm matte, flat tape squares**, centred over the **outer
+lid screw recesses**, not the inner pattern. Seen from above with the motor/CAD
++X side to the right:
+
+```text
+                       CAD +Y
+    GREEN (3)                       ORANGE (2)
+           circular entrance
+    GREEN (0)                       GREEN (1)       motor / CAD +X →
+```
+
+| Pad | Colour | Centre X/Y, mm from entrance axis |
+| --- | --- | --- |
+| 0 | green | −27, −52 |
+| 1 | green | +70, −52 |
+| 2 | bright orange | +70, +52 |
+| 3 | green | −27, +52 |
+
+The original 8 mm squares and larger hand-cut rectangular patches are supported.
+`pad_min_size_m`/`pad_max_size_m` admit 4..35 mm dimensions; the approximately
+25×18 mm patches in the phone reference fall within that range. Compactness and
+CAD centre-spacing checks still reject background regions. `pad_size_m=0.008`
+keeps depth verification sampling near each patch centre; it no longer restricts
+the whole patch to an 8 mm square. Reject messages separate mask, size and shape
+counts. The phone check verifies colours/sizes after plane rectification, not
+real-camera calibration or robot-frame pose.
+
+Keep tape taut across each recess, without dipping into it or wrapping over the
+edge. Centre each pad within about 1 mm. Leave the entrance, flange seating rim
+and gripper clear. No circular tape outline is required; the parked flange can
+hide one. All pads share the lid datum, currently 74.4 mm above the base including
+the spacer. These positions remain outside the parked flange.
+
+At least three pads including orange must be visible; four are preferred. The mask
+rejects white jaw/black tool regions and wrong-sized blobs. Proper rigid pattern
+matching identifies the CAD axes and rejects multiple matching racks. The colour
+pattern supplies both XY and yaw from the known lid plane, camera intrinsics and
+exposure-time robot TF. It also determines the CAD entrance axis, including when
+the parked tool hides the opening. There is no required circular depth fit.
+Fresh registered depth checks the flat pad interiors as a verification layer:
+sparse/noisy returns are diagnostic; at least three well-supported pads consistently
+disagreeing with the expected height by more than 12 mm reject the measurement.
+The overlay reports the depth residual. This is deliberately a broad consistency
+check, not a claim of 12 mm docking precision. Accurate placement, calibrated
+camera mounting and the table datum remain necessary. Fresh RGB/TF, stable
+observations and existing motion/servo interlocks remain active.
+
+RViz's **Tool rack - colour and geometry** image tints the detected masks, labels
+the matched pads 0–3 and draws the **CAD-projected** lid, circle and motor axis
+(amber overview, green accepted fine pose). The circle is not a measured contour. Check it
+with both an empty rack and a parked tool before enabling exchange motion.
+HSV bounds and pad colours are in `colour_features` in `rack.yaml`; restart after
+editing. Saturated green and orange tape must be distinct under the lab lighting.
+
+The existing `real_workflow.launch.py` uses colour by default; no `rack_model` is
+needed. `rack_localization:=yolo rack_model:=/path/to/best.onnx` retains the previous
+method for comparison. Simulation retains its preset rack and existing complete
+cycle. Synthetic colour tests cover camera/rack rotations, brightness, occlusion,
+incorrect spacing, ambiguous layouts, a parked tool and absent/noisy depth. Physical
+tape detection and mechanical docking still need lab verification.
+
 ## Geometry and state
+
+The current rack has a confirmed **5.6 mm internal spacer between its base plate
+and upper body**. `upper_extension_m` in `rack.yaml` raises the entire upper body,
+including lid/fasteners, entrance and docking targets once, while
+the CAD base remains on the bare table. Current lid/entrance/flange-top heights
+are 74.4/105.6/116.6 mm. Seated EE origin is 192.6 mm; parked/release origin is
+195.6 mm with the existing 3 mm clearance. Perception, overlays, manager and
+Cartesian motion checks read this correction. The collision proxy is the union
+of the original rack and its raised copy, a conservative envelope pending revised
+spacer CAD. It is not a newly measured mesh. Coordinates below describe nominal CAD.
+
+No mousepad is included. Installing a pad requires a separate support-height
+update for jaw, rack and ArUco holders; do not change tabletop/robot-base height
+to compensate. Black pads may reduce infrared depth coverage. Keep visible bare
+table references around the fixtures during commissioning.
 
 - Installed `meshes/Tool_rack.stl` now contains `R11_motorised_rack_1station_full.stl`.
   Its CAD origin is the entrance axis at the bottom plane; units are converted mm→m.
@@ -98,8 +184,8 @@ ros2 topic echo /dental/tools/attachment_state --once
 ros2 run tf2_ros tf2_echo tool_rack dental_tool_tip
 ```
 
-Expect `COARSE_LOCALISING_RACK`, `FINE_LOCALISING_RACK`, `INSERTING_EMPTY`,
-`LOCKING_TOOL`, `WITHDRAWING_TOOL`, `RETURNING_TO_OVERVIEW_WITH_TOOL`, the existing
+Expect `LOCALISING_JAW`, `COARSE_LOCALISING_RACK`, `FINE_LOCALISING_RACK`, `INSERTING_EMPTY`,
+`LOCKING_TOOL`, `WITHDRAWING_TOOL`, then `MOVING_TO_INSPECTION` and the existing
 cleaning phases, then `FINE_LOCALISING_RACK`, `INSERTING_TOOL`, `RELEASING_TOOL`,
 `WITHDRAWING_EMPTY`, `RETURNING_TO_OVERVIEW`. A second goal repeats pickup automatically.
 The persistent synthetic stain cannot be removed: the final result remains
@@ -119,7 +205,7 @@ Automated checks (stop any other domain-96 simulation first):
 /usr/bin/python3 scripts/tests/perception_workflow.py
 ```
 
-## Tomorrow: capture, label, train
+## Legacy YOLO: capture, label, train (optional)
 
 Use the existing calibrated wrist RealSense, without changing camera/tool geometry.
 Start its existing bringup, with the real UR driver available for camera TFs when
@@ -233,7 +319,7 @@ The offline experiments have not replaced the original model. The RGB-only rim
 check is still an offline diagnostic; runtime docking now uses the depth/CAD fit
 described below. These RGB-only recordings cannot validate that new depth fit.
 
-## Coarse and fine markerless localisation
+## Legacy YOLO coarse and fine localisation
 
 YOLO supplies the bounding box (the existing five-keypoint ONNX remains compatible).
 The coarse topic `/dental/perception/rack_coarse_pose` uses rack-height depth inside
@@ -242,15 +328,39 @@ yaw. It never authorises insertion. MoveIt receives a temporary
 `tool_rack_coarse` box covering the CAD at any yaw plus 60 mm position margin,
 150 mm high. Fine acceptance atomically removes it and installs the precise pose.
 
+If a fresh image has no depth-supported detection, the next image is checked
+at the next quarter-turn orientation. One inference runs per frame; a successful
+heading is retained. Detections are mapped back to the original calibrated pixels
+before depth/TF calculations. Multiple depth-supported racks remain ambiguous.
+The existing model is unchanged; its keypoints do not set docking coordinates.
+
 The fine estimator requires a near-vertical view and valid registered depth of:
 
 - With the tool on the arm, the empty rack has a 100 mm-high annulus, outer
   radius 41 mm. Before pickup the parked tool hides that rim. The fit instead
   uses its coaxial flange: outer/inner radii 41.5/21 mm, top Z=111 mm at the
-  approved 3 mm parked clearance. The latched attachment state selects the fit.
+  approved 3 mm parked clearance. For black plastic with missing stereo returns,
+  its RGB silhouette supplies the metric circle in that known plane; fresh lid
+  depth is still required. The latched attachment state selects the fit.
 - The 68.8 mm-high lid, whose footprint is X=[−31,74], Y=[−56,56] mm. At least three
-  supported corners and asymmetric entrance offset determine yaw independently
-  of the learned keypoints. Incomplete or ambiguous fits are rejected.
+  identified fasteners or supported corners and the asymmetric entrance offset
+  determine yaw independently of the learned keypoints. Incomplete or ambiguous
+  fits are rejected.
+
+Circular recess edges supplement dark connected components when a fastener joins
+a shadow near the lid edge. At least three unique CAD fasteners, the original
+metric residual limits and the independently measured lid footprint remain required.
+
+The depth-footprint alternative permits up to 4 mm at three supported lid corners
+and 3 mm combined footprint RMS, to tolerate stereo edge loss. Circular centre
+accuracy checks and rejection of ambiguous docking yaw remain unchanged. Rejection
+messages include the measured corner distances and footprint residual. The startup
+log reports the loaded upper-body extension and lid/entrance heights.
+
+Rack processing selects the newest fresh synchronised RGB-D exposure whose exact
+robot TF has arrived, rather than blocking on the newest image. Inputs older than
+650 ms and outputs older than one second are still rejected. It never substitutes
+the latest robot pose for a missing image-time transform.
 
 The hole centre's depth is never used. No hole filling is introduced. The fit is
 anchored to the configured table top, so the mesh cannot float with noisy depth.
@@ -264,6 +374,25 @@ Simulation uses the preset rack and validates arm,
 servo sequencing and attachment changes, rather than trained rack detection.
 **Live depth fitting and mechanical engagement still require lab verification.**
 There are no recorded rack depth/robot-TF samples in the training dataset.
+
+Saved RGB-D captures can exercise the production rack callback offline:
+
+```bash
+/usr/bin/python3 scripts/tests/rack_recorded_test.py \
+  --model "$HOME/dental-rack-data/runs/rack/weights/best.onnx" \
+  --occupancy parked --output /tmp/dental-rack-replay \
+  /path/to/capture.npz
+```
+
+Each NPZ supplies BGR `image`, metric `depth`, calibrated `k`/`d`, and the
+image-time camera-to-base `base` matrix. Occupancy must match the recorded scene.
+Use `--upper-extension-m 0.0056` for new spacer recordings; the default zero
+preserves pre-spacer captures.
+The report and overlays distinguish coarse overview acquisition from close fine
+acquisition, and check stale/missing-depth rejection. Repeated saved frames test
+software flow, not physical stability or absolute pose accuracy. No model training
+is required for these checks. New lab tests should include both occupancy states
+at the centre and corners of the usable RGB-D field, with all jaw markers visible.
 
 ## Complete lab protocol
 
@@ -303,7 +432,6 @@ source scripts/source_ros.sh
 export ROS_DOMAIN_ID=87 ROS_LOCALHOST_ONLY=1
 export ROBOT_IP=192.168.0.100
 export UR_CALIB="$DENTAL_LAB_DIR/ur5e_kinematics.yaml"
-export RACK_MODEL="$HOME/dental-rack-data/runs/rack/weights/best.onnx"
 dental_lab_launch() {
   ros2 launch dental_bringup real_workflow.launch.py \
     robot_ip:="$ROBOT_IP" kinematics_params_file:="$UR_CALIB" \
@@ -311,13 +439,12 @@ dental_lab_launch() {
     tool_geometry_file:="$DENTAL_LAB_DIR/tool_geometry.yaml" \
     perception_config:="$DENTAL_LAB_DIR/perception.yaml" \
     enable_perception:=true enable_tool_return:=true \
-    rack_model:="$RACK_MODEL" tool_serial_port:=auto \
+    rack_localization:=colour tool_serial_port:=auto \
     launch_cameras:=true publish_pointcloud:=false \
     treatment_mode:=brush_rehearsal "$@"
 }
 SH
 source "$DENTAL_LAB_DIR/environment.sh"
-test -r "$RACK_MODEL" && echo "Rack ONNX readable"
 echo "$DENTAL_LAB_DIR/environment.sh"
 ```
 
@@ -443,9 +570,30 @@ Expect matching RGB/aligned-depth dimensions and rates near 15 Hz; stop monitors
 with Ctrl+C. A specific RealSense can be selected with
 `camera_serial:=_ACTUAL_SERIAL` on the launch command; the underscore follows the
 [wrapper's convention](https://github.com/realsenseai/realsense-ros#parameters-that-cannot-be-changed-in-runtime).
-Defaults stay 1280×720×15, sync/alignment on. Native
-`depth_profile:=848x480x15` is an optional D435 A/B test with RGB unchanged;
-aligned output must still match RGB. Do not loosen depth gates to hide alignment errors.
+Defaults use RGB 1280×720×15 and the restored native D435 depth resolution
+848×480×15, High Accuracy preset 3, with sync/alignment on. Aligned depth output
+still matches RGB. The emitter remains enabled at 150 with auto exposure and
+gain 16; the spatial, temporal and hole-filling filters are disabled.
+`depth_profile:=640x480x15` retains the last reduced-resolution lab setting for
+comparison. Neither resolution nor preset tuning removes camera/robot frame bias.
+The default `depth_preset:=high_accuracy` selects built-in preset 3 without adding
+a JSON file. It raises stereo confidence requirements and can reduce valid-depth
+coverage. `depth_preset:=keep` preserves existing advanced settings; selecting
+`default` applies the SDK's default preset and does not restore an earlier custom
+configuration. Presets are stereo tuning, not camera-to-robot calibration.
+Do not loosen depth gates to hide alignment errors. Native temporal persistence
+and hole filling remain disabled for the moving wrist camera.
+
+The default and current `lab_20261125_armA`/`armB` workcells enable a translucent
+3×3 m ceiling whose lower face is 0.90 m above the tabletop. This accounts for
+wrist collision bodies above the 0.69 m overview camera. Pose requests retain a
+start-centred ±180° window, with a tighter OMPL corridor only 15° beyond the
+start/goal interval. Every transit caps each joint at 180° cumulative travel and
+30° extra travel over its endpoint distance. Collision-checked direct joint paths
+and nearby IK branches are compared with bounded OMPL alternatives. Survey keeps
+the incoming camera heading, inspection keeps the overview heading, and docking
+still uses the fixed rack orientation. The optional
+`max_real_joint_excursion_rad` commissioning cap can narrow the window on hardware.
 
 With an **empty arm**, and the tool removed or supported during bench tests:
 
@@ -462,14 +610,15 @@ Expect success for every service, current `none`, attachment `detached`. These
 move servos only. Check the actual key direction. If the tool is removed/supported,
 optionally test rack OPEN with `rack_clamp '{data: false}'`, then CLAMP true. Put
 the tool back in the approved orientation and supported **3 mm above the rim
-seat**; leave it CLAMPED. The tool flange top is then 111 mm above the rack base.
+seat**; leave it CLAMPED. With the current spacer, the tool flange top is
+116.6 mm above the rack base (111 mm for the original unextended rack).
 ACKs alone do not prove movement, engagement or mechanical support.
 
 ### 6. Verify RViz alignment and perception
 
 RViz includes MotionPlanning robot/scene geometry, **Live wrist depth**,
 **Jaw localisation - ArUco**, **Tooth inspection - blemishes**,
-**Tool rack - YOLO and rim**, **Dental coordinate frames**, red **Dental blemishes**
+**Tool rack - colour and geometry**, **Dental coordinate frames**, red **Dental blemishes**
 and the cyan **Brush contact path**. The live cloud is
 `/dental/perception/depth_cloud` (RGB8, Best Effort); keep the camera driver's
 dense pointcloud disabled. These are separate cloud implementations.
@@ -515,8 +664,14 @@ ros2 topic echo /dental/workcell/rack_stable --once
 ros2 run tf2_ros tf2_echo base_link tool_rack
 ```
 
-The coarse call installs the temporary obstacle. Fine needs a near-vertical view;
-automated pickup surveys with the optical centre 0.45 m above the rack. Expect
+The coarse call installs the temporary obstacle and supplies a search region.
+Fine uses fresh RGB-D geometry within that region, so the rotated docking view
+does not need another YOLO detection. The prior cannot authorise docking by itself;
+the flange/rim and asymmetric lid must still pass the geometric checks.
+Automated pickup surveys with the optical centre **0.40 m above the tabletop**.
+Use `rack_survey_height_m:=0.40` at launch or
+`ros2 param set /rack_manager rack_survey_height_m 0.40` before a new exchange
+to configure it (accepted range 0.38–0.60 m). Fine needs a near-vertical view. Expect
 `RACK FINE | parked flange`, aligned green flange/lid contours and motor +X arrow.
 Green crosses show CAD screw positions; yellow learned points are diagnostic.
 Before return, with the tool on the arm, the fit says `empty rim`. Fine acceptance
@@ -597,8 +752,8 @@ ros2 action send_goal /dental/supervisor/run_cycle \
   dental_interfaces/action/RunCycle '{region_id: "", execute: true}' --feedback
 ```
 
-Expect overview → coarse rack → survey/fine → pickup → overview → jaw localisation
-→ inspection/cleaning/reinspection → fresh rack survey/fine → CLAMP/key UNLOCK
+Expect overview → jaw and coarse rack acquisition → survey/fine → pickup
+→ direct inspection/cleaning/reinspection → fresh rack survey/fine → CLAMP/key UNLOCK
 → empty withdrawal → overview/home. Run first with a clean jaw, expecting success
 and zero treatment visits, then a known stain for correct-tooth rehearsal passes.
 Rehearsal does not remove ink: after three visits an unresolved/ABORTED result

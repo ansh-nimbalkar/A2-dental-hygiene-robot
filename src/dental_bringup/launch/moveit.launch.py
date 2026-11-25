@@ -132,7 +132,7 @@ def _setup(context):
     overlays = [("Jaw localisation - ArUco", "/dental/perception/localisation_overlay"),
                 ("Tooth inspection - blemishes", "/dental/perception/overlay")]
     if LaunchConfiguration("enable_tool_return").perform(context) == "true" and not fake:
-        overlays.append(("Tool rack - YOLO and rim", "/dental/perception/rack_overlay"))
+        overlays.append(("Tool rack - colour and geometry", "/dental/perception/rack_overlay"))
     for name, topic in overlays:
         manager["Displays"].append({
             "Class": "rviz_default_plugins/Image", "Name": name,
@@ -211,10 +211,12 @@ def _setup(context):
                 "enable_tool_return": ParameterValue(LaunchConfiguration("enable_tool_return"), value_type=bool),
                 "rack_motion_speed_mps": float(rack_config["insertion_speed_mps"]),
                 "rack_release_clearance_m": float(rack_config.get("release_clearance_m",.003)),
+                "rack_upper_extension_m": float(rack_config.get("upper_extension_m",0.)),
                 "rack_approach_distance_m": float(rack_config["approach_distance_m"]),
                 "allow_fake_execution": allow_execution if fake else False,
                 "allow_real_execution": False if fake else allow_execution,
                 "max_real_joint_excursion_rad": ParameterValue(LaunchConfiguration("max_real_joint_excursion_rad"), value_type=float),
+                "max_joint_excursion_rad": ParameterValue(LaunchConfiguration("max_joint_excursion_rad"), value_type=float),
             }],
         ),
     ]
@@ -233,6 +235,8 @@ def generate_launch_description():
         DeclareLaunchArgument("allow_execution", default_value="false", choices=["true", "false"]),
         DeclareLaunchArgument("max_real_joint_excursion_rad", default_value="0.0",
                               description="Optional raw joint excursion cap, in [0, pi] radians; 0 disables it"),
+        DeclareLaunchArgument("max_joint_excursion_rad", default_value="3.141592653589793",
+                              description="Start-centred joint window per request, in (0, 2*pi) radians"),
         DeclareLaunchArgument("launch_rviz", default_value="true", choices=["true", "false"]),
         OpaqueFunction(function=_setup),
     ])

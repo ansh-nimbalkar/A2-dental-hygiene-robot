@@ -160,6 +160,43 @@ TEST(Localisation, RotatedMarkersRecoverPoseAndWrongLayoutFails) {
   EXPECT_THROW(dp::localise(image, camera, layout, .056, 3, 3), std::runtime_error);
 }
 
+TEST(Localisation, OverviewCornersAndRotationsRecoverKnownJaw) {
+  dp::Camera camera{{900,0,640,0,900,360,0,0,1},cv::Mat::zeros(5,1,CV_64F),1280,720};
+  std::vector<dp::Marker> layout;
+  for(int i=0;i<4;++i) {
+    dp::Transform marker;marker.translation={(i<2?1:-1)*.0465,(i%2?-1:1)*.06835,.003};
+    marker.rotation={-1,0,0,0,-1,0,0,0,1};layout.push_back({i,marker});
+  }
+  const auto dictionary=cv::aruco::getPredefinedDictionary(cv::aruco::DICT_ARUCO_ORIGINAL);
+  for(const auto &offset:std::vector<cv::Vec2d>{{0,0},{-.18,-.14},{.18,-.14},{-.18,.14},{.18,.14}}) {
+    for(double yaw:{-.35,.35}) {
+      dp::Transform truth{{cos(yaw),sin(yaw),0,sin(yaw),-cos(yaw),0,0,0,-1},{offset[0],offset[1],.69}};
+      cv::Mat image(720,1280,CV_8UC3,cv::Scalar(220,220,220));
+      for(const auto &marker:layout) {
+        cv::Mat tile;cv::aruco::drawMarker(dictionary,marker.id,200,tile);
+        std::vector<cv::Point3d> points;
+        for(const auto &p:std::vector<cv::Vec3d>{{-.028,.028,0},{.028,.028,0},{.028,-.028,0},{-.028,-.028,0}}) {
+          auto v=(truth*marker.jaw_from_marker).point(p);points.emplace_back(v[0],v[1],v[2]);
+        }
+        std::vector<cv::Point2d> projected;cv::projectPoints(points,cv::Vec3d(),cv::Vec3d(),camera.k,camera.distortion,projected);
+        std::vector<cv::Point2f> pixels;for(const auto &p:projected)pixels.emplace_back(p.x,p.y);
+        auto h=cv::getPerspectiveTransform(std::vector<cv::Point2f>{{0,0},{199,0},{199,199},{0,199}},pixels);
+        cv::Mat warped,colour;cv::warpPerspective(tile,warped,h,image.size(),cv::INTER_NEAREST,cv::BORDER_CONSTANT,cv::Scalar(255));
+        cv::cvtColor(warped,colour,cv::COLOR_GRAY2BGR);cv::min(image,colour,image);
+      }
+      dp::Transform base_from_jaw;base_from_jaw.translation={.54,-.01,0};
+      auto base_from_camera=base_from_jaw*truth.inverse();
+      cv::Mat depth(image.size(),CV_32FC1,cv::Scalar(.687));
+      auto result=dp::localise(image,camera,layout,.056,3,6.,nullptr,0.,&base_from_camera,0.,&depth,.01);
+      ASSERT_EQ(result.markers,4);EXPECT_EQ(result.depth_support_markers,4);
+      auto measured=base_from_camera*result.camera_from_jaw;
+      EXPECT_LT(cv::norm(measured.translation-base_from_jaw.translation),.0015);
+      auto incorrect=base_from_camera;incorrect.translation[2]+=.03;
+      EXPECT_THROW(dp::localise(image,camera,layout,.056,3,6.,nullptr,0.,&incorrect,0.,&depth,.01),std::runtime_error);
+    }
+  }
+}
+
 TEST_F(InspectionTest, MedianRemovesIsolatedDepthOutlierPreservesInk) {
   cv::rectangle(rgb,{158,118},{162,122},cv::Scalar(10,10,10),-1);
   auto outlier=depth.clone();outlier.setTo(.35);

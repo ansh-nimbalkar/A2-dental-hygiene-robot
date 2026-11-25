@@ -502,21 +502,17 @@ private:
         std::this_thread::sleep_for(std::chrono::duration<double>(get_parameter("overview_settle_s").as_double()));
         acquired_after=now().nanoseconds();
       }
+      cycle_phase(handle, "LOCALISING_JAW", 0);
+      auto jaw = wait_for_jaw(acquired_after,4);
       if(execute && get_parameter("enable_tool_return").as_bool()) {
         cycle_phase(handle,"COARSE_LOCALISING_RACK",0);
         auto future=rack_client_->async_send_request(std::make_shared<AcquireRack::Request>());
         const auto response=await(future,15,"Coarse rack acquisition");
         if(!response->success)throw std::runtime_error(response->message);
-        if(get_parameter("pickup_before_cleaning").as_bool()) {
-          cycle_phase(handle,"PICKING_TOOL",0);change_tool(handle,pick_client_,"Tool pickup",0);
-          cycle_phase(handle,"RETURNING_TO_OVERVIEW_WITH_TOOL",0);
-          move(tool_pose(overview,tool_from_optical),true,"ompl",geometry_msgs::msg::PoseStamped(),false);
-          std::this_thread::sleep_for(std::chrono::duration<double>(get_parameter("overview_settle_s").as_double()));
-          acquired_after=now().nanoseconds();
-        }
+        // Both fixtures must be acquired before pickup. Recheck the live jaw
+        // after rack acquisition, then hold its accepted pose for this cycle.
+        jaw=wait_for_jaw(acquired_after,4);
       }
-      cycle_phase(handle, "LOCALISING_JAW", 0);
-      auto jaw = wait_for_jaw(acquired_after,4);
       for (int i = 0; i < 15 && !locked; ++i) {
         locked = lock_jaw(true);
         if (!locked)
@@ -528,12 +524,17 @@ private:
         std::lock_guard<std::mutex> lock(jaw_mutex_);
         jaw = jaw_pose_;
       }
+      if(execute && get_parameter("enable_tool_return").as_bool() &&
+         get_parameter("pickup_before_cleaning").as_bool()) {
+        cycle_phase(handle,"PICKING_TOOL",0);
+        change_tool(handle,pick_client_,"Tool pickup",0);
+      }
       tf2::Transform base_from_jaw;
       tf2::fromMsg(jaw.pose, base_from_jaw);
       const auto normal = base_from_jaw.getBasis().getColumn(2).normalized();
       const auto tangent = base_from_jaw.getBasis().getColumn(0).normalized();
       tf2::Transform camera_pose(
-          facing(normal, tangent),
+          facing(normal, overview.getBasis().getColumn(0)),
           base_from_jaw * tf2::Vector3(0, .005, .026) +
               normal * get_parameter("inspection_height_m").as_double());
       const auto inspection = tool_pose(

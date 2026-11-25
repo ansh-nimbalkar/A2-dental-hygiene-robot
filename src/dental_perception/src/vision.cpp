@@ -188,6 +188,7 @@ JawEstimate localise(const cv::Mat &bgr, const Camera &camera,
     throw MarkersNotVisible(static_cast<int>(seen.size()), minimum_markers);
   int depth_support = 0;
   if (depth) {
+    std::ostringstream depth_details;
     if (!base_from_camera || depth->type()!=CV_32FC1 || depth->size()!=bgr.size() ||
         !std::isfinite(depth_tolerance) || depth_tolerance<=0)
       throw std::runtime_error("Jaw localisation requires registered metric depth and timestamped robot TF");
@@ -208,7 +209,10 @@ JawEstimate localise(const cv::Mat &bgr, const Camera &camera,
             samples.emplace_back(x,y);distances.push_back(z);
           }
         }
-      if (samples.size()<8) continue;
+      if (samples.size()<8) {
+        depth_details << "; ID " << ids[index] << ": " << samples.size() << " valid white pixels";
+        continue;
+      }
       std::vector<cv::Point2d> rays;cv::undistortPoints(samples,rays,camera.k,camera.distortion);
       std::vector<double> residuals;
       const double expected=table_height+wanted.at(ids[index]).translation[2];
@@ -218,12 +222,14 @@ JawEstimate localise(const cv::Mat &bgr, const Camera &camera,
       }
       const double offset=median(residuals);
       std::vector<double> deviations;for(double value:residuals)deviations.push_back(std::abs(value-offset));
-      if(std::abs(offset)<=depth_tolerance && median(deviations)<=depth_tolerance*.5) ++depth_support;
+      const double spread=median(deviations);
+      depth_details << "; ID " << ids[index] << cv::format(": offset %+.1f mm, MAD %.1f mm",offset*1000,spread*1000);
+      if(std::abs(offset)<=depth_tolerance && spread<=depth_tolerance*.5) ++depth_support;
     }
     if(depth_support<minimum_markers)
       throw std::runtime_error("Insufficient marker/table depth support: "+std::to_string(depth_support)+
                                "/"+std::to_string(seen.size())+" markers within "+
-                               cv::format("%.1f mm",depth_tolerance*1000));
+                               cv::format("%.1f mm",depth_tolerance*1000)+depth_details.str());
   }
   cv::Vec3d rvec, tvec;
   cv::Matx33d rotation;

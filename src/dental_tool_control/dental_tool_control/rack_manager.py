@@ -14,7 +14,7 @@ from rclpy.action import ActionClient,ActionServer,GoalResponse,CancelResponse
 from rclpy.qos import QoSProfile,DurabilityPolicy
 from rclpy.time import Time
 from ament_index_python.packages import get_package_share_directory
-from geometry_msgs.msg import Pose,PoseStamped,Point,TransformStamped
+from geometry_msgs.msg import Pose,PoseStamped,PoseArray,Point,TransformStamped
 from shape_msgs.msg import Mesh,MeshTriangle,SolidPrimitive
 from moveit_msgs.msg import CollisionObject,AttachedCollisionObject,ObjectColor
 from moveit_msgs.srv import ApplyPlanningScene,GetPlanningScene
@@ -45,18 +45,22 @@ class RackManager(Node):
         desc=Path(get_package_share_directory('dental_description'))
         self.mode=self.declare_parameter('robot_mode','fake').value
         self.pose_mode=self.declare_parameter('rack_pose_mode','preset').value
-        if self.mode=='real' and self.pose_mode!='yolo':raise ValueError('Real tool return requires live YOLO rack localisation')
+        if self.mode=='real' and self.pose_mode not in ('colour','yolo'):raise ValueError('Real tool return requires live colour or YOLO rack localisation')
         self.allowed=self.declare_parameter('allow_execution',False).value
+        self.declare_parameter('rack_survey_height_m',.40)
         self.pickup_first=self.declare_parameter('pickup_before_cleaning',True).value
         self.use_rack_gripper=self.declare_parameter('use_rack_gripper',True).value
         if self.pickup_first and not self.use_rack_gripper:
             raise ValueError('Automatic pickup requires the approved rack gripper; use pickup_before_cleaning=false for the legacy return-only setup')
         self.cfg=yaml.safe_load(Path(self.declare_parameter('rack_config',str(desc/'config/rack.yaml')).value).read_text())
+        extension=float(self.cfg.get('upper_extension_m',0.))
+        if not np.isfinite(extension) or not 0<=extension<=.020:raise ValueError('Rack upper extension must be 0..20 mm')
         self.geometry=yaml.safe_load(Path(self.declare_parameter('tool_geometry_file',str(desc/'config/tool_geometry.yaml')).value).read_text())
         scene=yaml.safe_load(Path(self.declare_parameter('workcell_config',str(desc/'config/workcell.sim.yaml')).value).read_text())['dental_workcell']['ros__parameters']['objects']
         rack=scene['tool_rack'];table=scene['tabletop'];self.table=matrix(table['position_m'],table['orientation_xyzw']);self.size=np.array(table['dimensions_m']);self.table_z=self.table[2,3]+self.size[2]/2
         self.rack=matrix(rack['position_m'],rack['orientation_xyzw']);self.candidates=[];self.last=0.;self.last_stamp=0;self.stable=self.pose_mode=='preset';self.locked=False;self.ready=False;self.state='unknown';self.last_command='';self.localised=self.pose_mode=='preset';self.close_started=False
         self.seat=np.eye(4);self.seat[:3,3]=self.cfg['seated_ee_xyz_m']
+        self.seat[2,3]+=extension
         self.release_clearance=float(self.cfg.get('release_clearance_m',.003))
         self.approach_distance=float(self.cfg['approach_distance_m'])
         if not 0<=self.release_clearance<=.010 or self.approach_distance<.100:
@@ -74,6 +78,7 @@ class RackManager(Node):
         self.buf=Buffer();self.listener=TransformListener(self.buf,self);self.tf=TransformBroadcaster(self)
         qos=QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.state_pub=self.create_publisher(String,'/dental/tools/attachment_state',qos);self.stable_pub=self.create_publisher(Bool,'/dental/workcell/rack_stable',qos);self.lock_pub=self.create_publisher(Bool,'/dental/workcell/rack_locked',qos);self.pose_pub=self.create_publisher(PoseStamped,'/dental/workcell/rack_pose',qos)
+        self.search_pub=self.create_publisher(PoseArray,'/dental/workcell/rack_search_region',qos)
         self.sub=self.create_subscription(PoseWithCovarianceStamped,'/dental/perception/rack_pose',self.observation,10)
         self.coarse_sub=self.create_subscription(PoseWithCovarianceStamped,'/dental/perception/rack_coarse_pose',self.coarse_observation,10)
         self.coarse_srv=self.create_service(Trigger,'/dental/workcell/acquire_rack_coarse',self.coarse_request,callback_group=self.group)
@@ -150,7 +155,7 @@ class RackManager(Node):
     def observation(self,msg):
         with self.mutex:self.observe(msg)
     def observe(self,msg):
-        if self.locked or self.pose_mode!='yolo':return
+        if self.locked or self.pose_mode not in ('colour','yolo'):return
         try:
             age=(self.get_clock().now().nanoseconds-msg.header.stamp.sec*10**9-msg.header.stamp.nanosec)/1e9
             if msg.header.frame_id!='base_link' or age<-.1 or age>1.:raise ValueError('Stale rack observation')
@@ -188,9 +193,10 @@ class RackManager(Node):
     def coarse_request(self,req,res):
         if self.busy:res.message='Tool exchange owns rack acquisition';return res
         if not self.ready:res.message='Tool/rack scene not ready';return res
+        self.search_region()  # Overview must acquire a fresh object, not reuse a prior search.
         if self.pose_mode=='preset':
             try:
-                self.coarse=self.rack[:3,3].copy();self.install_coarse_obstacle();res.success=True;res.message='Preset coarse rack location'
+                self.coarse=self.rack[:3,3].copy();self.install_coarse_obstacle();self.search_region(self.coarse);res.success=True;res.message='Preset coarse rack location'
             except Exception as e:res.message=str(e)
             return res
         with self.mutex:
@@ -201,19 +207,31 @@ class RackManager(Node):
                 if self.coarse is not None and self.coarse_stamp>after:
                     try:self.install_coarse_obstacle()
                     except Exception as e:res.message='Coarse rack collision update failed: '+str(e);return res
-                    res.success=True;res.message='Fresh coarse rack target; fine acquisition still required';return res
+                    self.search_region(self.coarse);res.success=True;res.message='Fresh coarse rack target; fine acquisition still required';return res
             time.sleep(.05)
-        res.message='No fresh coarse rack detection/depth in overview; check rack overlay';return res
+        res.message='No fresh coherent rack detection in overview; check colour overlay and image-time TF';return res
+    def search_region(self,centre=None):
+        msg=PoseArray();msg.header.frame_id='base_link';msg.header.stamp=self.get_clock().now().to_msg()
+        if centre is not None:
+            root=np.eye(4);root[:3,3]=centre;msg.poses=[pose(root)]
+        self.search_pub.publish(msg)
     def survey(self,h,pickup=False):
         self.phase(h,'FINE_LOCALISING_RACK')
         tc=from_transform(self.buf.lookup_transform('tool0','camera_color_optical_frame',Time()).transform)
         tool_from_cad=from_transform(self.buf.lookup_transform('tool0','dental_ee_cad_origin',Time()).transform)
-        # Use the fixed rack/CAD docking axes, never the incoming wrist heading.
+        # Survey does not need docking clocking: retain the camera heading to
+        # avoid a needless wrist spin. Physical insertion still uses rack CAD axes.
         aligned=self.rack@self.seat@np.linalg.inv(tool_from_cad)@tc
-        heading=aligned[:3,0].copy();heading[2]=0;heading/=np.linalg.norm(heading)
+        current=from_transform(self.buf.lookup_transform('base_link','camera_color_optical_frame',Time()).transform)
+        heading=current[:3,0].copy();heading[2]=0
+        if np.linalg.norm(heading)<.05:heading=aligned[:3,0].copy();heading[2]=0
+        heading/=np.linalg.norm(heading)
         down=np.array([0.,0.,-1.]);view=np.eye(4);view[:3,:3]=np.c_[heading,np.cross(down,heading),down]
         centre=self.coarse if pickup and self.coarse is not None else self.rack[:3,3]
-        view[:3,3]=centre+[0,0,.45]
+        height=float(self.get_parameter('rack_survey_height_m').value)
+        if not np.isfinite(height) or not .38<=height<=.60:raise RuntimeError('Rack survey optical height must be 0.38..0.60 m above the table')
+        self.search_region(centre)
+        view[:3,3]=centre+[0,0,height]
         self.move(view@np.linalg.inv(tc));time.sleep(.5);self.acquire()
         with self.mutex:self.locked=True;self.lock_pub.publish(Bool(data=True))
         return tool_from_cad
@@ -273,7 +291,7 @@ class RackManager(Node):
                         c,s=np.cos(yaw),np.sin(yaw);final[:3,:3]=[[c,-s,0],[s,c,0],[0,0,1]]
                         self.move_rack(final);return
             time.sleep(.05)
-        raise RuntimeError('No fresh stable YOLO/RGB-D rack pose; check rack overlay/model')
+        raise RuntimeError('No fresh stable rack pose; check rack colour/geometry overlay')
     def acquire_request(self,req,res):
         if self.busy:res.message='Tool return owns rack localisation';return res
         try:self.acquire();res.success=True;res.message='Rack pose accepted by MoveIt'

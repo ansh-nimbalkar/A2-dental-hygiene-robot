@@ -318,12 +318,29 @@ def main():
             states=[];phases=[]
             state_sub=node.monitor.create_subscription(String,"/dental/tools/attachment_state",lambda m:states.append(m.data),QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
             eventually(lambda:states and states[-1]=='detached',seconds=30)
+            # Acquisition failure must stop at overview, before touching a tool.
+            node.send_markers=False
+            missing=wait(cycle.send_goal_async(RunCycle.Goal(execute=True),feedback_callback=lambda m:phases.append(m.feedback.phase)))
+            assert missing.accepted
+            failed=wait(missing.get_result_async(),120).result
+            assert not failed.success and 'No fresh settled jaw' in failed.message,failed
+            assert 'PICKING_TOOL' not in phases and 'COARSE_LOCALISING_RACK' not in phases,phases
+            assert states[-1]=='detached'
+            node.send_markers=True;phases.clear()
             node.scenario='persistent'
             acquired=wait(cycle.send_goal_async(RunCycle.Goal(execute=True),feedback_callback=lambda m:phases.append(m.feedback.phase)))
             assert acquired.accepted
             result=wait(acquired.get_result_async(),600).result
             assert not result.success and result.treated_count==3 and 'tool deposited' in result.message,result
-            for phase in ['COARSE_LOCALISING_RACK','INSERTING_EMPTY','LOCKING_TOOL','WITHDRAWING_TOOL','RETURNING_TO_OVERVIEW_WITH_TOOL','INSERTING_TOOL','RELEASING_TOOL','WITHDRAWING_EMPTY','RETURNING_TO_OVERVIEW']:assert phase in phases,phases
+            required=['MOVING_TO_OVERVIEW','LOCALISING_JAW','COARSE_LOCALISING_RACK','PICKING_TOOL',
+                      'FINE_LOCALISING_RACK','INSERTING_EMPTY','LOCKING_TOOL','WITHDRAWING_TOOL',
+                      'MOVING_TO_INSPECTION','INSPECTING','RETURNING_TOOL','FINE_LOCALISING_RACK',
+                      'INSERTING_TOOL','RELEASING_TOOL','WITHDRAWING_EMPTY','RETURNING_TO_OVERVIEW']
+            cursor=0
+            for phase in required:
+                assert phase in phases[cursor:],(phase,phases)
+                cursor=phases.index(phase,cursor)+1
+            assert 'RETURNING_TO_OVERVIEW_WITH_TOOL' not in phases,phases
             eventually(lambda:states[-1]=='detached')
             client=node.monitor.create_client(GetPlanningScene,'/get_planning_scene');req=GetPlanningScene.Request();req.components.components=0x3ff
             scene=wait(client.call_async(req)).scene
@@ -332,10 +349,11 @@ def main():
             assert {'dental_tool_body','dental_tool_bristles'}<=stored.keys()
             body=stored['dental_tool_body'];rack=stored['tool_rack']
             rack_cfg=yaml.safe_load((DESCRIPTION/'config/rack.yaml').read_text())
-            parked_height=.187+rack_cfg['release_clearance_m']
+            extension=rack_cfg.get('upper_extension_m',0.)
+            parked_height=.187+extension+rack_cfg['release_clearance_m']
             assert abs(body.pose.position.z-rack.pose.position.z-parked_height)<1e-6
             tip=node.buffer.lookup_transform('tool_rack','dental_tool_tip',Time()).transform.translation
-            assert np.linalg.norm([tip.x,tip.y,tip.z-(.006+rack_cfg['release_clearance_m'])])<1e-5,'Detached tip must stay in the rack'
+            assert np.linalg.norm([tip.x,tip.y,tip.z-(.006+extension+rack_cfg['release_clearance_m'])])<1e-5,'Detached tip must stay in the rack'
             assert 'attached' in states,'Pickup must attach the tool before treatment'
             node.scenario='clean';phases.clear()
             second=wait(cycle.send_goal_async(RunCycle.Goal(execute=True),feedback_callback=lambda m:phases.append(m.feedback.phase)))
@@ -344,7 +362,7 @@ def main():
             assert repeated.success and repeated.treated_count==0,repeated
             assert 'LOCKING_TOOL' in phases and 'RELEASING_TOOL' in phases
             eventually(lambda:states[-1]=='detached')
-            print('PASS: empty startup -> coarse/fine rack -> pickup -> three unresolved cleaning visits -> return -> empty overview; second pickup/clean/return cycle succeeded',flush=True)
+            print('PASS: missing jaw prevents pickup; overview acquires jaw + rack -> fine rack -> pickup -> direct inspection/three cleaning visits -> return -> empty overview; second pickup/clean/return cycle succeeded',flush=True)
             return
         if not args.execution_disabled:
             # No separate world-fixed camera: the arm must first acquire the jaw.
@@ -408,13 +426,13 @@ def main():
         colours={entry.id:entry.color for entry in scene.object_colors}
         assert colours['jaw_model'].a>.99 and colours['jaw_model'].r>.9
         assert 0.<colours['rear_safety_plane'].a<.3 and 0.<colours['tabletop'].a<.5
-        assert len(objects) == 5, [o.id for o in objects]
+        assert {o.id for o in objects} == {'tabletop','jaw_model','tool_rack','rear_safety_plane','right_safety_plane','ceiling'}, [o.id for o in objects]
         jaw = next(o for o in objects if o.id == "jaw_model")
         if not args.execution_disabled:
             assert np.linalg.norm([jaw.pose.position.x-p.x,jaw.pose.position.y-p.y,jaw.pose.position.z-p.z]) < 1e-6
         assert len(jaw.meshes[0].triangles) == 53152
         assert abs(jaw.mesh_poses[0].position.x) < 1e-9, "Jaw geometry root must carry absolute pose"
-        print("PASS: wrist RGB-D -> grounded jaw scene MOVE -> tooth TF, five scene objects, v12 geometry", flush=True)
+        print("PASS: wrist RGB-D -> grounded jaw scene MOVE -> tooth TF, six scene objects, v12 geometry", flush=True)
         if not args.execution_disabled:
             eventually(lambda:node.depth_preview is not None and node.depth_preview.width>0)
             cloud=node.depth_preview

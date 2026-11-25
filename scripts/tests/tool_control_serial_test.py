@@ -40,10 +40,13 @@ def main():
         except RuntimeError:pass
         else:raise AssertionError('Serial permissions must be checked')
     from launch import LaunchContext
-    context=LaunchContext();context.launch_configurations.update(tool_serial_port=port,rack_model='/missing/dental-rack.onnx')
+    context=LaunchContext();context.launch_configurations.update(tool_serial_port=port,rack_localization='yolo',rack_model='/missing/dental-rack.onnx')
     try:workflow.tool_nodes(context,True,False,'unused','unused',{})
     except RuntimeError as error:assert 'rack_model' in str(error)
     else:raise AssertionError('Missing ONNX must fail before starting hardware')
+    context.launch_configurations.update(rack_localization='colour',pickup_before_cleaning='true')
+    nodes=workflow.tool_nodes(context,True,False,'unused','unused',{'objects':{'tabletop':{'position_m':[0,0,-.03],'dimensions_m':[1.6,1.4,.06]}}})
+    assert len(nodes)==3,'Colour launch must not require an ONNX model'
     rclpy.init();node=rclpy.create_node('dental_serial_regression');states=[]
     end=time.monotonic()+2
     while time.monotonic()<end:rclpy.spin_once(node,timeout_sec=.1)

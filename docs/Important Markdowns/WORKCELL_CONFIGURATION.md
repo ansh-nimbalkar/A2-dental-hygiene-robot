@@ -59,7 +59,7 @@ export ROS_DOMAIN_ID=87 ROS_LOCALHOST_ONLY=1
 
 RViz includes selected dental TF axes and both perception Image panels. Its fixed frame is `base_link`,
 planning-scene topic `/monitored_planning_scene`, and Scene Geometry enabled.
-Wait for `Workcell synchronised: 5 enabled, 1 disabled, frame=base_link`.
+Wait for `Workcell synchronised: 6 enabled, 0 disabled, frame=base_link`.
 A frame-navigation check places **tool0** 500 mm above a crown, pointing +Z
 towards it; this is not a contact/cleaning pose:
 
@@ -140,7 +140,7 @@ provisional convention selected from *MoveIt! Tips and Tricks*.
 | tabletop | 1.60, 1.40, 0.06 | 0.60, 0.30, -0.03 |
 | rear_safety_plane | 1.64, 0.04, 1.60 | 0.58, -0.42, 0.74 |
 | right_safety_plane | 0.04, 1.44, 1.60 | -0.22, 0.28, 0.74 |
-| ceiling (disabled) | 1.64, 1.44, 0.04 | 0.58, 0.28, 1.56 |
+| ceiling | 3.00, 3.00, 0.04 | 0.60, 0.30, 0.92 |
 
 The tabletop spans X=[-0.20,1.40], Y=[-0.40,1.00], Z=[-0.06,0.00]. Its provisional
 coverage was expanded to contain the live overview camera footprint captured on
@@ -148,7 +148,8 @@ coverage was expanded to contain the live overview camera footprint captured on
 extents, not a new measurement of the physical table. The negative table edges
 and wall collision faces remain at X=-0.20 and Y=-0.40; walls extend parallel to
 those faces to cover the larger worktop. Jaw bounds use this same table geometry.
-Wall inner faces meet its negative edges and extend to Z=1.54 m. Objects have stable
+Wall inner faces meet its negative edges and extend to Z=1.54 m. The translucent
+virtual ceiling has its lower face 0.90 m above the tabletop. Objects have stable
 IDs, independent enable flags and configurable poses/dimensions. Keep disabled
 IDs in `object_ids` so the loader can remove stale objects. Unmanaged objects
 are preserved. Get/ApplyPlanningScene replies have bounded waits and retries.
@@ -247,18 +248,37 @@ an assembled collision model; no preview launch/RViz files are maintained.
 
 Both modes use RRTConnect and a collision-free IK joint goal seeded from the
 same current-state snapshot used for planning. The IK search samples
-nearby and alternative elbow/wrist seeds, without an extra
-angular search box. Each revolute goal uses its nearest equivalent winding
+nearby and alternative elbow/wrist seeds. Each revolute goal uses its nearest equivalent winding
 within the physical model bounds. IK candidates are scored by raw joint travel
-with twice the weight on wrist travel. Three OMPL plans for the selected endpoint
-are compared using complete raw trajectory travel, and RViz shows the selected
-plan. This does not guarantee a globally shortest path or straight TCP motion.
-Returned trajectories and their guards are never wrapped.
+with twice the weight on wrist travel. Up to three nearby endpoints are retained.
+A straight joint interpolation is checked every 0.002 rad against the full live
+scene, including the attached tool; IPTP preserves its checked positions during
+retiming. If direct paths are blocked, bounded OMPL alternatives are compared,
+including a cheaper detour to a nearer endpoint. RViz shows the selected plan.
+This does not guarantee a globally shortest path or straight TCP motion.
+Returned trajectories and their guards are never wrapped. The default
+`max_joint_excursion_rad:=3.141592653589793` bounds each joint to +/-180 degrees
+from the request's starting position, during OMPL planning and at final checking
+in both fake and real modes. Equivalent IK answers are normalised before this
+test. OMPL joint intervals are further restricted to the start/goal range plus
+`joint_path_margin_rad=0.261799...` (15 degrees). Complete transits are rejected
+if any joint travels more than 180 degrees in total, or exceeds its raw endpoint
+distance by `max_joint_detour_rad=0.523599...` (30 degrees). These checks apply to
+ordinary, Cartesian and rack moves. Intentional repeated brushing is separate.
+
+Rack surveys preserve the current camera heading; insertion still uses the fixed
+rack CAD axes for both pickup and return. Inspection uses the overview camera
+heading, avoiding a separate yaw change to match the jaw. Overview still keeps
+the camera mount outward. The 0.90 m ceiling leaves room for wrist bodies above
+the 0.69 m camera position; 0.85 m intersects overview wrist geometry. A real
+start in ceiling collision requires manual recovery to a valid posture, not
+disabling the collision guard. Fake startup faces the camera towards the table;
+real hardware always uses its actual joints.
 
 Execution preflight checks permission, active hardware plugin, active expected
 controller and all five required scene object IDs in both modes, using bounded
-service waits. Fake planning uses 10% velocity/acceleration scaling; real mode
-uses 5%. The optional `max_real_joint_excursion_rad` commissioning cap defaults
+service waits. Fake transits default to 30% velocity/20% acceleration scaling;
+real transits use 15%/10%. The optional `max_real_joint_excursion_rad` commissioning cap defaults
 to 0 (disabled); a positive value in (0,pi] enables it. Physical joint bounds,
 collision checks and rejection of raw full-turn trajectories remain active.
 Already-reached single-point plans are accepted only when they match the robot

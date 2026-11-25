@@ -1,0 +1,22 @@
+# All coordinates are SI units. CAD origin is unchanged from the locked EE_v7.
+mount:
+  parent: tool0
+  # 5 mm camera plate + 35 mm measured receiver-to-male datum +
+  # 9.8 mm CAD male top above the CAD origin, with CAD +Z towards the flange.
+  xyz_m: [0.0, 0.0, 0.0498]
+  rpy_rad: [3.141592653589793, 0.0, 0.0]
+brush:
+  # Current tool ends at CAD Z=-161 mm; assumed bristles extend another 20 mm.
+  tip_xyz_m: [-0.00985, 0.0, -0.181]
+  tip_rpy_rad: [3.141592653589793, 0.0, 0.0]
+  extension_m: 0.020
+  envelope_radius_m: 0.008
+  calibrated: true
+wrist_camera:
+  # Reused with the user's confirmation of the identical mount/calibration.
+  # https://github.com/phantom16361/ur5e-camera-calib/blob/main/reference/REFERENCE.md
+  frame: camera_link
+  xyz_m: [-0.01615, -0.09938, 0.02493]
+  # Filled from the normalised reference quaternion below.
+  rpy_rad: [-2.2059041769052925, -1.563638089363686, -2.505344795622806]
+  quaternion_xyzw: [-0.499904, 0.502214, -0.500659, -0.497209]

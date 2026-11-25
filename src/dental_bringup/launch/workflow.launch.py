@@ -73,6 +73,10 @@ def _setup(context):
         raise RuntimeError(f"{mode} mode requires profile={expected_profile}, calibrated={not fake}")
     if config.get("reference_frame") != "base_link":
         raise RuntimeError("The integrated UR5e workcell must use reference_frame=base_link")
+    rack_geometry=yaml.safe_load(Path(LaunchConfiguration("rack_config").perform(context)).expanduser().read_text())
+    rack_extension=float(rack_geometry.get("upper_extension_m",0.))
+    if not math.isfinite(rack_extension) or not 0<=rack_extension<=.020:
+        raise RuntimeError("Rack upper extension must be 0..20 mm")
     required = {"tabletop", "jaw_model", "tool_rack", "rear_safety_plane", "right_safety_plane"}
     if not fake and not all(
         name in config.get("object_ids", []) and config.get("objects", {}).get(name, {}).get("enabled") is True
@@ -86,6 +90,8 @@ def _setup(context):
         "mount_xyz": xyz, "mount_rpy": rpy, "tool_geometry_file": geometry_file,
         "detachable_tool": str(tool_return).lower(),
     }
+    if fake:
+        mappings["initial_positions_file"] = str(description / "config/fake_initial_positions.yaml")
     if not fake:
         calibration_path = Path(LaunchConfiguration("kinematics_params_file").perform(context)).expanduser().resolve(strict=True)
         with calibration_path.open() as stream:
@@ -122,6 +128,7 @@ def _setup(context):
         package="dental_workcell", executable="workcell_node", output="screen",
         parameters=[workcell_path, {"robot_mode": mode, "allow_provisional_workcell": provisional,
                                    "enable_localization": enable_perception,
+                                   "objects.tool_rack.mesh_z_extension_m": rack_extension,
                                    "external_rack_updates": tool_return}],
     )
 
@@ -159,6 +166,7 @@ def _setup(context):
                 "allow_real_contact_execution": LaunchConfiguration("allow_real_contact_execution"),
                 "allow_execution": allow_execution, "launch_rviz": LaunchConfiguration("launch_rviz"),
                 "max_real_joint_excursion_rad": LaunchConfiguration("max_real_joint_excursion_rad"),
+                "max_joint_excursion_rad": LaunchConfiguration("max_joint_excursion_rad"),
                 "enable_tool_return": str(tool_return).lower(),
                 "rack_config": LaunchConfiguration("rack_config"),
             }.items(),
@@ -202,11 +210,12 @@ def tool_nodes(context, enabled, fake, workcell_path, geometry_file, config):
     if not enabled:
         return []
     serial_port = tool_serial_port(LaunchConfiguration("tool_serial_port").perform(context), fake)
-    if not fake:
+    method=LaunchConfiguration("rack_localization").perform(context)
+    if not fake and method=="yolo":
         model = Path(LaunchConfiguration("rack_model").perform(context)).expanduser()
         if not model.is_file() or not os.access(model, os.R_OK):
             raise RuntimeError("Real rack localisation requires a readable rack_model:=/absolute/path/best.onnx")
-    pose_mode = "preset" if fake else "yolo"
+    pose_mode = "preset" if fake else method
     shared = {"robot_mode": "fake" if fake else "real", "rack_pose_mode": pose_mode,
               "rack_config": LaunchConfiguration("rack_config"),
               "use_rack_gripper": ParameterValue(LaunchConfiguration("use_rack_gripper"), value_type=bool),
@@ -223,7 +232,8 @@ def tool_nodes(context, enabled, fake, workcell_path, geometry_file, config):
                           "open_serial_on_goal": True}]),
         Node(package="dental_tool_control", executable="rack_manager.py", output="screen",
              parameters=[shared, {"allow_execution": ParameterValue(
-                 LaunchConfiguration("allow_fake_execution" if fake else "allow_real_execution"), value_type=bool)}]),
+                 LaunchConfiguration("allow_fake_execution" if fake else "allow_real_execution"), value_type=bool),
+                 "rack_survey_height_m": ParameterValue(LaunchConfiguration("rack_survey_height_m"),value_type=float)}]),
         Node(package="dental_perception", executable="rack_perception.py", output="screen",
              parameters=[{"rack_pose_mode": pose_mode, "rack_config": LaunchConfiguration("rack_config"),
                           "use_rack_gripper": ParameterValue(LaunchConfiguration("use_rack_gripper"), value_type=bool),
@@ -246,7 +256,9 @@ def generate_launch_description():
         DeclareLaunchArgument("pickup_before_cleaning", default_value="true", choices=["true", "false"],
                               description="Start empty with parked tool; false retains the earlier return-only cycle"),
         DeclareLaunchArgument("rack_config", default_value=str(Path(get_package_share_directory("dental_description")) / "config/rack.yaml")),
-        DeclareLaunchArgument("rack_model", default_value="", description="Trained YOLOv8 pose ONNX; required for live rack localisation"),
+        DeclareLaunchArgument("rack_localization", default_value="colour", choices=["colour","yolo"], description="Live rack localisation: coloured tape pads (default), or legacy trained YOLO"),
+        DeclareLaunchArgument("rack_model", default_value="", description="Trained YOLOv8 pose ONNX; required only for rack_localization=yolo"),
+        DeclareLaunchArgument("rack_survey_height_m", default_value="0.40", description="Wrist optical height above table for fresh rack geometry acquisition (0.38..0.60 m)"),
         DeclareLaunchArgument("use_rack_gripper", default_value="true", choices=["true", "false"],
                               description="Enable the new channel-1 rack servo during tool return"),
         DeclareLaunchArgument("tool_serial_port", default_value="auto",
@@ -266,6 +278,8 @@ def generate_launch_description():
         DeclareLaunchArgument("allow_real_execution", default_value="false", choices=["true", "false"]),
         DeclareLaunchArgument("max_real_joint_excursion_rad", default_value="0.0",
                               description="Optional per-joint commissioning cap in radians; 0 disables it"),
+        DeclareLaunchArgument("max_joint_excursion_rad", default_value="3.141592653589793",
+                              description="Per-request raw joint window in fake and real modes; default 180 degrees; cumulative travel and detour guards also apply"),
         DeclareLaunchArgument("allow_provisional_workcell", default_value="false", choices=["true", "false"],
                               description="Commissioning opt-in: use uncalibrated simulation geometry on the real arm"),
         DeclareLaunchArgument("launch_rviz", default_value="true", choices=["true", "false"]),

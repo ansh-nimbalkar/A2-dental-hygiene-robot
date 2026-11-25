@@ -39,6 +39,12 @@ The system is intended to support repeatable testing of dental cleaning tools an
 
 Optional R11 coarse/fine localisation, tool pickup/return, training and lab commands:
 [Tool pickup/return procedure and complete lab startup protocol](docs/tool_return.md#complete-lab-protocol).
+Real rack localisation now defaults to three green tape pads and one orange pad
+on the outer lid fasteners. The colour geometry locates the entrance; depth provides
+an additional height check. No YOLO
+model is required. See the [pad placement guide](docs/tool_return.md#colour-tape-localisation-default-on-real-hardware)
+before enabling this mode. The previous detector remains available with
+`rack_localization:=yolo`; simulation keeps the tested preset rack.
 
 - `src/` — ROS 2 packages for perception, planning, control, interfaces and launch files.
 - `firmware/end_effector/` — Microcontroller software for the custom end effector.
@@ -158,15 +164,29 @@ client terminals; `ros_domain_id` can select another unused domain.
 For the physical UR5e, use `real_workflow.launch.py` with the robot IP, matching
 robot calibration, measured mounting transform and a calibrated real workcell.
 `launch_cameras:=true` starts the wrist RealSense with registered depth and factory
-CameraInfo, requesting synchronised 1280x720 RGB/depth at 15 fps (configurable
+CameraInfo, requesting synchronised 1280x720 RGB and native 848x480 D435 depth
+at 15 fps. Depth remains aligned to the full RGB resolution (configurable
 through `color_profile`, `depth_profile` and `enable_camera_sync`).
+The default `depth_preset:=high_accuracy` selects the D435's built-in preset 3,
+with the restored native depth resolution. `depth_preset:=keep` preserves existing
+advanced settings when comparing other configurations.
+High Accuracy can leave more missing depth and does not calibrate camera/robot frames.
 The wrist camera supplies both jaw localisation and blemish inspection;
 no overhead calibration is used.
 `allow_real_execution` defaults to false. The optional extra joint-excursion cap
 defaults to disabled (`max_real_joint_excursion_rad:=0.0`). IK uses nearest
-in-bounds joint windings, and candidate plans are ranked by raw travel with extra
-weight on wrist movement. Physical limits, collisions and full-turn rejection
-remain enforced. A positive commissioning cap can still be selected. See the
+in-bounds joint windings. Up to three nearby IK branches are compared, with extra
+weight on wrist travel. Collision-checked straight joint paths are preferred;
+bounded OMPL detours are compared when a nearer branch is obstructed. The raw
+joint window remains +/-180 degrees (`max_joint_excursion_rad`), while complete
+transits now permit at most 180 degrees cumulative travel and 30 degrees extra
+travel per joint beyond the endpoint distance. OMPL stays within a 15-degree
+margin of the start-to-goal joint interval. Intentional brushing repetitions have
+their own checks. Physical bounds and collision checks remain enforced. The enabled
+3 x 3 m virtual ceiling has its lower face 0.90 m above the table in the default
+and current lab profiles. Fake hardware starts bent with the camera facing the table using
+`fake_initial_positions.yaml`; real hardware reads the measured joint state.
+A positive commissioning cap can still be selected. See the
 [workcell guide](docs/Important%20Markdowns/WORKCELL_CONFIGURATION.md) for the
 command, required inputs and verification limits. Real hardware is not started
 by the fake workflow. All maintained launch files are in `dental_bringup/launch`.
@@ -184,7 +204,8 @@ physical brushing efficacy has not been verified. See the
 [perception setup and verification guide](docs/Important%20Markdowns/PERCEPTION_HANDOFF.md).
 That guide includes the ordered lab runbook: factory calibration extraction,
 the wrist camera, separate perception checks and integrated execution. Overview
-localises the jaw, then the cycle uses that saved pose without continuous marker
+acquires the jaw and coarse rack before tool pickup. The arm then proceeds directly
+to inspection/cleaning, using the saved jaw pose without continuous marker
 tracking. Live localisation resumes between cycles; inspections still require fresh RGB-D.
 See [simulation workcell and end-effector configuration](docs/Important%20Markdowns/WORKCELL_CONFIGURATION.md)
 for the tabletop datum, jaw v12 tooth frames, safety boundaries, the combined-UR5e

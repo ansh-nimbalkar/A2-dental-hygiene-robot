@@ -451,9 +451,10 @@ void BrushingMotion::run(
         node_.get_parameter("max_real_joint_excursion_rad").as_double();
     if (!std::isfinite(cap) || cap < 0 || cap > 3.141592653589793)
       throw std::runtime_error("Invalid commissioning joint cap");
-    if (!trajectory_within_joint_limit(plan, full_turn - 1e-6, reason) ||
-        (node_.get_parameter("robot_mode").as_string() == "real" && cap > 0 &&
-         !trajectory_within_joint_limit(plan, cap, reason)))
+    const double window=joint_window_limit(
+        node_.get_parameter("max_joint_excursion_rad").as_double(),
+        node_.get_parameter("robot_mode").as_string()=="real"?cap:0.);
+    if (!trajectory_within_joint_limit(plan, window, reason))
       throw std::runtime_error("Brush trajectory rejected: " + reason);
     RCLCPP_INFO(
         node_.get_logger(),

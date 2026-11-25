@@ -1,5 +1,6 @@
-"""Optional YOLOv8-pose/registered-depth rack localisation. No robot commands."""
+"""Colour-pad or optional YOLO/registered-depth rack localisation. No motion."""
 import time
+import textwrap
 from collections import deque
 from pathlib import Path
 import cv2
@@ -7,39 +8,101 @@ import numpy as np
 import yaml
 import rclpy
 from rclpy.node import Node
+from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.executors import MultiThreadedExecutor
 from rclpy.time import Time
 from rclpy.qos import qos_profile_sensor_data,QoSProfile,DurabilityPolicy
 from cv_bridge import CvBridge
 from sensor_msgs.msg import Image,CameraInfo
-from geometry_msgs.msg import PoseWithCovarianceStamped
+from geometry_msgs.msg import PoseWithCovarianceStamped,PoseArray
 from std_msgs.msg import String
 from tf2_ros import Buffer,TransformListener
 from ament_index_python.packages import get_package_share_directory
-from .rack_geometry import coarse_rack_pose,fine_rack_pose,decode_pose_output,from_transform,quaternion
+from .rack_geometry import fine_rack_pose,decode_pose_candidates,select_rack_candidate,table_depth_bias,rack_search_box,from_transform,quaternion,unrotate_candidates,RackAmbiguous
+from .rack_colour import colour_masks,colour_rack_pose,verify_colour_depth
+
+
+def overlay_message(image,header):
+    """Pack standard BGR bytes without cv_bridge's OpenCV enum lookup.
+
+    Humble cv_bridge's lookup is incompatible with the installed OpenCV 5 wheel.
+    ROS Image layout itself is unchanged; preserve acquisition time and frame.
+    """
+    if image.dtype!=np.uint8 or image.ndim!=3 or image.shape[2]!=3:
+        raise ValueError('Rack overlay requires a uint8 BGR image')
+    msg=Image();msg.header=header;msg.height,msg.width=image.shape[:2]
+    msg.encoding='bgr8';msg.is_bigendian=0;msg.step=msg.width*3;msg.data=image.tobytes()
+    return msg
+
+
+def ready_rgbd(colours,depths,info,buffer,now_ns,after_ns,max_age_s=.65,require_depth=True):
+    """Newest fresh exposure whose exact robot TF has already arrived.
+
+    Do not block the executor on the newest image or substitute the latest TF.
+    A slightly earlier exposure remains valid during TF delivery. Colour mode
+    uses RGB/CameraInfo/TF; synchronised depth is optional verification data.
+    """
+    stamp=lambda m:m.header.stamp.sec*10**9+m.header.stamp.nanosec
+    colours=list(colours);depths=list(depths)
+    if not colours or (require_depth and not depths) or info is None:
+        raise ValueError('Waiting for registered rack RGB-D/CameraInfo')
+    error='No fresh synchronised rack RGB-D'
+    for colour in reversed(colours):
+        exposure=stamp(colour)
+        if exposure<=after_ns or not -.1e9<=now_ns-exposure<=max_age_s*1e9:continue
+        depth=min(depths,key=lambda m:abs(stamp(m)-exposure)) if depths else None
+        if depth is not None and colour.header.frame_id!=depth.header.frame_id:
+            error='Rack depth must be colour registered';depth=None
+        if depth is not None and abs(stamp(depth)-exposure)>.05e9:depth=None
+        if require_depth and depth is None:continue
+        if info.header.frame_id!=colour.header.frame_id:
+            error='Rack depth must be colour registered';continue
+        try:
+            tf=buffer.lookup_transform('base_link',colour.header.frame_id,Time.from_msg(colour.header.stamp))
+        except Exception as failure:
+            error='Waiting for fresh exposure-time robot TF: '+str(failure);continue
+        return colour,depth,tf
+    raise ValueError(error)
+
 
 class RackPerception(Node):
     def __init__(self):
         super().__init__('rack_perception');cv2.setNumThreads(1)
+        self.sensor_group=ReentrantCallbackGroup()
         self.mode=self.declare_parameter('rack_pose_mode','preset').value
         self.model=self.declare_parameter('rack_model','').value
         self.table_z=self.declare_parameter('table_height_m',0.).value
         self.side=self.declare_parameter('input_size',640).value
         cfg=self.declare_parameter('rack_config',str(Path(get_package_share_directory('dental_description'))/'config/rack.yaml')).value
         config=yaml.safe_load(Path(cfg).read_text());self.cad=np.array(config['keypoints_m'])
+        self.colour_settings=config.get('colour_features',{})
+        self.extension=float(config.get('upper_extension_m',0.))
+        if not np.isfinite(self.extension) or not 0<=self.extension<=.020:raise ValueError('Rack upper extension must be 0..20 mm')
+        self.cad[:,2]+=self.extension
         self.clearance=float(config.get('release_clearance_m',.003)) if self.declare_parameter('use_rack_gripper',True).value else 0.
+        self.get_logger().info(f'Rack upper-body extension {self.extension*1000:.1f} mm; lid/fasteners {(self.extension+.0688)*1000:.1f} mm, entrance {(self.extension+.100)*1000:.1f} mm above rack base; base stays on table')
         self.attachment='unknown'
-        self.attachment_sub=self.create_subscription(String,'/dental/tools/attachment_state',lambda m:setattr(self,'attachment',m.data),QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
-        self.bridge=CvBridge();self.rgb=deque(maxlen=6);self.depth=deque(maxlen=6);self.info=None;self.last=0
+        self.search_centre=None
+        self.detector_rotation=0
+        self.search_sub=self.create_subscription(PoseArray,'/dental/workcell/rack_search_region',self.search_region,QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL),callback_group=self.sensor_group)
+        self.attachment_sub=self.create_subscription(String,'/dental/tools/attachment_state',lambda m:setattr(self,'attachment',m.data),QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL),callback_group=self.sensor_group)
+        self.bridge=CvBridge();self.rgb=deque(maxlen=16);self.depth=deque(maxlen=16);self.info=None;self.last=0
         self.buf=Buffer();self.listener=TransformListener(self.buf,self)
         self.pub=self.create_publisher(PoseWithCovarianceStamped,'/dental/perception/rack_pose',10)
         self.coarse_pub=self.create_publisher(PoseWithCovarianceStamped,'/dental/perception/rack_coarse_pose',10)
         self.overlay=self.create_publisher(Image,'/dental/perception/rack_overlay',1)
-        self.subs=[self.create_subscription(Image,'/camera/camera/color/image_raw',self.rgb.append,qos_profile_sensor_data),self.create_subscription(Image,'/camera/camera/aligned_depth_to_color/image_raw',self.depth.append,qos_profile_sensor_data),self.create_subscription(CameraInfo,'/camera/camera/color/camera_info',lambda m:setattr(self,'info',m),qos_profile_sensor_data)]
+        self.subs=[self.create_subscription(Image,'/camera/camera/color/image_raw',self.rgb.append,qos_profile_sensor_data,callback_group=self.sensor_group),self.create_subscription(Image,'/camera/camera/aligned_depth_to_color/image_raw',self.depth.append,qos_profile_sensor_data,callback_group=self.sensor_group),self.create_subscription(CameraInfo,'/camera/camera/color/camera_info',lambda m:setattr(self,'info',m),qos_profile_sensor_data,callback_group=self.sensor_group)]
         self.net=None;self.warned=0
         if self.mode=='yolo' and self.model:
             self.net=cv2.dnn.readNetFromONNX(self.model)
-        elif self.mode not in ('preset','yolo'):raise ValueError('rack_pose_mode must be preset or yolo')
+        elif self.mode not in ('preset','yolo','colour'):raise ValueError('rack_pose_mode must be preset, colour or yolo')
+        self.get_logger().info('Rack localisation method: '+self.mode)
         self.timer=self.create_timer(.5,self.detect)
+    def search_region(self,msg):
+        self.search_centre=None
+        if msg.header.frame_id!='base_link' or len(msg.poses)!=1:return
+        p=msg.poses[0].position;centre=np.array([p.x,p.y,p.z])
+        if np.isfinite(centre).all() and abs(centre[2]-self.table_z)<.002:self.search_centre=centre
     def publish_pose(self,publisher,pose,colour,sigma):
         if (self.get_clock().now().nanoseconds-self.last)>1.e9:raise ValueError('Rack frame is stale')
         msg=PoseWithCovarianceStamped();msg.header.stamp=colour.header.stamp;msg.header.frame_id='base_link'
@@ -50,64 +113,122 @@ class RackPerception(Node):
         publisher.publish(msg)
     @staticmethod
     def stamp(m):return m.header.stamp.sec*10**9+m.header.stamp.nanosec
+    def draw_geometry(self,image,pose,pixels,scores,k,d,base,parked,colour=(40,230,40)):
+        for i,(p,s) in enumerate(zip(pixels,scores)):
+            if s>=.5:cv2.circle(image,tuple(np.rint(p).astype(int)),4,(0,200,255),2);cv2.putText(image,str(i),tuple(np.rint(p+[5,-5]).astype(int)),0,.5,(0,200,255),1)
+        cam=np.linalg.inv(base)@pose
+        projected=cv2.projectPoints(self.cad[:4],cv2.Rodrigues(cam[:3,:3])[0],cam[:3,3],k,d)[0].reshape(-1,2)
+        for point in np.rint(projected).astype(int):cv2.drawMarker(image,tuple(point),colour,cv2.MARKER_CROSS,12,2)
+        angles=np.linspace(0,2*np.pi,100)
+        height=self.extension+(.108+self.clearance if parked else .100)
+        for radius in ((.021,.0415) if parked else (.0275,.041)):
+            ring=np.c_[radius*np.cos(angles),radius*np.sin(angles),np.full(100,height)]
+            drawn=cv2.projectPoints(ring,cv2.Rodrigues(cam[:3,:3])[0],cam[:3,3],k,d)[0]
+            cv2.polylines(image,[np.rint(drawn).astype(np.int32)],True,colour,2)
+        lid=np.array([[-.031,-.056,.0688],[.074,-.056,.0688],[.074,.056,.0688],[-.031,.056,.0688]])
+        lid[:,2]+=self.extension
+        drawn=cv2.projectPoints(lid,cv2.Rodrigues(cam[:3,:3])[0],cam[:3,3],k,d)[0]
+        cv2.polylines(image,[np.rint(drawn).astype(np.int32)],True,colour,2)
+        axis=cv2.projectPoints(np.array([[0.,0.,.100+self.extension],[.060,0.,.100+self.extension]]),cv2.Rodrigues(cam[:3,:3])[0],cam[:3,3],k,d)[0].reshape(-1,2)
+        start,end=np.rint(axis).astype(int);cv2.arrowedLine(image,tuple(start),tuple(end),colour,2)
+        cv2.putText(image,'motor +X',tuple(end),0,.5,colour,1,cv2.LINE_AA)
     def detect(self):
         if self.mode=='preset' or not self.rgb:return
         colour=self.rgb[-1]
         if self.stamp(colour)==self.last:return
-        self.last=self.stamp(colour);image=self.bridge.imgmsg_to_cv2(colour,'bgr8').copy();coarse_valid=False
+        image=None;coarse_valid=False;expected_overview=False
         try:
-            if self.net is None:raise ValueError('Set rack_model to the trained five-keypoint YOLOv8 ONNX file')
-            if self.info is None or not self.depth:raise ValueError('Waiting for registered rack RGB-D/CameraInfo')
-            depth=min(self.depth,key=lambda m:abs(self.stamp(m)-self.last))
-            if abs(self.stamp(depth)-self.last)>.05e9 or (self.get_clock().now().nanoseconds-self.last)>.65e9:raise ValueError('No fresh synchronised rack RGB-D')
-            if colour.header.frame_id!=depth.header.frame_id or self.info.header.frame_id!=colour.header.frame_id:raise ValueError('Rack depth must be colour registered')
-            h,w=image.shape[:2];scale=min(self.side/w,self.side/h);resized=cv2.resize(image,(round(w*scale),round(h*scale)));canvas=np.full((self.side,self.side,3),114,np.uint8);x=(self.side-resized.shape[1])//2;y=(self.side-resized.shape[0])//2;canvas[y:y+resized.shape[0],x:x+resized.shape[1]]=resized
-            self.net.setInput(cv2.dnn.blobFromImage(canvas,1/255.,swapRB=True));out=self.net.forward()
-            pixels,scores,confidence,box=decode_pose_output(out,self.side,image.shape,with_box=True)
+            if self.mode=='yolo' and self.net is None:raise ValueError('Set rack_model to the trained five-keypoint YOLOv8 ONNX file')
+            colour,depth,tf=ready_rgbd(self.rgb,self.depth,self.info,self.buf,self.get_clock().now().nanoseconds,self.last,require_depth=self.mode!='colour')
+            self.last=self.stamp(colour)
+            image=self.bridge.imgmsg_to_cv2(colour,'bgr8').copy()
+            raw_image=image.copy()
+            h,w=image.shape[:2]
             k=np.array(self.info.k).reshape(3,3);d=np.array(self.info.d)
-            base=from_transform(self.buf.lookup_transform('base_link',colour.header.frame_id,Time.from_msg(colour.header.stamp)).transform)
-            metric=self.bridge.imgmsg_to_cv2(depth).astype(np.float32)
-            if metric.shape!=image.shape[:2] or self.info.width!=w or self.info.height!=h:
-                raise ValueError('Rack RGB, aligned depth and CameraInfo resolutions must match')
-            if depth.encoding=='16UC1':metric*=.001
-            elif depth.encoding!='32FC1':raise ValueError('Unsupported rack depth encoding')
-            coarse=coarse_rack_pose(metric,box,k,d,base,self.table_z)
-            self.publish_pose(self.coarse_pub,coarse,colour,.02)
-            coarse_valid=True
+            base=from_transform(tf.transform)
+            if self.info.width!=w or self.info.height!=h:raise ValueError('Rack RGB and CameraInfo resolutions must match')
+            metric=None
+            if depth is not None and depth.encoding in ('16UC1','32FC1'):
+                metric=self.bridge.imgmsg_to_cv2(depth).astype(np.float32)
+                if depth.encoding=='16UC1':metric*=.001
+                if metric.shape!=image.shape[:2]:metric=None
+            if self.mode!='colour' and metric is None:raise ValueError('Rack requires registered metric depth matching RGB dimensions')
+            seed=self.search_centre
+            landmark_pose=None;pad_error=0.
+            if self.mode=='colour':
+                masks=colour_masks(raw_image,self.colour_settings)
+                for name,mask in masks.items():
+                    tint=np.array([40,230,40] if name=='green' else [25,140,245])
+                    image[mask>0]=(.6*image[mask>0]+.4*tint).astype(np.uint8)
+                landmark_pose,pixels,pad_error=colour_rack_pose(raw_image,self.cad,k,d,base,self.table_z,self.colour_settings,masks)
+                scores=np.isfinite(pixels).all(1).astype(float)
+                if seed is not None and np.linalg.norm(landmark_pose[:2,3]-seed[:2])>.10:
+                    raise ValueError('Coloured rack moved outside acquired search region; reacquire from overview')
+                box=rack_search_box(landmark_pose[:3,3],k,d,base,self.table_z,image.shape,upper_extension=self.extension)
+                depth_status=verify_colour_depth(metric,pixels,k,d,base,self.table_z+self.cad[0,2],self.colour_settings['pad_size_m'])
+                self.publish_pose(self.coarse_pub,landmark_pose,colour,.02);coarse_valid=True
+                self.draw_geometry(image,landmark_pose,pixels,scores,k,d,base,self.attachment=='detached',colour=(60,210,255))
+            elif seed is None:
+                # One inference per fresh frame. Search camera headings on a
+                # miss, then retain the successful heading for stable tracking.
+                rotated=np.ascontiguousarray(np.rot90(raw_image,self.detector_rotation));rh,rw=rotated.shape[:2]
+                scale=min(self.side/rw,self.side/rh);resized=cv2.resize(rotated,(round(rw*scale),round(rh*scale)));canvas=np.full((self.side,self.side,3),114,np.uint8);x=(self.side-resized.shape[1])//2;y=(self.side-resized.shape[0])//2;canvas[y:y+resized.shape[0],x:x+resized.shape[1]]=resized
+                self.net.setInput(cv2.dnn.blobFromImage(canvas,1/255.,swapRB=True));out=self.net.forward()
+                try:
+                    candidates=unrotate_candidates(decode_pose_candidates(out,self.side,rotated.shape),self.detector_rotation,image.shape)
+                    candidate,coarse=select_rack_candidate(candidates,metric,k,d,base,self.table_z,self.extension)
+                except RackAmbiguous:raise
+                except ValueError:
+                    self.detector_rotation=(self.detector_rotation+1)%4
+                    raise
+                for other in candidates:
+                    ox,oy,ow,oh=np.rint(other[3]).astype(int)
+                    cv2.rectangle(image,(ox,oy),(ox+ow,oy+oh),(110,110,110),1)
+                pixels,scores,confidence,box=candidate
+                self.publish_pose(self.coarse_pub,coarse,colour,.02);coarse_valid=True
+            else:
+                box=rack_search_box(seed,k,d,base,self.table_z,image.shape,image=raw_image,parked=self.attachment=='detached',clearance=self.clearance,upper_extension=self.extension)
+                pixels,scores=np.zeros((5,2)),np.zeros(5)
             x,y,w,h=np.rint(box).astype(int);cv2.rectangle(image,(x,y),(x+w,y+h),(255,180,0),2)
             # Geometry uses the original RGB-D, never the annotated image.
             if self.attachment not in ('attached','detached'):raise ValueError('Waiting for a known tool attachment state')
             parked=self.attachment=='detached'
-            pose,rim_error=fine_rack_pose(metric,box,k,d,base,self.table_z,parked,self.clearance)
+            if self.mode=='colour':
+                if base[2,2]>-.94 or base[2,3]-self.table_z>.60:
+                    expected_overview=True
+                    raise ValueError('Colour overview acquired; fine pose requires a close near-vertical survey')
+                pose=landmark_pose;rim_error=0.
+            else:
+                bias=table_depth_bias(metric,box,k,d,base,self.table_z)
+                # Preserve complete contours and lid corners for the legacy fit.
+                fine_box=np.array(box,float);padding=np.maximum(fine_box[2:]*.10,8.)
+                fine_box[:2]-=padding;fine_box[2:]+=2*padding
+                pose,rim_error=fine_rack_pose(metric,fine_box,k,d,base,self.table_z,parked,self.clearance,image=raw_image,depth_bias=bias,upper_extension=self.extension)
             if (self.get_clock().now().nanoseconds-self.last)>1.e9:raise ValueError('Rack inference too slow; frame is stale')
-            self.publish_pose(self.pub,pose,colour,max(.0007,rim_error))
-            for i,(p,s) in enumerate(zip(pixels,scores)):
-                if s>=.5:cv2.circle(image,tuple(np.rint(p).astype(int)),4,(0,200,255),2);cv2.putText(image,str(i),tuple(np.rint(p+[5,-5]).astype(int)),0,.5,(0,200,255),1)
-            cam=np.linalg.inv(base)@pose
-            projected=cv2.projectPoints(self.cad[:4],cv2.Rodrigues(cam[:3,:3])[0],cam[:3,3],k,d)[0].reshape(-1,2)
-            for point in np.rint(projected).astype(int):cv2.drawMarker(image,tuple(point),(40,230,40),cv2.MARKER_CROSS,12,2)
-            angles=np.linspace(0,2*np.pi,100)
-            height=.108+self.clearance if parked else .100
-            for radius in ((.021,.0415) if parked else (.0275,.041)):
-                ring=np.c_[radius*np.cos(angles),radius*np.sin(angles),np.full(100,height)]
-                drawn=cv2.projectPoints(ring,cv2.Rodrigues(cam[:3,:3])[0],cam[:3,3],k,d)[0]
-                cv2.polylines(image,[np.rint(drawn).astype(np.int32)],True,(40,230,40),2)
-            lid=np.array([[-.031,-.056,.0688],[.074,-.056,.0688],[.074,.056,.0688],[-.031,.056,.0688]])
-            drawn=cv2.projectPoints(lid,cv2.Rodrigues(cam[:3,:3])[0],cam[:3,3],k,d)[0]
-            cv2.polylines(image,[np.rint(drawn).astype(np.int32)],True,(40,230,40),2)
-            axis=cv2.projectPoints(np.array([[0.,0.,.100],[.060,0.,.100]]),cv2.Rodrigues(cam[:3,:3])[0],cam[:3,3],k,d)[0].reshape(-1,2)
-            start,end=np.rint(axis).astype(int);cv2.arrowedLine(image,tuple(start),tuple(end),(40,230,40),2)
-            cv2.putText(image,'motor +X',tuple(end),0,.5,(40,230,40),1,cv2.LINE_AA)
-            text=f'RACK FINE | {"parked flange" if parked else "empty rim"} | fit {rim_error*1000:.2f}mm | CAD lid yaw verified'
+            self.publish_pose(self.pub,pose,colour,max(.0007,rim_error,pad_error))
+            if seed is not None:
+                self.publish_pose(self.coarse_pub,pose,colour,.02);coarse_valid=True
+            self.draw_geometry(image,pose,pixels,scores,k,d,base,parked)
+            if self.mode=='colour':
+                text=f'RACK FINE | colour {int(scores.sum())}/4 pads | fit {pad_error*1000:.2f}mm | {depth_status} | CAD circle'
+            else:
+                method='geometry search' if seed is not None else 'YOLO + geometry'
+                text=f'RACK FINE | {"parked flange" if parked else "empty rim"} | {method} | rim {rim_error*1000:.2f}mm | bias {bias*1000:+.1f}mm'
         except Exception as error:
             text=('RACK COARSE ONLY | ' if coarse_valid else 'RACK NOT VALID | ')+str(error)
-            if time.monotonic()-self.warned>5:self.get_logger().warning(text);self.warned=time.monotonic()
+            if not expected_overview and time.monotonic()-self.warned>5:self.get_logger().warning(text);self.warned=time.monotonic()
+        if image is None:
+            try:image=self.bridge.imgmsg_to_cv2(colour,'bgr8').copy()
+            except Exception:image=np.zeros((120,960,3),np.uint8)
         status_colour=(70,230,90) if text.startswith('RACK FINE') else ((60,210,255) if coarse_valid else (80,90,255))
-        cv2.rectangle(image,(0,0),(image.shape[1],35),(25,25,25),-1);cv2.putText(image,text,(8,24),0,.55,status_colour,1,cv2.LINE_AA)
-        overlay=self.bridge.cv2_to_imgmsg(image,'bgr8');overlay.header=colour.header;self.overlay.publish(overlay)
+        lines=textwrap.wrap(text,width=max(35,int((image.shape[1]-16)/10)))[:3]
+        cv2.rectangle(image,(0,0),(image.shape[1],8+24*len(lines)),(25,25,25),-1)
+        for index,line in enumerate(lines):
+            cv2.putText(image,line,(8,24+24*index),0,.55,status_colour,1,cv2.LINE_AA)
+        self.overlay.publish(overlay_message(image,colour.header))
 
 def main():
-    rclpy.init();node=RackPerception()
-    try:rclpy.spin(node)
+    rclpy.init();node=RackPerception();executor=MultiThreadedExecutor(num_threads=3);executor.add_node(node)
+    try:executor.spin()
     except KeyboardInterrupt:pass
-    finally:node.destroy_node();rclpy.shutdown()
+    finally:executor.shutdown();node.destroy_node();rclpy.shutdown()

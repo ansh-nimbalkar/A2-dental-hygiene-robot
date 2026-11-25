@@ -26,6 +26,7 @@ class RackReturnTest(unittest.TestCase):
         transform=S(translation=S(x=0.,y=0.,z=0.),rotation=S(x=0.,y=0.,z=0.,w=1.))
         m.buf=S(lookup_transform=lambda *a:S(transform=transform))
         m.get_logger=lambda:Mock();m.lock_pub=Mock();m.state_pub=Mock();m.acquire=Mock()
+        m.search_region=Mock();m.get_parameter=lambda _:S(value=.40)
         moves=[]
         def move(t,kind='ompl'):
             moves.append(kind)
@@ -54,6 +55,13 @@ class RackReturnTest(unittest.TestCase):
         release=next(t for kind,t in waypoints if kind=='rack_insert')
         self.assertAlmostEqual(release[2,3],.190)
         self.assertEqual(m.servo.send_goal_async.call_args.args[0].tool_id,'none')
+    @patch('dental_tool_control.rack_manager.time.sleep')
+    def test_spacer_release_pose_preserves_three_mm_rim_clearance(self,_):
+        m,h,moves=self.setup_manager();m.seat[2,3]+=.0056;targets=[];original=m.move
+        def record(t,kind='ompl'):targets.append((kind,t.copy()));original(t,kind)
+        m.move=record;self.assertTrue(m.deposit(h).success)
+        release=next(t for kind,t in targets if kind=='rack_insert')
+        self.assertAlmostEqual(release[2,3],.1956)
     @patch('dental_tool_control.rack_manager.time.sleep')
     def test_rack_open_failure_stops_before_insertion(self,_):
         m,h,moves=self.setup_manager();m.use_rack_gripper=True
@@ -127,6 +135,43 @@ class RackReturnTest(unittest.TestCase):
         m.coarse=np.array([.35,-.23,0.]);self.assertEqual(m.pick_goal(S(tool_id='brush')),GoalResponse.ACCEPT)
         m.busy=False;m.state='attached';self.assertEqual(m.pick_goal(S(tool_id='brush')),GoalResponse.REJECT)
     @patch('dental_tool_control.rack_manager.time.sleep')
+    def test_survey_seeds_fresh_search_and_uses_configured_optical_height(self,_):
+        from dental_perception.rack_geometry import matrix
+        m,h,moves=self.setup_manager();m.coarse=np.array([.6,.15,0.]);m.get_parameter=lambda _:S(value=.42)
+        camera=matrix([-.016,-.099,.025],[0,0,0,1])
+        cad=matrix([0,0,.0498],[1,0,0,0])
+        from dental_tool_control.rack_manager import pose
+        def lookup(parent,child,stamp):
+            p=pose(camera if child=='camera_color_optical_frame' else cad)
+            return S(transform=S(translation=p.position,rotation=p.orientation))
+        m.buf=S(lookup_transform=lookup);goals=[]
+        m.move=lambda t:goals.append(t.copy())
+        m.survey(h,pickup=True)
+        m.search_region.assert_called_once_with(m.coarse)
+        view=goals[0]@camera
+        np.testing.assert_allclose(view[:3,3],[.6,.15,.42],atol=1e-12)
+        np.testing.assert_allclose(view[:3,2],[0,0,-1],atol=1e-12)
+        m.acquire.assert_called_once();self.assertTrue(m.locked)
+    def test_invalid_survey_height_never_dispatches_motion(self):
+        for height in [.3,.7,float('nan')]:
+            m,h,moves=self.setup_manager();m.coarse=None;m.get_parameter=lambda _:S(value=height)
+            with self.assertRaisesRegex(RuntimeError,'survey optical height'):m.survey(h)
+            self.assertEqual(moves,[]);m.acquire.assert_not_called()
+    @patch('dental_tool_control.rack_manager.time.sleep')
+    def test_survey_preserves_current_camera_heading_without_changing_docking_axes(self,_):
+        from dental_perception.rack_geometry import matrix
+        from dental_tool_control.rack_manager import pose
+        m,h,moves=self.setup_manager();m.coarse=np.array([.6,.15,0.])
+        heading=1.1
+        current=matrix([.5,.15,.69],[np.cos(heading/2),np.sin(heading/2),0,0])
+        def lookup(parent,child,stamp):
+            p=pose(current if parent=='base_link' else np.eye(4))
+            return S(transform=S(translation=p.position,rotation=p.orientation))
+        m.buf=S(lookup_transform=lookup);goals=[];m.move=lambda t:goals.append(t)
+        before=m.seat.copy();m.survey(h,pickup=True)
+        np.testing.assert_allclose(goals[0][:2,0],current[:2,0],atol=1e-12)
+        np.testing.assert_allclose(m.seat,before,atol=1e-12)
+    @patch('dental_tool_control.rack_manager.time.sleep')
     def test_pickup_and_return_use_same_rack_relative_orientation(self,_):
         from dental_perception.rack_geometry import matrix
         m,h,moves=self.setup_manager();m.state='detached';m.coarse=None;m.parked=m.seat.copy();m.parked[2,3]+=.003
@@ -159,6 +204,16 @@ class RackReturnTest(unittest.TestCase):
         m.get_clock=lambda:S(now=lambda:S(nanoseconds=10100000000))
         msg=PoseWithCovarianceStamped();msg.header.frame_id='base_link';msg.header.stamp.sec=10;msg.pose.pose.position.x=5.
         m.coarse_observation(msg);self.assertIsNone(m.coarse);self.assertEqual(m.coarse_samples,[])
+    def test_colour_observations_update_the_same_workcell_pipeline(self):
+        from geometry_msgs.msg import PoseWithCovarianceStamped
+        m,h,moves=self.setup_manager();m.pose_mode='colour';m.candidates=[];m.last_stamp=0;m.table_z=0.
+        m.table=np.eye(4);m.size=np.array([1.6,1.4,.06]);m.cfg={'bounds_min_m':[-.041,-.070,0.],'bounds_max_m':[.074,.070,.1]}
+        m.get_clock=lambda:S(now=lambda:S(nanoseconds=10_100_000_000));m.move_rack=Mock()
+        for i in range(3):
+            msg=PoseWithCovarianceStamped();msg.header.frame_id='base_link';msg.header.stamp.sec=10;msg.header.stamp.nanosec=i*1000
+            msg.pose.pose.position.x=.5;msg.pose.pose.position.y=.1;msg.pose.pose.orientation.w=1.
+            m.observe(msg)
+        self.assertTrue(m.stable);m.move_rack.assert_called_once()
     @patch('dental_tool_control.rack_manager.time.monotonic',return_value=100.)
     def test_fine_acquisition_uses_fresh_yaw_despite_scene_deadband(self,_):
         from dental_perception.rack_geometry import matrix
