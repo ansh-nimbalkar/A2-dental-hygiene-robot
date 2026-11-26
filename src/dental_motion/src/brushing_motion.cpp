@@ -82,8 +82,8 @@ BrushingMotion::BrushingMotion(rclcpp::Node &node) : node_(node) {
 bool BrushingMotion::validate(const Action::Goal &g,
                               std::string &reason) const {
   if (recovery_required_) {
-    reason = "Contact recovery required: clear the brush and restart before "
-             "requesting motion";
+    reason = "Contact recovery required: clear the brush and call "
+             "/dental/supervisor/reset_after_stop before requesting motion";
     return false;
   }
   const auto &p = g.target.finding.position;
@@ -124,11 +124,20 @@ bool BrushingMotion::validate(const Action::Goal &g,
          !std::isfinite(
              node_.get_parameter("brushing.maximum_force_n").as_double()) ||
          node_.get_parameter("brushing.maximum_force_n").as_double() <= 0)) {
-      reason = "Real contact requires explicit permission and a tested "
+      reason = "Real contact requires explicit permission and a configured "
                "positive contact-force cutoff";
       return false;
     }
   }
+  return true;
+}
+bool BrushingMotion::reset_recovery(std::string &reason) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if(!active_.expired()){reason="Brushing action is still active";return false;}
+  // Called only after the motion owner verifies two stationary joint states.
+  // Clearing readings forces the next contact pass to obtain a new baseline.
+  executing_=false;recovery_required_=false;fault_.clear();readings_.clear();limit_=0.;
+  reason="Stationary motion and operator-confirmed brush clearance acknowledged";
   return true;
 }
 void BrushingMotion::phase(const std::shared_ptr<Handle> &h,
@@ -172,7 +181,7 @@ void BrushingMotion::arm_force_guard() {
     fault_.clear();
   }
   if (requested == 0)
-    return; // Simulation only; real validate() requires a tested cutoff.
+    return; // Simulation only; real validate() requires a positive cutoff.
   const double not_before = node_.now().seconds() + .2;
   const double deadline = steady_seconds() + 3.;
   while (rclcpp::ok() && steady_seconds() < deadline) {
@@ -495,7 +504,7 @@ void BrushingMotion::run(
         throw std::runtime_error("Brushing execution stopped or failed");
       if (handle->is_canceling())
         throw std::runtime_error(
-            "Brushing cancelled; verify the brush is clear before restarting");
+            "Brushing cancelled; clear the brush before acknowledging /dental/supervisor/reset_after_stop");
       result->executed = true;
     }
     if (handle->is_canceling())

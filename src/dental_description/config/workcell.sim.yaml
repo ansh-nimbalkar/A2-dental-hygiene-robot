@@ -122,7 +122,7 @@ dental_workcell:
         position_m: [-0.22, 0.28, 0.74]
         orientation_xyzw: [0.0, 0.0, 0.0, 1.0]
 
-      # Virtual ceiling: lower face 0.90 m above the tabletop; overview is 0.69 m.
+      # Virtual ceiling: lower face 0.90 m above the tabletop; overview is 0.572 m.
       # Covers the worktop and robot; translucent in RViz.
       ceiling:
         enabled: true
@@ -136,7 +136,6 @@ dental_workcell:
       # --------------------------------------------------
       tool_rack:
         tf_frame: "tool_rack"
-        mesh_z_extension_m: 0.0056  # Conservative envelope for the internal spacer.
         enabled: true
         geometry_type: "mesh"
 

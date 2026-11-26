@@ -35,12 +35,27 @@ struct JawEstimate {
   double reprojection_px;
   int markers;
   int depth_support_markers = 0;
+  double geometry_error_m = 0, depth_bias_m = 0;
+  bool inspection_ready = true;
 };
 struct MarkersNotVisible : std::runtime_error {
   int visible;
-  explicit MarkersNotVisible(int seen, int required)
-      : std::runtime_error("Visible jaw markers: "+std::to_string(seen)+"; need "+std::to_string(required)), visible(seen) {}
+  explicit MarkersNotVisible(int seen, int required, const std::string &detail = "")
+      : std::runtime_error(detail.empty() ? "Visible jaw markers: "+std::to_string(seen)+"; need "+std::to_string(required) : detail), visible(seen) {}
 };
+struct TapeColours {
+  cv::Scalar green_low{35,80,50}, green_high{100,255,255};
+  cv::Scalar orange_low{160,65,60}, orange_high{20,255,255};
+};
+// Raw HSV/chromatic mask; each caller retains its existing morphology and
+// metric geometry checks. Mirrored by Python rack_colour.colour_masks().
+cv::Mat tape_colour_mask(const cv::Mat &image, const cv::Scalar &low,
+                         const cv::Scalar &high, bool green);
+// Grounded v12 pose: orange perimeter, green front-left L. At least three
+// observed edges; independent depth determines close-view inspection readiness.
+JawEstimate localise_jaw_edges(const cv::Mat &image, const cv::Mat &depth, const Camera &camera,
+                               const Transform &base_from_camera, double support_height_m,
+                               const TapeColours &colours, cv::Mat &overlay);
 struct Tooth {
   std::string id;
   Transform camera_from_tooth;
@@ -56,6 +71,9 @@ struct Inspection {
   cv::Mat overlay;
   double depth_reference_bias_m = 0.;
   int depth_reference_patches = 0;
+  double crown_depth_reference_bias_m = 0.;
+  int crown_depth_reference_teeth = 0;
+  int sparse_depth_teeth = 0;  // Independently supported sparse fallback, not filled depth.
 };
 struct Settings {
   double crown_half_size_m = 0.003;

@@ -5,6 +5,7 @@ motion:
     brushing.speed_mps: 0.030
     brushing.stroke_acceleration_scaling: 0.30  # Small bounded strokes; TCP speed cap still applies.
     brushing.approach_speed_mps: 0.003  # Contact approach/retract stay slow.
-    # No real force limit has been approved yet. Set a tested value in a session copy.
-    brushing.maximum_force_n: 0.0
+    # Provisional commissioning threshold on baseline-relative force, approved as an estimate.
+    # This is not a certified physical 2 N limit; UR5e sensor accuracy is specified as 4 N.
+    brushing.maximum_force_n: 2.0
     brushing.wrench_topic: /force_torque_sensor_broadcaster/ft_data

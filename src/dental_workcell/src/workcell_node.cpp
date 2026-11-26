@@ -1,6 +1,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <map>
+#include <cctype>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -84,6 +86,15 @@ class WorkcellNode : public rclcpp::Node {
     std::vector<geometry_msgs::msg::TransformStamped> configured_transforms;
     std::unordered_set<std::string> seen_tf_frames;
 
+    const bool mat_registered = std::find(object_ids.begin(),object_ids.end(),"fixture_mat") != object_ids.end();
+    if (mat_registered && get_parameter("objects.fixture_mat.enabled").as_bool()) {
+      support_id_ = "fixture_mat";
+      const auto dims = read_array("objects.fixture_mat.dimensions_m", 3);
+      support_top_ = read_pose("objects.fixture_mat.", "fixture_mat").position.z + dims[2]/2;
+    } else if (!mat_registered) {
+      disabled_ids.push_back("fixture_mat");  // Remove a mat left by a previous profile.
+    }
+
     // First validate and construct the enabled geometry.
     // No scene changes occur during this stage.
     for (const auto &id : object_ids) {
@@ -150,6 +161,7 @@ class WorkcellNode : public rclcpp::Node {
 
         // Landmarks are relative to the object's CAD frame, so they follow
         // its configured placement without duplicating world coordinates.
+        std::map<int,geometry_msgs::msg::Pose> teeth;
         for (const auto &landmark : frame_ids) {
           if (landmark.empty() || landmark == frame ||
               !seen_tf_frames.insert(landmark).second) {
@@ -166,6 +178,28 @@ class WorkcellNode : public rclcpp::Node {
           landmark_transform.transform.translation.z = landmark_pose.position.z;
           landmark_transform.transform.rotation = landmark_pose.orientation;
           configured_transforms.push_back(landmark_transform);
+          if (id=="jaw_model" && landmark.size()==8 && landmark.compare(0,6,"tooth_")==0 &&
+              std::isdigit(landmark[6]) && std::isdigit(landmark[7])) {
+            teeth.emplace(std::stoi(landmark.substr(6)),landmark_pose);
+          }
+        }
+        for (const auto &[index,a] : teeth) {
+          const auto next = teeth.find(index+1);
+          if (next==teeth.end()) continue;
+          const auto &b=next->second;
+          geometry_msgs::msg::TransformStamped gap;
+          gap.header.frame_id=child_frame;
+          const auto suffix=[](int i){return (i<10 ? "0" : "")+std::to_string(i);};
+          gap.child_frame_id="gap_"+suffix(index)+"_"+suffix(index+1);
+          if (!seen_tf_frames.insert(gap.child_frame_id).second) throw std::runtime_error("Duplicate gap frame");
+          auto &t=gap.transform;
+          t.translation.x=(a.position.x+b.position.x)/2;
+          t.translation.y=(a.position.y+b.position.y)/2;
+          t.translation.z=(a.position.z+b.position.z)/2;
+          const double heading=std::atan2(b.position.y-a.position.y,b.position.x-a.position.x);
+          t.rotation.z=std::sin(heading/2);
+          t.rotation.w=std::cos(heading/2);
+          configured_transforms.push_back(gap);
         }
       }
     }
@@ -227,6 +261,8 @@ class WorkcellNode : public rclcpp::Node {
         moveit_msgs::msg::ObjectColor colour;colour.id=id;
         if(id=="jaw_model"){
           colour.color.r=.94;colour.color.g=.94;colour.color.b=.97;colour.color.a=1.;
+        }else if(id=="fixture_mat"){
+          colour.color.r=.10;colour.color.g=.10;colour.color.b=.10;colour.color.a=1.;
         }else if(id=="tabletop"){
           colour.color.r=.55;colour.color.g=.42;colour.color.b=.28;colour.color.a=.4;
         }else if(id=="rear_safety_plane" || id=="right_safety_plane" || id=="ceiling"){
@@ -341,8 +377,9 @@ class WorkcellNode : public rclcpp::Node {
     if(it==workcell_transforms_.end())throw std::runtime_error("Localisation requires an enabled jaw frame");
     jaw_tf_index_=std::distance(workcell_transforms_.begin(),it);
     current_jaw_pose_=read_pose("objects.jaw_model.","jaw_model");
-    table_pose_=read_pose("objects.tabletop.","tabletop");
-    table_dimensions_=get_parameter("objects.tabletop.dimensions_m").as_double_array();
+    const auto support = "objects."+support_id_+".";
+    table_pose_=read_pose(support,support_id_);
+    table_dimensions_=get_parameter(support+"dimensions_m").as_double_array();
     if(table_dimensions_.size()!=3 || 1-2*(table_pose_.orientation.x*table_pose_.orientation.x+
         table_pose_.orientation.y*table_pose_.orientation.y)<std::cos(.001))
       throw std::runtime_error("Jaw localisation requires a horizontal tabletop");
@@ -367,6 +404,7 @@ class WorkcellNode : public rclcpp::Node {
           jaw_locked_=request->data;response->success=true;
           jaw_candidates_.clear();
           if(!jaw_locked_){
+            invalidate_tracking();  // Each acquisition stage needs a newly settled sequence.
             localization_started_=std::chrono::steady_clock::now();
             last_jaw_stamp_=now().nanoseconds();  // Reject observations captured before localisation resumed.
           }
@@ -387,7 +425,9 @@ class WorkcellNode : public rclcpp::Node {
           if(rclcpp::Time(message->header.stamp).nanoseconds()<=last_jaw_stamp_)return;
           const double age=(now()-rclcpp::Time(message->header.stamp)).seconds();
           if(message->header.frame_id!=localization_frame_ || age<-.1 || age>.7 ||
-             message->state!=message->TRACKING)invalidate_tracking();
+             (message->state!=message->TRACKING && message->state!=message->OCCLUDED))invalidate_tracking();
+          // OCCLUDED sends no pose and cannot refresh the existing 1.5 s
+          // watchdog. A brief glare gap holds the last accepted scene.
         });
     update_watchdog_=create_wall_timer(std::chrono::milliseconds(100),[this](){
       const auto current=std::chrono::steady_clock::now();
@@ -459,20 +499,23 @@ class WorkcellNode : public rclcpp::Node {
       jaw_candidates_.clear();acknowledge(message.header.stamp);return;
     }
     health(false);
-    if(!jaw_candidates_.empty() &&
-       (pose_distance(pose,jaw_candidates_.front().pose)>.002 || pose_angle(pose,jaw_candidates_.front().pose)>.01)){
-      jaw_candidates_.clear();++tracking_generation_;
-    }
     geometry_msgs::msg::PoseStamped sample;sample.header=message.header;sample.pose=pose;
     jaw_candidates_.push_back(sample);
-    if(jaw_candidates_.size()<3 ||
-       (rclcpp::Time(message.header.stamp)-rclcpp::Time(jaw_candidates_.front().header.stamp)).seconds()<.8)return;
+    if(jaw_candidates_.size()>5)jaw_candidates_.erase(jaw_candidates_.begin());
+    // Require three recent poses agreeing with the newest observation. An
+    // isolated glare outlier must not discard the entire settled sequence.
+    std::vector<const geometry_msgs::msg::PoseStamped*> consensus;
+    for(const auto &entry:jaw_candidates_)
+      if(pose_distance(pose,entry.pose)<.002 && pose_angle(pose,entry.pose)<.01)
+        consensus.push_back(&entry);
+    if(consensus.size()<3 ||
+       (rclcpp::Time(message.header.stamp)-rclcpp::Time(consensus.front()->header.stamp)).seconds()<.8)return;
     double x=0,y=0,sy=0,cy=0;
-    for(const auto &entry:jaw_candidates_){
-      x+=entry.pose.position.x;y+=entry.pose.position.y;
-      const auto &r=entry.pose.orientation;const double a=2*std::atan2(r.z,r.w);sy+=std::sin(a);cy+=std::cos(a);
+    for(const auto *entry:consensus){
+      x+=entry->pose.position.x;y+=entry->pose.position.y;
+      const auto &r=entry->pose.orientation;const double a=2*std::atan2(r.z,r.w);sy+=std::sin(a);cy+=std::cos(a);
     }
-    p.x=x/jaw_candidates_.size();p.y=y/jaw_candidates_.size();
+    p.x=x/consensus.size();p.y=y/consensus.size();
     const double settled_yaw=std::atan2(sy,cy);q.z=std::sin(settled_yaw/2);q.w=std::cos(settled_yaw/2);
     jaw_candidates_.clear();
     if(localized_ && pose_distance(pose,current_jaw_pose_)<.002 && pose_angle(pose,current_jaw_pose_)<.01){
@@ -585,7 +628,8 @@ class WorkcellNode : public rclcpp::Node {
 
     pose.position.x = position[0];
     pose.position.y = position[1];
-    pose.position.z = position[2];
+    pose.position.z = (support_id_=="fixture_mat" && (id=="jaw_model" || id=="tool_rack"))
+        ? support_top_ : position[2];
 
     pose.orientation.x = orientation[0];
     pose.orientation.y = orientation[1];
@@ -707,19 +751,6 @@ class WorkcellNode : public rclcpp::Node {
       object.mesh_poses.front()=geometry_msgs::msg::Pose();
       object.mesh_poses.front().orientation.w=1.0;
     }
-    if(id=="tool_rack") {
-      const double extension=get_parameter_or<double>(prefix+"mesh_z_extension_m",0.);
-      if(!std::isfinite(extension) || extension<0 || extension>.020)
-        throw std::runtime_error("Rack mesh extension must be 0..20 mm");
-      if(extension>0) {
-        // Conservative envelope until a revised spacer CAD mesh is supplied:
-        // retain the original body and add its raised copy. Base stays at Z=0.
-        object.meshes.push_back(*mesh_message);
-        geometry_msgs::msg::Pose raised;raised.orientation.w=1.;raised.position.z=extension;
-        object.mesh_poses.push_back(raised);
-      }
-    }
-
     object.operation = moveit_msgs::msg::CollisionObject::ADD;
 
     RCLCPP_INFO(
@@ -744,6 +775,8 @@ class WorkcellNode : public rclcpp::Node {
   geometry_msgs::msg::Pose current_jaw_pose_,pending_jaw_pose_,table_pose_;
   std::vector<geometry_msgs::msg::PoseStamped> jaw_candidates_;
   std::vector<double> table_dimensions_;
+  std::string support_id_="tabletop";
+  double support_top_=0.;
   double table_height_=0,table_yaw_=0;
   uint64_t tracking_generation_=0;
   int64_t last_jaw_stamp_=0;

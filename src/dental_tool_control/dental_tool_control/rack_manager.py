@@ -39,13 +39,22 @@ def mesh(path):
     return out
 
 
+class OperationCancelled(RuntimeError):
+    pass
+
+
+class TransitPlanRejected(RuntimeError):
+    """A transit failed during planning, before any controller execution."""
+
+
 class RackManager(Node):
     def __init__(self):
         super().__init__('rack_manager');self.group=ReentrantCallbackGroup();self.mutex=threading.RLock();self.busy=False;self.releasing=False;self.active_motion=None
+        self.cancel_requested=False;self.active_servo=None;self.motion_pending=False;self.servo_pending=False
         desc=Path(get_package_share_directory('dental_description'))
         self.mode=self.declare_parameter('robot_mode','fake').value
         self.pose_mode=self.declare_parameter('rack_pose_mode','preset').value
-        if self.mode=='real' and self.pose_mode not in ('colour','yolo'):raise ValueError('Real tool return requires live colour or YOLO rack localisation')
+        if self.mode=='real' and self.pose_mode not in ('colour_edges','yolo'):raise ValueError('Real tool return requires live colour or YOLO rack localisation')
         self.allowed=self.declare_parameter('allow_execution',False).value
         self.declare_parameter('rack_survey_height_m',.40)
         self.pickup_first=self.declare_parameter('pickup_before_cleaning',True).value
@@ -56,9 +65,13 @@ class RackManager(Node):
         extension=float(self.cfg.get('upper_extension_m',0.))
         if not np.isfinite(extension) or not 0<=extension<=.020:raise ValueError('Rack upper extension must be 0..20 mm')
         self.geometry=yaml.safe_load(Path(self.declare_parameter('tool_geometry_file',str(desc/'config/tool_geometry.yaml')).value).read_text())
-        scene=yaml.safe_load(Path(self.declare_parameter('workcell_config',str(desc/'config/workcell.sim.yaml')).value).read_text())['dental_workcell']['ros__parameters']['objects']
-        rack=scene['tool_rack'];table=scene['tabletop'];self.table=matrix(table['position_m'],table['orientation_xyzw']);self.size=np.array(table['dimensions_m']);self.table_z=self.table[2,3]+self.size[2]/2
+        scene=yaml.safe_load(Path(self.declare_parameter('workcell_config',str(desc/'config/workcell.sim.yaml')).value).read_text())['dental_workcell']['ros__parameters']
+        objects=scene['objects']
+        mat_enabled='fixture_mat' in scene['object_ids'] and objects['fixture_mat']['enabled']
+        table=objects['fixture_mat' if mat_enabled else 'tabletop']
+        rack=objects['tool_rack'];self.table=matrix(table['position_m'],table['orientation_xyzw']);self.size=np.array(table['dimensions_m']);self.table_z=self.table[2,3]+self.size[2]/2
         self.rack=matrix(rack['position_m'],rack['orientation_xyzw']);self.candidates=[];self.last=0.;self.last_stamp=0;self.stable=self.pose_mode=='preset';self.locked=False;self.ready=False;self.state='unknown';self.last_command='';self.localised=self.pose_mode=='preset';self.close_started=False
+        if mat_enabled:self.rack[2,3]=self.table_z
         self.seat=np.eye(4);self.seat[:3,3]=self.cfg['seated_ee_xyz_m']
         self.seat[2,3]+=extension
         self.release_clearance=float(self.cfg.get('release_clearance_m',.003))
@@ -75,6 +88,7 @@ class RackManager(Node):
         self.servo=ActionClient(self,ChangeTool,'/dental/tools/change_tool',callback_group=self.group)
         self.rack_servo=self.create_client(SetBool,'/dental/tools/rack_clamp',callback_group=self.group)
         self.key=self.create_client(SetBool,'/dental/tools/lock',callback_group=self.group)
+        self.assume=self.create_client(SetBool,'/dental/tools/assume_attached',callback_group=self.group)
         self.buf=Buffer();self.listener=TransformListener(self.buf,self);self.tf=TransformBroadcaster(self)
         qos=QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.state_pub=self.create_publisher(String,'/dental/tools/attachment_state',qos);self.stable_pub=self.create_publisher(Bool,'/dental/workcell/rack_stable',qos);self.lock_pub=self.create_publisher(Bool,'/dental/workcell/rack_locked',qos);self.pose_pub=self.create_publisher(PoseStamped,'/dental/workcell/rack_pose',qos)
@@ -86,14 +100,41 @@ class RackManager(Node):
         self.acquire_srv=self.create_service(Trigger,'/dental/workcell/acquire_rack',self.acquire_request,callback_group=self.group)
         self.lock_srv=self.create_service(SetBool,'/dental/workcell/lock_rack',self.lock_request,callback_group=self.group)
         self.confirm_srv=self.create_service(Trigger,'/dental/tools/confirm_attached',self.confirm_attached,callback_group=self.group)
-        self.server=ActionServer(self,ChangeTool,'/dental/tools/return_tool',self.deposit,goal_callback=self.goal,cancel_callback=lambda _:CancelResponse.REJECT,callback_group=self.group)
-        self.pick_server=ActionServer(self,ChangeTool,'/dental/tools/pick_tool',self.pickup,goal_callback=self.pick_goal,cancel_callback=lambda _:CancelResponse.REJECT,callback_group=self.group)
+        self.prepare_srv=self.create_service(SetBool,'/dental/tools/prepare_cycle',self.prepare_cycle,callback_group=self.group)
+        self.server=ActionServer(self,ChangeTool,'/dental/tools/return_tool',self.deposit,goal_callback=self.goal,cancel_callback=self.cancel,callback_group=self.group)
+        self.pick_server=ActionServer(self,ChangeTool,'/dental/tools/pick_tool',self.pickup,goal_callback=self.pick_goal,cancel_callback=self.cancel,callback_group=self.group)
         self.last_error=0.;self.timer=self.create_timer(.1,self.tick)
-    def wait(self,future,timeout=5):
+    def check_cancel(self):
+        if self.busy and self.cancel_requested:raise OperationCancelled('Tool operation cancelled; no further motion or servo commands requested')
+    def cancel(self,handle):
+        self.cancel_requested=True
+        for active in [self.active_motion,self.active_servo]:
+            if active is not None:active.cancel_goal_async()
+        return CancelResponse.ACCEPT
+    def wait(self,future,timeout=5,interruptible=True):
         end=time.monotonic()+timeout
-        while rclpy.ok() and not future.done() and time.monotonic()<end:time.sleep(.01)
+        while rclpy.ok() and not future.done() and time.monotonic()<end:
+            if interruptible:self.check_cancel()
+            time.sleep(.01)
         if not future.done():raise RuntimeError('Tool-return dependency timed out; verify physical state before retrying')
         return future.result()
+    def prepare_cycle(self,req,res):
+        with self.mutex:
+            if self.busy or self.motion_pending or self.servo_pending:
+                res.message='Tool operation/stop still pending; wait until it finishes';return res
+            self.busy=True;self.releasing=True;self.cancel_requested=False
+        try:
+            if not self.assume.wait_for_service(timeout_sec=3):raise RuntimeError('Tool state confirmation service unavailable')
+            confirmed=self.wait(self.assume.call_async(SetBool.Request(data=req.data)),5)
+            if not confirmed.success:raise RuntimeError(confirmed.message)
+            with self.mutex:
+                self.model(req.data);self.last_command='brush' if req.data else 'none'
+                self.ready=True;self.locked=False;self.lock_pub.publish(Bool(data=False))
+            res.success=True;res.message='Operator-confirmed '+('attached tool' if req.data else 'empty arm and parked tool')+' installed in scene; no servo commands sent'
+        except Exception as e:
+            self.state='unknown';self.state_pub.publish(String(data='unknown'));res.message=str(e)
+        finally:self.releasing=False;self.busy=False
+        return res
     def scene(self):
         if not self.get.service_is_ready():raise RuntimeError('Waiting for planning scene')
         req=GetPlanningScene.Request();req.components.components=0x3ff
@@ -155,7 +196,7 @@ class RackManager(Node):
     def observation(self,msg):
         with self.mutex:self.observe(msg)
     def observe(self,msg):
-        if self.locked or self.pose_mode not in ('colour','yolo'):return
+        if self.locked or self.pose_mode not in ('colour_edges','yolo'):return
         try:
             age=(self.get_clock().now().nanoseconds-msg.header.stamp.sec*10**9-msg.header.stamp.nanosec)/1e9
             if msg.header.frame_id!='base_link' or age<-.1 or age>1.:raise ValueError('Stale rack observation')
@@ -196,7 +237,11 @@ class RackManager(Node):
         self.search_region()  # Overview must acquire a fresh object, not reuse a prior search.
         if self.pose_mode=='preset':
             try:
-                self.coarse=self.rack[:3,3].copy();self.install_coarse_obstacle();self.search_region(self.coarse);res.success=True;res.message='Preset coarse rack location'
+                # The simulation preset already has exact CAD position/yaw in
+                # the scene. An unknown-yaw uncertainty box can engulf a valid
+                # overview arm pose on a repeated cycle. Keep the actual mesh;
+                # live colour/YOLO acquisition still installs its coarse guard.
+                self.coarse=self.rack[:3,3].copy();self.search_region(self.coarse);res.success=True;res.message='Preset coarse rack location'
             except Exception as e:res.message=str(e)
             return res
         with self.mutex:
@@ -232,23 +277,44 @@ class RackManager(Node):
         if not np.isfinite(height) or not .38<=height<=.60:raise RuntimeError('Rack survey optical height must be 0.38..0.60 m above the table')
         self.search_region(centre)
         view[:3,3]=centre+[0,0,height]
-        self.move(view@np.linalg.inv(tc));time.sleep(.5);self.acquire()
+        # Motion compares both image headings by joint travel before dispatch.
+        # The subsequent mechanical docking pose still uses the fixed rack axes.
+        self.move(view@np.linalg.inv(tc),'view')
+        time.sleep(.5);self.acquire()
         with self.mutex:self.locked=True;self.lock_pub.publish(Bool(data=True))
         return tool_from_cad
     def bench(self,client,data,label):
+        self.check_cancel()
         if not client.wait_for_service(timeout_sec=3.):raise RuntimeError(label+' service unavailable')
-        response=self.wait(client.call_async(SetBool.Request(data=data)),6)
+        response=self.wait(client.call_async(SetBool.Request(data=data)),6,False)
         if not response.success:raise RuntimeError(label+': '+response.message)
+        self.check_cancel()
     def select_servo(self,tool_id):
-        self.releasing=True
-        accepted=self.wait(self.servo.send_goal_async(ChangeTool.Goal(tool_id=tool_id)),5)
-        if not accepted.accepted:raise RuntimeError('Servo rejected '+tool_id)
-        result=self.wait(accepted.get_result_async(),15).result
+        self.check_cancel();self.releasing=True;self.servo_pending=True
+        pending=self.servo.send_goal_async(ChangeTool.Goal(tool_id=tool_id))
+        try:accepted=self.wait(pending,5)
+        except Exception:
+            def cancel_late(f):
+                try:
+                    h=f.result()
+                    if h.accepted:
+                        h.cancel_goal_async();h.get_result_async().add_done_callback(lambda _:setattr(self,'servo_pending',False))
+                    else:self.servo_pending=False
+                except Exception:pass
+            pending.add_done_callback(cancel_late);raise
+        if not accepted.accepted:self.servo_pending=False;raise RuntimeError('Servo rejected '+tool_id)
+        self.active_servo=accepted
+        if self.cancel_requested:accepted.cancel_goal_async()
+        future=accepted.get_result_async()
+        future.add_done_callback(lambda _:setattr(self,'servo_pending',False))
+        try:result=self.wait(future,15,False).result
+        finally:self.active_servo=None
+        self.check_cancel()
         if not result.success:raise RuntimeError(result.message)
     def pick_goal(self,request):
         with self.mutex:
-            if not self.allowed or not self.ready or self.busy or self.state!='detached' or request.tool_id!='brush' or (self.coarse is None and self.pose_mode!='preset'):return GoalResponse.REJECT
-            self.busy=True;return GoalResponse.ACCEPT
+            if not self.allowed or not self.ready or self.busy or self.motion_pending or self.servo_pending or self.state!='detached' or request.tool_id!='brush' or (self.coarse is None and self.pose_mode!='preset'):return GoalResponse.REJECT
+            self.busy=True;self.cancel_requested=False;return GoalResponse.ACCEPT
     def pickup(self,h):
         result=ChangeTool.Result();self.close_started=False;dispatched=False
         try:
@@ -270,9 +336,14 @@ class RackManager(Node):
             if dispatched or self.close_started:self.state='unknown';self.state_pub.publish(String(data='unknown'))
             else:self.locked=False
             result.message='Tool pickup stopped: '+str(e);self.get_logger().error(result.message)
-        finally:self.releasing=False;self.busy=False
-        if result.success:h.succeed()
+        finally:
+            was_cancelled=self.cancel_requested;self.releasing=False
+        if was_cancelled:
+            while rclpy.ok() and not h.is_cancel_requested:time.sleep(.001)
+            h.canceled()
+        elif result.success:h.succeed()
         else:h.abort()
+        self.busy=False
         return result
     def acquire(self):
         if not self.ready:raise RuntimeError('Tool/rack scene not ready')
@@ -282,6 +353,7 @@ class RackManager(Node):
         with self.mutex:
             self.locked=False;self.stable=False;self.candidates=[];after=self.get_clock().now().nanoseconds;end=time.monotonic()+12
         while time.monotonic()<end:
+            self.check_cancel()
             with self.mutex:
                 if self.stable and self.last_stamp>after:
                     centre=np.mean([x[:2,3] for x in self.candidates],axis=0)
@@ -331,12 +403,30 @@ class RackManager(Node):
                 self.get_logger().warning('Rack/tool scene: '+str(e));self.last_error=time.monotonic()
     def goal(self,request):
         with self.mutex:
-            if not self.allowed or not self.ready or self.busy or self.state!='attached' or not self.localised or request.tool_id!='brush':return GoalResponse.REJECT
-            self.busy=True;return GoalResponse.ACCEPT
-    def phase(self,h,text):h.publish_feedback(ChangeTool.Feedback(phase=text))
+            if not self.allowed or not self.ready or self.busy or self.motion_pending or self.servo_pending or self.state!='attached' or not self.localised or request.tool_id!='brush':return GoalResponse.REJECT
+            self.busy=True;self.cancel_requested=False;return GoalResponse.ACCEPT
+    def phase(self,h,text):
+        self.check_cancel();h.publish_feedback(ChangeTool.Feedback(phase=text))
     def move(self,t,kind='ompl'):
+        for attempt in range(2):
+            result=self._move_once(t,kind)
+            if result.success and result.executed:return
+            # OMPL is stochastic. A rejected candidate has sent no controller
+            # trajectory, so allow one fresh plan from the unchanged arm state.
+            # Execution/preflight failures and close insertion never retry.
+            if attempt==0 and kind in ('ompl','view') and not result.planned and not result.executed and result.message.startswith('Trajectory rejected:'):
+                self.check_cancel();self.get_logger().warning('Rack transit replanning once: '+result.message)
+                continue
+            if kind in ('ompl','view') and not result.planned and not result.executed and result.message.startswith((
+                'Trajectory rejected:', 'Direct joint path meets an obstacle:',
+                'IK exceeds the configured', 'MoveIt IK failed', 'MoveIt failed to generate a trajectory')):
+                raise TransitPlanRejected(result.message)
+            raise RuntimeError(result.message)
+    def _move_once(self,t,kind):
+        self.check_cancel()
         if self.state=='unknown':raise RuntimeError('Tool state unknown; operator recovery required')
         g=MoveToPose.Goal();g.execute=True;g.planning_mode=kind;g.target_pose.header.frame_id='base_link';g.target_pose.pose=pose(t)
+        self.motion_pending=True
         pending=self.motion.send_goal_async(g,feedback_callback=lambda m:setattr(self,'close_started',True) if kind.startswith('rack_') and m.feedback.phase=='EXECUTING' else None)
         try:accepted=self.wait(pending,8)
         except Exception:
@@ -344,19 +434,30 @@ class RackManager(Node):
             def cancel_late(f):
                 try:
                     handle=f.result()
-                    if handle.accepted:handle.cancel_goal_async()
+                    if handle.accepted:
+                        handle.cancel_goal_async();handle.get_result_async().add_done_callback(lambda _:setattr(self,'motion_pending',False))
+                    else:self.motion_pending=False
                 except Exception:pass
             pending.add_done_callback(cancel_late);raise
-        if not accepted.accepted:raise RuntimeError('Motion rejected rack waypoint')
+        if not accepted.accepted:self.motion_pending=False;raise RuntimeError('Motion rejected rack waypoint')
         self.active_motion=accepted;f=accepted.get_result_async()
         try:
+            self.check_cancel()
             if self.state=='unknown':accepted.cancel_goal_async();raise RuntimeError('Tool state changed during motion acceptance')
             r=self.wait(f,180).result
         except Exception:
             self.close_started=True
-            self.wait(accepted.cancel_goal_async(),3);raise
-        finally:self.active_motion=None
-        if not r.success or not r.executed:raise RuntimeError(r.message)
+            accepted.cancel_goal_async()
+            # Do not release ownership or change the model until the motion
+            # server has reported a terminal result. A stop request alone is
+            # not evidence that the controller has stopped.
+            while rclpy.ok() and not f.done():time.sleep(.02)
+            raise
+        finally:
+            self.active_motion=None
+            if f.done():self.motion_pending=False
+        self.check_cancel()
+        return r
     def deposit(self,h):
         result=ChangeTool.Result();dispatched=False;self.close_started=False
         try:
@@ -380,9 +481,14 @@ class RackManager(Node):
             if dispatched or self.close_started:self.state='unknown';self.state_pub.publish(String(data='unknown'))
             else:self.locked=False
             result.message='Tool return stopped: '+str(e);self.get_logger().error(result.message)
-        finally:self.releasing=False;self.busy=False
-        if result.success:h.succeed()
+        finally:
+            was_cancelled=self.cancel_requested;self.releasing=False
+        if was_cancelled:
+            while rclpy.ok() and not h.is_cancel_requested:time.sleep(.001)
+            h.canceled()
+        elif result.success:h.succeed()
         else:h.abort()
+        self.busy=False
         return result
 
 def main():

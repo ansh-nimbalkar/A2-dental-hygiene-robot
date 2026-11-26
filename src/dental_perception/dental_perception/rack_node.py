@@ -1,6 +1,7 @@
-"""Colour-pad or optional YOLO/registered-depth rack localisation. No motion."""
+"""Keyed outlines or optional YOLO rack localisation. No motion."""
 import time
 import textwrap
+from array import array as byte_array
 from collections import deque
 from pathlib import Path
 import cv2
@@ -19,7 +20,8 @@ from std_msgs.msg import String
 from tf2_ros import Buffer,TransformListener
 from ament_index_python.packages import get_package_share_directory
 from .rack_geometry import fine_rack_pose,decode_pose_candidates,select_rack_candidate,table_depth_bias,rack_search_box,from_transform,quaternion,unrotate_candidates,RackAmbiguous
-from .rack_colour import colour_masks,colour_rack_pose,verify_colour_depth
+from .rack_colour import verify_colour_depth
+from .rack_edges import colour_rack_edges,edge_geometry
 
 
 def overlay_message(image,header):
@@ -31,7 +33,9 @@ def overlay_message(image,header):
     if image.dtype!=np.uint8 or image.ndim!=3 or image.shape[2]!=3:
         raise ValueError('Rack overlay requires a uint8 BGR image')
     msg=Image();msg.header=header;msg.height,msg.width=image.shape[:2]
-    msg.encoding='bgr8';msg.is_bigendian=0;msg.step=msg.width*3;msg.data=image.tobytes()
+    # Humble validates an ordinary bytes sequence byte by byte in Python.
+    # A correctly typed array uses its direct buffer path (same wire bytes).
+    msg.encoding='bgr8';msg.is_bigendian=0;msg.step=msg.width*3;msg.data=byte_array('B',image.tobytes())
     return msg
 
 
@@ -69,7 +73,7 @@ class RackPerception(Node):
     def __init__(self):
         super().__init__('rack_perception');cv2.setNumThreads(1)
         self.sensor_group=ReentrantCallbackGroup()
-        self.mode=self.declare_parameter('rack_pose_mode','preset').value
+        self.mode=self.declare_parameter('rack_pose_mode','colour_edges').value
         self.model=self.declare_parameter('rack_model','').value
         self.table_z=self.declare_parameter('table_height_m',0.).value
         self.side=self.declare_parameter('input_size',640).value
@@ -77,8 +81,14 @@ class RackPerception(Node):
         config=yaml.safe_load(Path(cfg).read_text());self.cad=np.array(config['keypoints_m'])
         self.colour_settings=config.get('colour_features',{})
         self.extension=float(config.get('upper_extension_m',0.))
+        self.edge_settings=config.get('edge_features',{})
+        if self.mode=='colour_edges':
+            if not self.edge_settings:raise ValueError('colour_edges requires edge_features in rack_config')
+            edge_geometry(self.edge_settings,self.extension)
         if not np.isfinite(self.extension) or not 0<=self.extension<=.020:raise ValueError('Rack upper extension must be 0..20 mm')
         self.cad[:,2]+=self.extension
+        if self.mode=='colour_edges' and abs(edge_geometry(self.edge_settings,self.extension)[3]-self.cad[0,2])>1e-6:
+            raise ValueError('Rack outline and fastener lid-height datums disagree')
         self.clearance=float(config.get('release_clearance_m',.003)) if self.declare_parameter('use_rack_gripper',True).value else 0.
         self.get_logger().info(f'Rack upper-body extension {self.extension*1000:.1f} mm; lid/fasteners {(self.extension+.0688)*1000:.1f} mm, entrance {(self.extension+.100)*1000:.1f} mm above rack base; base stays on table')
         self.attachment='unknown'
@@ -95,7 +105,7 @@ class RackPerception(Node):
         self.net=None;self.warned=0
         if self.mode=='yolo' and self.model:
             self.net=cv2.dnn.readNetFromONNX(self.model)
-        elif self.mode not in ('preset','yolo','colour'):raise ValueError('rack_pose_mode must be preset, colour or yolo')
+        elif self.mode not in ('preset','yolo','colour_edges'):raise ValueError('rack_pose_mode must be preset, colour_edges or yolo')
         self.get_logger().info('Rack localisation method: '+self.mode)
         self.timer=self.create_timer(.5,self.detect)
     def search_region(self,msg):
@@ -113,12 +123,17 @@ class RackPerception(Node):
         publisher.publish(msg)
     @staticmethod
     def stamp(m):return m.header.stamp.sec*10**9+m.header.stamp.nanosec
-    def draw_geometry(self,image,pose,pixels,scores,k,d,base,parked,colour=(40,230,40)):
-        for i,(p,s) in enumerate(zip(pixels,scores)):
-            if s>=.5:cv2.circle(image,tuple(np.rint(p).astype(int)),4,(0,200,255),2);cv2.putText(image,str(i),tuple(np.rint(p+[5,-5]).astype(int)),0,.5,(0,200,255),1)
+    def draw_geometry(self,image,pose,pixels,scores,k,d,base,parked,colour=(40,230,40),observed_edges=None):
+        if observed_edges is None:
+            for i,(p,s) in enumerate(zip(pixels,scores)):
+                if s>=.5:cv2.circle(image,tuple(np.rint(p).astype(int)),4,(0,200,255),2);cv2.putText(image,str(i),tuple(np.rint(p+[5,-5]).astype(int)),0,.5,(0,200,255),1)
+        else:
+            for p in observed_edges:cv2.circle(image,tuple(np.rint(p).astype(int)),2,(0,255,80),-1)
+            cv2.putText(image,'green dots: measured outer edges; outlines/circle: CAD', (12,image.shape[0]-12),0,.45,(0,255,80),1,cv2.LINE_AA)
         cam=np.linalg.inv(base)@pose
         projected=cv2.projectPoints(self.cad[:4],cv2.Rodrigues(cam[:3,:3])[0],cam[:3,3],k,d)[0].reshape(-1,2)
-        for point in np.rint(projected).astype(int):cv2.drawMarker(image,tuple(point),colour,cv2.MARKER_CROSS,12,2)
+        if observed_edges is None:
+            for point in np.rint(projected).astype(int):cv2.drawMarker(image,tuple(point),colour,cv2.MARKER_CROSS,12,2)
         angles=np.linspace(0,2*np.pi,100)
         height=self.extension+(.108+self.clearance if parked else .100)
         for radius in ((.021,.0415) if parked else (.0275,.041)):
@@ -136,10 +151,11 @@ class RackPerception(Node):
         if self.mode=='preset' or not self.rgb:return
         colour=self.rgb[-1]
         if self.stamp(colour)==self.last:return
-        image=None;coarse_valid=False;expected_overview=False
+        image=None;coarse_valid=False;expected_overview=False;observed_edges=None
+        colour_mode=self.mode=='colour_edges'
         try:
             if self.mode=='yolo' and self.net is None:raise ValueError('Set rack_model to the trained five-keypoint YOLOv8 ONNX file')
-            colour,depth,tf=ready_rgbd(self.rgb,self.depth,self.info,self.buf,self.get_clock().now().nanoseconds,self.last,require_depth=self.mode!='colour')
+            colour,depth,tf=ready_rgbd(self.rgb,self.depth,self.info,self.buf,self.get_clock().now().nanoseconds,self.last,require_depth=not colour_mode)
             self.last=self.stamp(colour)
             image=self.bridge.imgmsg_to_cv2(colour,'bgr8').copy()
             raw_image=image.copy()
@@ -152,22 +168,22 @@ class RackPerception(Node):
                 metric=self.bridge.imgmsg_to_cv2(depth).astype(np.float32)
                 if depth.encoding=='16UC1':metric*=.001
                 if metric.shape!=image.shape[:2]:metric=None
-            if self.mode!='colour' and metric is None:raise ValueError('Rack requires registered metric depth matching RGB dimensions')
+            if not colour_mode and metric is None:raise ValueError('Rack requires registered metric depth matching RGB dimensions')
             seed=self.search_centre
-            landmark_pose=None;pad_error=0.
-            if self.mode=='colour':
-                masks=colour_masks(raw_image,self.colour_settings)
-                for name,mask in masks.items():
-                    tint=np.array([40,230,40] if name=='green' else [25,140,245])
-                    image[mask>0]=(.6*image[mask>0]+.4*tint).astype(np.uint8)
-                landmark_pose,pixels,pad_error=colour_rack_pose(raw_image,self.cad,k,d,base,self.table_z,self.colour_settings,masks)
+            landmark_pose=None;fit_error=0.
+            if colour_mode:
+                landmark_pose,pixels,fit_error,edge_count,observed_edges,edge_ids=colour_rack_edges(
+                    raw_image,k,d,base,self.table_z,self.colour_settings,self.edge_settings,self.extension)
                 scores=np.isfinite(pixels).all(1).astype(float)
                 if seed is not None and np.linalg.norm(landmark_pose[:2,3]-seed[:2])>.10:
                     raise ValueError('Coloured rack moved outside acquired search region; reacquire from overview')
                 box=rack_search_box(landmark_pose[:3,3],k,d,base,self.table_z,image.shape,upper_extension=self.extension)
-                depth_status=verify_colour_depth(metric,pixels,k,d,base,self.table_z+self.cad[0,2],self.colour_settings['pad_size_m'])
+                # RGB supplies the survey target. Consistent contradictory depth
+                # vetoes fine acquisition while allowing a better survey view.
                 self.publish_pose(self.coarse_pub,landmark_pose,colour,.02);coarse_valid=True
-                self.draw_geometry(image,landmark_pose,pixels,scores,k,d,base,self.attachment=='detached',colour=(60,210,255))
+                self.draw_geometry(image,landmark_pose,pixels,scores,k,d,base,self.attachment=='detached',colour=(60,210,255),observed_edges=observed_edges)
+                depth_status=verify_colour_depth(metric,pixels,k,d,base,self.table_z+self.cad[0,2],
+                    self.edge_settings['strip_width_m'],sample_label='edges')
             elif seed is None:
                 # One inference per fresh frame. Search camera headings on a
                 # miss, then retain the successful heading for stable tracking.
@@ -193,7 +209,7 @@ class RackPerception(Node):
             # Geometry uses the original RGB-D, never the annotated image.
             if self.attachment not in ('attached','detached'):raise ValueError('Waiting for a known tool attachment state')
             parked=self.attachment=='detached'
-            if self.mode=='colour':
+            if colour_mode:
                 if base[2,2]>-.94 or base[2,3]-self.table_z>.60:
                     expected_overview=True
                     raise ValueError('Colour overview acquired; fine pose requires a close near-vertical survey')
@@ -205,12 +221,12 @@ class RackPerception(Node):
                 fine_box[:2]-=padding;fine_box[2:]+=2*padding
                 pose,rim_error=fine_rack_pose(metric,fine_box,k,d,base,self.table_z,parked,self.clearance,image=raw_image,depth_bias=bias,upper_extension=self.extension)
             if (self.get_clock().now().nanoseconds-self.last)>1.e9:raise ValueError('Rack inference too slow; frame is stale')
-            self.publish_pose(self.pub,pose,colour,max(.0007,rim_error,pad_error))
+            self.publish_pose(self.pub,pose,colour,max(.0007,rim_error,fit_error))
             if seed is not None:
                 self.publish_pose(self.coarse_pub,pose,colour,.02);coarse_valid=True
-            self.draw_geometry(image,pose,pixels,scores,k,d,base,parked)
-            if self.mode=='colour':
-                text=f'RACK FINE | colour {int(scores.sum())}/4 pads | fit {pad_error*1000:.2f}mm | {depth_status} | CAD circle'
+            self.draw_geometry(image,pose,pixels,scores,k,d,base,parked,observed_edges=observed_edges)
+            if self.mode=='colour_edges':
+                text=f'RACK FINE | edges {edge_count}/4 + orange L | fit {fit_error*1000:.2f}mm | {depth_status} | CAD entrance'
             else:
                 method='geometry search' if seed is not None else 'YOLO + geometry'
                 text=f'RACK FINE | {"parked flange" if parked else "empty rim"} | {method} | rim {rim_error*1000:.2f}mm | bias {bias*1000:+.1f}mm'

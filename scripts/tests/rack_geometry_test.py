@@ -6,14 +6,46 @@ from pathlib import Path
 import cv2
 import numpy as np
 import yaml
+import csv
+import os
 
 ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT/'src/dental_perception'))
 from dental_perception.rack_geometry import matrix,grounded_pose,decode_pose_output,refine_entrance,fine_rack_pose,coarse_rack_pose,select_rack_candidate,table_depth_bias,lid_screw_yaw,rack_search_box,unrotate_candidates,RackAmbiguous
-from dental_perception.rack_colour import colour_rack_pose,colour_masks,verify_colour_depth
+from dental_perception.rack_colour import colour_masks
 
 
 class RackGeometryTest(unittest.TestCase):
+    def tape_samples(self):
+        with (ROOT/'src/dental_perception/test/data/tape_colours.csv').open() as stream:
+            return list(csv.DictReader(stream))
+    def test_labelled_camera_colours_and_backgrounds(self):
+        settings=yaml.safe_load((ROOT/'src/dental_description/config/rack.yaml').read_text())['colour_features']
+        for row in self.tape_samples():
+            image=np.full((15,15,3),[int(row[c]) for c in ('blue','green','red')],np.uint8)
+            masks=colour_masks(image,settings)
+            for colour in ('green','orange'):
+                self.assertEqual(bool(masks[colour][7,7]),row['label']==colour,(row['name'],colour))
+    @unittest.skipUnless(os.environ.get('DENTAL_TAPE_IMAGE_DIR'),'Set DENTAL_TAPE_IMAGE_DIR for original, external camera captures')
+    def test_recorded_pads_remain_complete_and_separate_from_plastic(self):
+        settings=yaml.safe_load((ROOT/'src/dental_description/config/rack.yaml').read_text())['colour_features']
+        cached={}
+        for row in self.tape_samples():
+            if row['image']=='synthetic':continue
+            if row['image'] not in cached:
+                path=Path(os.environ['DENTAL_TAPE_IMAGE_DIR'])/row['image'];image=cv2.imread(str(path))
+                self.assertIsNotNone(image,str(path))
+                masks=colour_masks(image,settings)
+                cached[row['image']]=(masks,{c:cv2.connectedComponentsWithStats(m)[1:3] for c,m in masks.items()})
+            masks,components=cached[row['image']];x,y=int(row['x']),int(row['y'])
+            for colour,mask in masks.items():
+                coverage=np.count_nonzero(mask[y-4:y+5,x-4:x+5])/81
+                if row['label']==colour:
+                    self.assertGreaterEqual(coverage,.9,(row['name'],colour,coverage))
+                    labels,stats=components[colour];component=labels[y,x]
+                    self.assertGreater(component,0,row['name'])
+                    self.assertLess(max(stats[component,2:4]),70,(row['name'],stats[component]))
+                else:self.assertLessEqual(coverage,.05,(row['name'],colour,coverage))
     def setUp(self):
         self.cad=np.array(yaml.safe_load((ROOT/'src/dental_description/config/rack.yaml').read_text())['keypoints_m'])
         self.k=np.array([[900.,0,480],[0,900,360],[0,0,1]])
@@ -38,96 +70,19 @@ class RackGeometryTest(unittest.TestCase):
         rng=np.random.default_rng(42);good=depth>0
         depth[good]+=rng.normal(0,.0005,good.sum())
         return depth.reshape(720,960),[230,80,540,510]
-    def colour_image(self,image=None,omit=(),brightness=1.,pad_dimensions=(.008,.008)):
-        image=np.full((720,960,3),180,np.uint8) if image is None else image.copy()
-        cam=np.linalg.inv(self.camera)@self.rack
-        for i,point in enumerate(self.cad[:4]):
-            if i in omit:continue
-            half_x,half_y=np.asarray(pad_dimensions)/2
-            square=point+np.array([[-half_x,-half_y,0],[half_x,-half_y,0],[half_x,half_y,0],[-half_x,half_y,0]])
-            pixels=cv2.projectPoints(square,cv2.Rodrigues(cam[:3,:3])[0],cam[:3,3],self.k,self.d)[0]
-            colour=np.array([25,140,245] if i==2 else [35,200,35])*brightness
-            cv2.fillConvexPoly(image,np.rint(pixels).astype(np.int32),tuple(int(x) for x in colour))
-        return image
-    def colour_fit(self,image):
+    def test_red_orange_hue_wrap_and_reflective_tape(self):
         settings=yaml.safe_load((ROOT/'src/dental_description/config/rack.yaml').read_text())['colour_features']
-        return colour_rack_pose(image,self.cad,self.k,self.d,self.camera,0.,settings)
-    def test_colour_pose_rotation_brightness_and_offcentre_view(self):
-        for yaw in [-2.7,-1.2,0.,.7,1.6,3.14]:
-            self.rack=matrix([.42,.12,0],[0,0,np.sin(yaw/2),np.cos(yaw/2)])
-            for brightness in [.4,1.]:
-                with self.subTest(yaw=yaw,brightness=brightness):
-                    pose,pixels,error=self.colour_fit(self.colour_image(brightness=brightness))
-                    self.assertLess(np.linalg.norm(pose[:2,3]-self.rack[:2,3]),.001)
-                    angle=np.arctan2(pose[1,0],pose[0,0])-yaw
-                    self.assertLess(abs(np.arctan2(np.sin(angle),np.cos(angle))),np.deg2rad(1.))
-                    self.assertEqual(np.isfinite(pixels).all(1).sum(),4)
-    def test_colour_one_green_occlusion_keeps_identified_pose(self):
-        for omitted in [0,1,3]:
-            pose,pixels,_=self.colour_fit(self.colour_image(omit=[omitted]))
-            self.assertLess(np.linalg.norm(pose[:2,3]-self.rack[:2,3]),.001)
-            self.assertEqual(np.isfinite(pixels).all(1).sum(),3)
-    def test_hand_cut_large_rectangular_patches_preserve_metric_pose(self):
-        for dimensions in [(.025,.018),(.018,.025),(.030,.020)]:
-            for yaw in [0.,.7,2.2]:
-                self.rack=matrix([.42,.12,0],[0,0,np.sin(yaw/2),np.cos(yaw/2)])
-                pose,pixels,_=self.colour_fit(self.colour_image(pad_dimensions=dimensions))
-                self.assertLess(np.linalg.norm(pose[:2,3]-self.rack[:2,3]),.001)
-                self.assertEqual(np.isfinite(pixels).all(1).sum(),4)
-    def test_recommended_eight_mm_pads_at_overview_and_survey(self):
-        for height in [.69,.40]:
-            self.camera[2,3]=height
-            for yaw in [-.8,0.,1.4]:
-                self.rack=matrix([.42,.12,0],[0,0,np.sin(yaw/2),np.cos(yaw/2)])
-                pose,pixels,_=self.colour_fit(self.colour_image(pad_dimensions=(.008,.008)))
-                self.assertEqual(np.isfinite(pixels).all(1).sum(),4)
-                self.assertLess(np.linalg.norm(pose[:2,3]-self.rack[:2,3]),.001)
-    def test_large_patches_cannot_hide_wrong_centre_spacing(self):
-        self.cad[2,0]+=.012;image=self.colour_image(pad_dimensions=(.025,.018));self.cad[2,0]-=.012
-        with self.assertRaisesRegex(ValueError,'spacing'):
-            self.colour_fit(image)
-    def test_oversized_coloured_regions_are_still_rejected_with_diagnostics(self):
-        with self.assertRaisesRegex(ValueError,'size.*rejects.*mask pixels'):
-            self.colour_fit(self.colour_image(pad_dimensions=(.045,.045)))
-    def test_colour_orange_is_required_for_orientation(self):
-        with self.assertRaisesRegex(ValueError,'need orange'):
-            self.colour_fit(self.colour_image(omit=[2]))
-    def test_colour_white_jaw_and_black_tool_are_not_tape_pads(self):
-        for value in [0,180,255]:
-            with self.assertRaisesRegex(ValueError,'need orange'):
-                self.colour_fit(np.full((720,960,3),value,np.uint8))
-    def test_colour_wrong_pad_spacing_is_rejected(self):
-        self.cad[2,0]+=.012;image=self.colour_image();self.cad[2,0]-=.012
-        with self.assertRaisesRegex(ValueError,'spacing'):
-            self.colour_fit(image)
-    def test_colour_two_identified_racks_are_ambiguous(self):
-        image=self.colour_image();self.rack[0,3]-=.18
-        image=self.colour_image(image)
-        with self.assertRaisesRegex(ValueError,'ambiguous'):
-            self.colour_fit(image)
-    def test_colour_depth_is_optional_but_strong_height_disagreement_is_rejected(self):
-        depth,_=self.depth_fixture();pose,pixels,_=self.colour_fit(self.colour_image())
-        self.assertIn('unavailable',verify_colour_depth(None,pixels,self.k,self.d,self.camera,.0688,.008))
-        self.assertIn('sparse',verify_colour_depth(np.zeros_like(depth),pixels,self.k,self.d,self.camera,.0688,.008))
-        self.assertIn('depth',verify_colour_depth(depth,pixels,self.k,self.d,self.camera,.0688,.008))
-        depth[depth>0]-=.020
-        with self.assertRaisesRegex(ValueError,'height disagreement'):
-            verify_colour_depth(depth,pixels,self.k,self.d,self.camera,.0688,.008)
-    def test_colour_depth_tolerates_small_stereo_bias(self):
-        depth,_=self.depth_fixture();_,pixels,_=self.colour_fit(self.colour_image())
-        depth[depth>0]-=.006
-        self.assertIn('depth',verify_colour_depth(depth,pixels,self.k,self.d,self.camera,.0688,.008))
-    def test_colour_parked_black_tool_leaves_pad_pattern_visible(self):
-        image,depth,box=self.black_flange_fixture();image=self.colour_image(image)
-        pose,_,_=self.colour_fit(image)
-        self.assertLess(np.linalg.norm(pose[:2,3]-self.rack[:2,3]),.001)
-    def test_colour_offcentre_camera_headings(self):
-        for dx,dy in [(-.12,-.10),(-.12,.10),(.12,-.10),(.12,.10)]:
-            self.camera=matrix([.4+dx,.1+dy,.6],[1,0,0,0])
-            co,si=np.cos(.8),np.sin(.8)
-            self.camera[:3,:3]=np.array([[co,-si,0],[si,co,0],[0,0,1]])@self.camera[:3,:3]
-            pose,_,_=self.colour_fit(self.colour_image())
-            self.assertLess(np.linalg.norm(pose[:2,3]-self.rack[:2,3]),.001)
+        # D435 capture includes red/pink H=170..179 and orange H=0..8;
+        # reflective pads fall below the previous saturation threshold of 150.
+        hsv=np.array([[[170,105,170],[179,180,155],[0,156,152],[8,190,180],
+                       [60,180,160],[25,160,180],[0,0,245]]],np.uint8)
+        image=cv2.cvtColor(hsv,cv2.COLOR_HSV2BGR)
+        image=np.repeat(np.repeat(image,9,axis=0),9,axis=1)
+        masks=colour_masks(image,settings)
+        self.assertEqual(masks['orange'][4,4::9].tolist(),[255,255,255,255,0,0,0])
+        self.assertEqual(masks['green'][4,4::9].tolist(),[0,0,0,0,255,0,0])
+        invalid=dict(settings,orange_hsv_lower=[165,260,60])
+        with self.assertRaisesRegex(ValueError,'HSV'):colour_masks(image,invalid)
     def test_depth_fit_independent_of_bad_learned_keypoints(self):
         for yaw in [0.,.7,1.57,2.5,3.14,-2.2]:
             self.rack=matrix([.42,.12,0],[0,0,np.sin(yaw/2),np.cos(yaw/2)])
@@ -293,16 +248,15 @@ class RackGeometryTest(unittest.TestCase):
     def test_table_plane_cannot_become_rack(self):
         depth,box=self.depth_fixture();depth[depth>0]=.6
         with self.assertRaisesRegex(ValueError,'height'):fine_rack_pose(depth,box,self.k,self.d,self.camera,0.)
-    def mesh_depth_fixture(self,parked,extension=0.):
+    def mesh_depth_fixture(self,parked):
         import struct
         def load(path):
             raw=path.read_bytes();count=struct.unpack_from('<I',raw,80)[0]
             dtype=np.dtype([('n','<f4',3),('v','<f4',(3,3)),('a','<u2')])
             return np.frombuffer(raw,dtype=dtype,offset=84,count=count)['v'].astype(float)*.001
         triangles=load(ROOT/'src/dental_description/meshes/Tool_rack.stl')
-        triangles[:,:,2]+=extension
         if parked:
-            tool=load(ROOT/'src/dental_description/meshes/end_effector_v7/tool.stl')+[.00985,0,.190+extension]
+            tool=load(ROOT/'src/dental_description/meshes/end_effector_v7/tool.stl')+[.00985,0,.1956]
             triangles=np.concatenate([triangles,tool])
         # Exact downward visibility: paint actual horizontal mesh faces back to
         # front. This exposes occlusion hidden by the ideal annulus fixture.
@@ -322,16 +276,16 @@ class RackGeometryTest(unittest.TestCase):
             for parked in [False,True]:
                 with self.subTest(yaw=yaw,parked=parked):
                     depth,box=self.mesh_depth_fixture(parked)
-                    fitted,_=fine_rack_pose(depth,box,self.k,self.d,self.camera,0.,parked)
+                    fitted,_=fine_rack_pose(depth,box,self.k,self.d,self.camera,0.,parked,upper_extension=.0056)
                     self.assertLess(np.linalg.norm(fitted[:2,3]-self.rack[:2,3]),.001)
                     actual=np.arctan2(fitted[1,0],fitted[0,0])
                     self.assertLess(abs(np.arctan2(np.sin(actual-yaw),np.cos(actual-yaw))),np.deg2rad(1.))
     def test_parked_flange_cannot_be_accepted_as_an_empty_rack(self):
         depth,box=self.mesh_depth_fixture(True)
-        with self.assertRaises(ValueError):fine_rack_pose(depth,box,self.k,self.d,self.camera,0.,False)
+        with self.assertRaises(ValueError):fine_rack_pose(depth,box,self.k,self.d,self.camera,0.,False,upper_extension=.0056)
     def test_internal_spacer_moves_upper_surfaces_but_keeps_rack_origin_on_table(self):
         for parked in [False,True]:
-            depth,box=self.mesh_depth_fixture(parked,.0056)
+            depth,box=self.mesh_depth_fixture(parked)
             fitted,_=fine_rack_pose(depth,box,self.k,self.d,self.camera,0.,parked,upper_extension=.0056)
             self.assertEqual(fitted[2,3],0.)
             self.assertLess(np.linalg.norm(fitted[:2,3]-self.rack[:2,3]),.0015)
@@ -348,7 +302,7 @@ class RackGeometryTest(unittest.TestCase):
             box=rack_search_box(self.rack[:3,3],self.k,self.d,self.camera,0.,(720,960,3))
             for parked in [False,True]:
                 depth,_=self.mesh_depth_fixture(parked)
-                fitted,_=fine_rack_pose(depth,box,self.k,self.d,self.camera,0.,parked)
+                fitted,_=fine_rack_pose(depth,box,self.k,self.d,self.camera,0.,parked,upper_extension=.0056)
                 self.assertLess(np.linalg.norm(fitted[:2,3]-self.rack[:2,3]),.0015)
                 self.assertLess(abs(np.arctan2(fitted[1,0],fitted[0,0])-.7),np.deg2rad(1.))
     def test_grounded_rotated_fit(self):
@@ -361,12 +315,13 @@ class RackGeometryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'four visible'):grounded_pose(self.pixels,[1,1,1,0,0],self.cad,self.k,self.d,self.camera)
     def test_configured_lid_fasteners_match_mesh_recesses(self):
         import struct
-        raw=(ROOT/'docs/R11_motorised_rack_1station_full.stl').read_bytes()
+        raw=(ROOT/'docs/tool_rack1_with_spacer.stl').read_bytes()
+        self.assertEqual(raw,(ROOT/'src/dental_description/meshes/Tool_rack.stl').read_bytes())
         count=struct.unpack_from('<I',raw,80)[0]
         dtype=np.dtype([('n','<f4',3),('v','<f4',(3,3)),('a','<u2')])
         vertices=np.unique(np.frombuffer(raw,dtype=dtype,offset=84,count=count)['v'].reshape(-1,3),axis=0)*.001
         for point in self.cad[:4]:
-            at_level=vertices[abs(vertices[:,2]-point[2])<1e-7]
+            at_level=vertices[abs(vertices[:,2]-point[2]-.0056)<1e-7]
             radius=np.linalg.norm(at_level[:,:2]-point[:2],axis=1)
             self.assertGreaterEqual(np.count_nonzero(abs(radius-.00325)<1e-6),24)
             self.assertAlmostEqual(point[2],.0688)

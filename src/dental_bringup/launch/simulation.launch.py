@@ -18,6 +18,7 @@ def generate_launch_description():
     cameras = Node(
         package="dental_bringup", executable="simulation_cameras.py", output="screen",
         parameters=[{
+            "jaw_localization": LaunchConfiguration("jaw_localization"),
             "scenario": LaunchConfiguration("scenario"),
             "workcell_config": LaunchConfiguration("workcell_config"),
             "tool_geometry_file": LaunchConfiguration("tool_geometry_file"),
@@ -27,6 +28,7 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument("ros_domain_id", default_value="96"),
         DeclareLaunchArgument("treatment_mode", default_value="noncontact", choices=["noncontact", "brush_rehearsal", "brush"]),
+        DeclareLaunchArgument("jaw_localization", default_value="colour_edges", choices=["colour_edges", "aruco"]),
         DeclareLaunchArgument("scenario", default_value="persistent", choices=["persistent", "clean"]),
         DeclareLaunchArgument("launch_rviz", default_value="true", choices=["true", "false"]),
         DeclareLaunchArgument("pickup_before_cleaning", default_value="true", choices=["true", "false"]),
@@ -44,6 +46,7 @@ def generate_launch_description():
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(str(share / "launch/fake_workflow.launch.py")),
             launch_arguments={
+                "jaw_localization": LaunchConfiguration("jaw_localization"),
                 "enable_perception": "true",
                 "enable_tool_return": LaunchConfiguration("enable_tool_return"),
                 "pickup_before_cleaning": LaunchConfiguration("pickup_before_cleaning"),

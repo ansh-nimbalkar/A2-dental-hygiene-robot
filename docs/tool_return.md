@@ -3,7 +3,7 @@
 Set `enable_tool_return:=true` to run the complete rack/cleaning cycle. It now
 starts with an **empty arm and a tool parked/clamped in the rack**:
 
-1. Overview → fresh four-marker jaw acquisition and coarse colour rack acquisition.
+1. Overview → fresh keyed-edge jaw acquisition and coarse colour rack acquisition.
 2. Hold the accepted jaw pose → survey above the rack → fresh colour/depth verification.
 3. Fixed-orientation axial empty insertion → key LOCK → rack OPEN → lift.
 4. Proceed directly to jaw inspection and the existing cleaning/reinspection loop.
@@ -23,69 +23,246 @@ inspection or servo faults stop the sequence. `pickup_before_cleaning:=false`
 retains the earlier attached-start, return-only cycle. Disabling `enable_tool_return`
 retains the established jaw-only pipeline.
 
-## Colour tape localisation (default on real hardware)
+## Coloured edge localisation (default)
 
-`rack_localization:=colour` uses OpenCV HSV masks, with no model or training.
-Use four uniform **8 × 8 mm matte, flat tape squares**, centred over the **outer
-lid screw recesses**, not the inner pattern. Seen from above with the motor/CAD
-+X side to the right:
+Both jaw and rack now use `colour_edges`; square-pad pose estimation has been
+removed. Remove the previous pads when fitting the new strips. No YOLO model or
+new camera calibration is needed. Existing intrinsics, camera-to-tool TF, support
+height, tooth frames, docking clocking and supervisor cycle remain unchanged.
+The four ArUco cards remain available for a separate camera verification test;
+`jaw_localization:=aruco` is retained for that purpose.
 
-```text
-                       CAD +Y
-    GREEN (3)                       ORANGE (2)
-           circular entrance
-    GREEN (0)                       GREEN (1)       motor / CAD +X →
+### Rack placement
+
+Follow the [upper-lid drawing](rack_edge_pattern.svg). Viewed from above with the
+motor/CAD +X to the right and +Y up:
+
+- Fit **5 mm green strips** along all four straight edges of the **105 × 112 mm
+  upper lid**. Align each tape's outer edge flush with the lid edge.
+- At the **upper-right (+X,+Y)** corner, replace both strip ends with a single-layer
+  **orange L**, with **15 mm long, 5 mm wide arms**. Butt joins, no tape stacks.
+- Keep the circular rim, entrance, gripper and seating faces clear. The raised rim
+  or parked flange may hide the middle of the left strip. Leave that section clear
+  where the flat lid ends; do not put tape on the raised rim or lower base.
+
+### Jaw placement
+
+Follow the [jaw placement drawing](jaw_edge_pattern.svg). Central/front teeth face
++Y (up in the drawing). The wide base section is **188 × 53.7 mm**; the narrow
++Y/−Y locating tabs are excluded from this rectangle.
+
+- Fit **5 mm orange strips** along the four straight edges of the wide section,
+  with the outer tape edge flush to the plate edge.
+- At the **front-left (−X,+Y)** corner, replace the orange ends with a **green L**:
+  **15 mm arms, 5 mm width**, one layer.
+- Leave a **44 mm central gap in the front strip** (22 mm each side of centre)
+  to clear the raised arch foot and front tab. Leave a **12 mm central gap at the
+  rear tab**. Continue along the same straight edge; do not trace around tabs. Keep the teeth, arch and flat white reference areas
+  clear; do not wrap tape up a tooth or around the plate side walls.
+
+### Placement tolerance and detection behaviour
+
+Aim for 5 mm width and 15 mm key arms. Offline tests cover 4–6 mm width, small
+outer-edge inconsistencies and short glare gaps. Edge alignment determines the
+pose; strip-centre spacing no longer does. Use flat matte tape. If using the
+existing glossy tape, lightly and uniformly abrade a spare P400 sample first;
+retain saturated colour and avoid grey/patchy sanding. The shared colour masks
+include the observed cyan-green and red/pink shifts under the lab D435.
+
+Each pose needs **at least three measured edge spans and its orientation L**.
+One hidden edge is allowed. Wrong dimensions, conflicting outlines, missing keys
+and coherent depth contradictions remain invalid. Depth never raises or tilts a
+fixture off its configured support. Rack RGB provides the survey target; fresh
+strip-interior depth is a consistency check, with no circular depth-fit requirement.
+Jaw overview can acquire strong edge geometry with sparse depth. At close range,
+three consistent independent white-base depth patches are required for
+`inspection_ready`; an isolated fourth bad patch is excluded. Common depth bias
+is diagnostic: at most 25 mm in overview and 12 mm at inspection. It does not
+change TF or rewrite camera calibration. Crown-depth inspection retains its
+separate checks.
+
+Brief jaw edge occlusion holds the accepted scene until the existing **1.5 second**
+watchdog expires. It sends no new pose, does not refresh the acquisition timestamp
+and cannot authorise a fresh acquisition. Contradictory depth/ambiguous geometry
+invalidates tracking. Stable reacquisition and the secured cycle snapshot remain
+in place. A physical displacement requires new settled observations.
+`JawTracking.edge_localisation=true` identifies edge counts in the existing
+`marker_count` field; three spans suffice in edge mode, while ArUco acquisition
+still requires its configured marker count.
+
+### Offline and lab checks
+
+```bash
+source scripts/source_ros.sh --underlays-only
+colcon build --symlink-install --packages-up-to dental_bringup
+source scripts/source_ros.sh
+build/dental_perception/vision_test
+/usr/bin/python3 scripts/tests/rack_edges_test.py
 ```
 
-| Pad | Colour | Centre X/Y, mm from entrance axis |
-| --- | --- | --- |
-| 0 | green | −27, −52 |
-| 1 | green | +70, −52 |
-| 2 | bright orange | +70, +52 |
-| 3 | green | −27, +52 |
+The normal simulation launch now renders the jaw edge pattern:
 
-The original 8 mm squares and larger hand-cut rectangular patches are supported.
-`pad_min_size_m`/`pad_max_size_m` admit 4..35 mm dimensions; the approximately
-25×18 mm patches in the phone reference fall within that range. Compactness and
-CAD centre-spacing checks still reject background regions. `pad_size_m=0.008`
-keeps depth verification sampling near each patch centre; it no longer restricts
-the whole patch to an 8 mm square. Reject messages separate mask, size and shape
-counts. The phone check verifies colours/sizes after plane rectification, not
-real-camera calibration or robot-frame pose.
+```bash
+ros2 launch dental_bringup simulation.launch.py \
+  allow_fake_execution:=true enable_tool_return:=true
+```
 
-Keep tape taut across each recess, without dipping into it or wrapping over the
-edge. Centre each pad within about 1 mm. Leave the entrance, flange seating rim
-and gripper clear. No circular tape outline is required; the parked flange can
-hide one. All pads share the lid datum, currently 74.4 mm above the base including
-the spacer. These positions remain outside the parked flange.
+Use domain 96 in another sourced terminal for the usual RunCycle action. Fake
+rack placement remains preset; the offline rack projection/callback tests exercise
+its RGB edge detector. A normal full fake cycle therefore verifies new jaw edges
+and existing tool exchange coordination, not physical rack perception accuracy.
 
-At least three pads including orange must be visible; four are preferred. The mask
-rejects white jaw/black tool regions and wrong-sized blobs. Proper rigid pattern
-matching identifies the CAD axes and rejects multiple matching racks. The colour
-pattern supplies both XY and yaw from the known lid plane, camera intrinsics and
-exposure-time robot TF. It also determines the CAD entrance axis, including when
-the parked tool hides the opening. There is no required circular depth fit.
-Fresh registered depth checks the flat pad interiors as a verification layer:
-sparse/noisy returns are diagnostic; at least three well-supported pads consistently
-disagreeing with the expected height by more than 12 mm reject the measurement.
-The overlay reports the depth residual. This is deliberately a broad consistency
-check, not a claim of 12 mm docking precision. Accurate placement, calibrated
-camera mounting and the table datum remain necessary. Fresh RGB/TF, stable
-observations and existing motion/servo interlocks remain active.
+At the next lab session, use the existing station-specific real launch with
+`allow_real_execution:=false`. Both localisers default to `colour_edges`; remove
+any old `jaw_localization:=colour` or `rack_localization:=colour` arguments. Keep
+all existing camera/robot calibration inputs. Restart running nodes after this
+build, since the tracking message has one new field.
 
-RViz's **Tool rack - colour and geometry** image tints the detected masks, labels
-the matched pads 0–3 and draws the **CAD-projected** lid, circle and motor axis
-(amber overview, green accepted fine pose). The circle is not a measured contour. Check it
-with both an empty rack and a parked tool before enabling exchange motion.
-HSV bounds and pad colours are in `colour_features` in `rack.yaml`; restart after
-editing. Saturated green and orange tape must be distinct under the lab lighting.
+RViz **Jaw localisation** and **Tool rack - colour and geometry** distinguish green
+measured samples from projected CAD outlines; the entrance circle is a CAD
+projection. Check several settled camera views with the jaw fixed, and the rack
+empty and occupied. Projections should stay on the same physical boundaries.
+Then test services at overview and the manually established close rack survey:
 
-The existing `real_workflow.launch.py` uses colour by default; no `rack_model` is
-needed. `rack_localization:=yolo rack_model:=/path/to/best.onnx` retains the previous
-method for comparison. Simulation retains its preset rack and existing complete
-cycle. Synthetic colour tests cover camera/rack rotations, brightness, occlusion,
-incorrect spacing, ambiguous layouts, a parked tool and absent/noisy depth. Physical
-tape detection and mechanical docking still need lab verification.
+```bash
+ros2 topic echo /dental/perception/jaw_tracking --once
+ros2 topic echo /dental/workcell/jaw_stable --once
+ros2 service call /dental/workcell/acquire_rack_coarse std_srvs/srv/Trigger '{}'
+ros2 service call /dental/workcell/acquire_rack std_srvs/srv/Trigger '{}'
+ros2 topic echo /dental/workcell/rack_stable --once
+```
+
+The services send no motion or servo commands. Verify projections and repeatable
+localisation before enabling tool insertion or contact. Synthetic tests exercise
+software behaviour, not measured physical accuracy.
+
+## Fixture support and close-view refinement
+
+
+**Mousepad.** Measure width, length, loaded thickness, centre XY and yaw in
+`base_link`. Put both fixtures fully on one flat pad. In your lab `workcell.yaml`,
+append `fixture_mat` to `dental_workcell.ros__parameters.object_ids` and add
+a box under `objects`. This **simulation example** shows a 600 × 700 × 3 mm pad
+on a table whose top is Z = 0. Replace the dimensions and pose with the lab measurements.
+
+```yaml
+fixture_mat:
+  enabled: true
+  geometry_type: box
+  dimensions_m: [0.60, 0.70, 0.003]
+  position_m: [0.50, -0.05, 0.0015]
+  orientation_xyzw: [0.0, 0.0, 0.0, 1.0]
+```
+
+Use centre Z = tabletop top + half the loaded thickness. For yaw θ use
+`[0, 0, sin(θ/2), cos(θ/2)]`. Integrated bringup uses the box top for both
+localisers and both fixtures' starting heights. MoveIt displays the pad, and
+live jaw/rack footprint checks use its edges. For a separate perception-only
+launch, pass `table_height_m:=<pad top in base_link metres>`.
+The current lab profiles use the bare table. Thin double-sided tape is also
+suitable when its installed height is negligible. If a soft pad rocks or tilts
+under the tool, use the rigid setup.
+
+The supervisor holds the settled overview jaw while acquiring the rack and
+picking up the tool. After moving above the jaw it publishes
+`REFINING_JAW_AT_INSPECTION`, unlocks localisation and waits for three newly
+settled close-view observations. `JawTracking.inspection_ready` must be true
+before the scene is locked again and tooth inspection/treatment proceeds.
+Settling requires three poses agreeing with the newest sample from a window of
+five, spanning at least 0.8 seconds. Invalid geometry or stale input still clears
+acquisition. Inspection's base-depth datum likewise requires three coherent
+patches; one isolated bad patch is excluded, while a two-versus-two disagreement
+is rejected. The common close-view depth-bias limit is 12 mm.
+Inspection also checks whether the raised crowns share a different stereo-depth
+bias from the flat base. A crown datum needs at least three separated crowns
+spanning 20 mm, a 60% majority of the requested teeth and a coherent depth fit.
+Its difference from the independently validated base datum is limited to 6 mm
+(or less for a tighter configured tolerance); the 9 mm lower arch support must
+still fail. Normal-depth tolerance and stability gates remain in place. This shared datum affects
+depth validation only: tooth TFs, raw cloud and CAD brush targets remain fixed.
+The inspection overlay reports both base and crown datums and their support counts.
+With a verified shared crown datum, an entirely bright, unmarked tooth may use
+5% crown-depth coverage (at least six fused bright samples) to establish presence.
+The usual stained-tooth gate remains 15% coverage. A sparse exception is now
+available only with the independently validated base and shared crown datum:
+at least six observed bright samples must span both crown directions, cover a
+convex hull of at least one quarter of the crown area (9 mm² for the default
+6 × 6 mm crown), and form at least 60% of that tooth's valid bright depth returns.
+The hull must contain the crown centre and every proposed stain target. One
+depth island, a row of returns or neighbour-only support cannot authorise a target.
+Sparse, distributed crowns can also establish the shared datum, retaining its
+existing height, spread, separation and majority checks.
+
+An independent 7.5 mm base-relative guard rejects the CAD arch support 9 mm
+below the crown, even when neighbouring teeth establish a different crown datum.
+The existing 4 mm target tolerance (default), temporal agreement, depth spread,
+ink-depth contradiction and RGB shadow checks are unchanged. Zero depth on a tooth
+still fails. Raw depth, camera calibration, tooth TFs and CAD target positions are
+not altered or filled. A single-tooth inspection without a shared datum retains
+the usual density requirement.
+
+RViz's tooth inspection image draws blue/cyan dots at the measured bright-pixel
+depth supports and reports `sparse N` for teeth using the exception. Green crown
+outlines are projected CAD, not measured boundaries. Failures report valid/required
+counts, base/crown offsets and whether sparse support was spatially sufficient.
+Repeat standalone inspection with a known stain before enabling an approach.
+The deterministic offline check is:
+
+```bash
+build/dental_perception/vision_test --gtest_filter='InspectionTest.*:CrownReferenceTest.*'
+```
+
+These tests verify noisy/sparse-depth handling and rejection cases. They do not
+prove physical camera-to-crown alignment; misaligned outlines require localisation
+verification rather than increasing the depth tolerance.
+A close-view failure stops the cycle at the inspection position. The stage
+change adds no near-tooth motion. Live localisation resumes between cycles.
+
+### Image-time transforms and delayed TF
+
+Inspection now uses the same fresh-frame selection policy as C++ jaw localisation.
+It selects the newest registered RGB-D pair whose **exact exposure-time** camera
+and tooth/jaw transforms are available. If the newest pair is ahead of the TF
+stream, an earlier fresh pair can be selected. Both RGB and depth exposures need
+their own transforms; depth skew remains at most 50 ms and image age below 0.7 s.
+CameraInfo may retain its factory timestamp, but its optical frame and dimensions
+must match. Intrinsics and camera-to-tool calibration are reused unchanged.
+
+The three-frame batch stores those measured transforms for stationarity checks,
+tooth projection and findings. It does not query a newer camera pose afterwards.
+Selection makes no blocking TF waits while holding the image queue mutex and
+never substitutes a latest/time-zero robot transform. Stationarity limits remain
+0.25 mm translation and 0.001 rad rotation during the batch.
+
+`InspectTeeth` may report `WAITING_FOR_EXPOSURE_TIME_TF` while the driver catches up.
+The existing six-second collection deadline and fresh-batch supervisor retries
+remain bounded. If input never becomes ready, the error reports the captured pair
+count and the missing TF/registration condition. No finding or approach is produced
+from stale data. Cancellation remains available during that wait.
+
+Offline selection tests and the synthetic delayed-TF regression:
+
+```bash
+build/dental_perception/vision_test --gtest_filter='RgbdSelection.*'
+/usr/bin/python3 scripts/tests/perception_workflow.py --domain-id 98
+```
+
+The workflow test uses a stationary synthetic camera with 300 ms delayed delivery
+of the original robot-transform timestamps, then a TF outage and cancellation.
+Normal simulation/lab launch commands require no new arguments. Long TF delays,
+clock disagreement or stopped robot state publication still require fixing the
+underlying driver/time source rather than increasing image age limits.
+
+**Commissioning.** Start the real workflow with execution disabled. In RViz,
+check the keyed edges against the physical strips and compare the tooth outlines with
+the actual crowns. With the jaw stationary, acquire it from two wrist views,
+check the pose agrees within about 2 mm and 1°, then translate and rotate the
+jaw while idle and check it settles again. One obscured edge may retain acquisition;
+cover the orientation key and verify that no fresh acquisition is accepted. With only the rack in
+view the jaw must stay invalid. Confirm rack acquisition with both fixtures visible.
+Once these checks and standalone inspection pass, set `jaw_tape_layout_verified: true` under `perception.ros__parameters` in this lab's perception YAML and
+relaunch. Keep the existing motion and contact permissions for the test.
+For the previously commissioned printed cards, use `jaw_localization:=aruco`.
 
 ## Geometry and state
 
@@ -95,24 +272,11 @@ including lid/fasteners, entrance and docking targets once, while
 the CAD base remains on the bare table. Current lid/entrance/flange-top heights
 are 74.4/105.6/116.6 mm. Seated EE origin is 192.6 mm; parked/release origin is
 195.6 mm with the existing 3 mm clearance. Perception, overlays, manager and
-Cartesian motion checks read this correction. The collision proxy is the union
-of the original rack and its raised copy, a conservative envelope pending revised
-spacer CAD. It is not a newly measured mesh. Coordinates below describe nominal CAD.
+Cartesian motion checks read this correction. The single MoveIt mesh uses the spacer-inclusive
+`docs/tool_rack1_with_spacer.stl` at its original datum. The virtual bristle tip
+is 11.6 mm above the support at the seat and 14.6 mm at release. Rack survey,
+pickup and return share the same support plane as the jaw.
 
-No mousepad is included. Installing a pad requires a separate support-height
-update for jaw, rack and ArUco holders; do not change tabletop/robot-base height
-to compensate. Black pads may reduce infrared depth coverage. Keep visible bare
-table references around the fixtures during commissioning.
-
-- Installed `meshes/Tool_rack.stl` now contains `R11_motorised_rack_1station_full.stl`.
-  Its CAD origin is the entrance axis at the bottom plane; units are converted mm→m.
-- Rim Z=100 mm, inner radius=27.5 mm. The tool's wide flange underside is CAD
-  Z=−87 mm. The confirmed seated assembly origin is therefore `[9.85, 0, 187]` mm
-  relative to the rack, with parallel CAD axes. The virtual bristle tip is 6 mm
-  above the tabletop at the flange-on-rim datum. Release now occurs **3 mm
-  above that datum** (assembly origin Z=190 mm), supported by the rack gripper;
-  the held bristle tip is 9 mm above the table. The 100 mm approach remains,
-  with a configurable 20 mm/s Cartesian speed cap instead of 3 mm/s.
 - `src/dental_description/config/rack.yaml` records these CAD measurements and
   the five detector landmarks. The current insertion corridor uses this exact R11
   geometry; another rack/seat requires updating and retesting the motion guard.
@@ -141,6 +305,13 @@ table references around the fixtures during commissioning.
   defers opening the port until pickup preparation, with the arm empty and tool
   supported. The firmware startup now selects CLAMP, not HOLD. Do not separately
   start another tool-control node or open its serial monitor while carrying a tool.
+  For an attached-start recovery (`pickup_before_cleaning:=false`) after
+  restarting tool control, keep the arm stationary and physically support the
+  tool. Initialise the existing controller with
+  `ros2 service call /dental/tools/lock std_srvs/srv/SetBool '{data: true}'`.
+  Require `success: true` and verify the key is locked before removing support
+  or starting arm motion. This opens USB and commands LOCK without opening the
+  rack. An `initial_tool=brush` software state alone does not open the port.
 - Pickup unlocks the empty key and clamps the stored tool before insertion. The
   existing tool-control action locks the key before opening the rack. Return
   opens the rack before insertion, then clamps before key unlock. No HOLD command
@@ -396,10 +567,11 @@ at the centre and corners of the usable RGB-D field, with all jaw markers visibl
 
 ## Complete lab protocol
 
-Offline tests verify software behaviour. Live camera/hand-eye alignment, YOLO
-detection of the parked tool, gripper support and key engagement still need
-physical verification. Use `brush_rehearsal`: the tested force cutoff for real
-contact brushing has not been supplied. Servo ACKs are not engagement sensing.
+Offline tests verify software behaviour. Live camera/hand-eye alignment, colour
+detection of the parked tool, gripper support and key engagement need physical
+verification. Contact brushing now uses the measured 10 mm bristle extension and
+a provisional 2 N baseline-relative force cutoff, approved as an estimate.
+It still requires explicit real-contact permission. Servo ACKs are not engagement sensing.
 
 ### 1. Build and create one environment for the new robot/station
 
@@ -439,7 +611,7 @@ dental_lab_launch() {
     tool_geometry_file:="$DENTAL_LAB_DIR/tool_geometry.yaml" \
     perception_config:="$DENTAL_LAB_DIR/perception.yaml" \
     enable_perception:=true enable_tool_return:=true \
-    rack_localization:=colour tool_serial_port:=auto \
+    rack_localization:=colour_edges tool_serial_port:=auto \
     launch_cameras:=true publish_pointcloud:=false \
     treatment_mode:=brush_rehearsal "$@"
 }
@@ -523,7 +695,7 @@ files are preserved; the new workcell starts unverified:
 import os, shutil, yaml
 from pathlib import Path
 lab=Path(os.environ['DENTAL_LAB_DIR'])
-baseline=Path('calibration/lab_20261124_robot2')
+baseline=Path('calibration/lab_20261126_armA')
 for name in ['workcell.yaml','tool_geometry.yaml','perception.yaml']:
     destination=lab/name
     if destination.exists():
@@ -539,7 +711,7 @@ PY
 ```
 
 This preserves previous assembly verification, not a changed mount/toothbrush.
-The approved rehearsal retains the virtual 20 mm bristle extension. Check table
+The physical bristles extend 10 mm beyond the CAD tool end. Check table
 height/bounds, robot mounting height and safety planes for the new station.
 
 ### 5. Start everything without arm execution
@@ -586,13 +758,15 @@ and hole filling remain disabled for the moving wrist camera.
 
 The default and current `lab_20261125_armA`/`armB` workcells enable a translucent
 3×3 m ceiling whose lower face is 0.90 m above the tabletop. This accounts for
-wrist collision bodies above the 0.69 m overview camera. Pose requests retain a
+wrist collision bodies above the captured 0.572 m overview camera. Pose requests retain a
 start-centred ±180° window, with a tighter OMPL corridor only 15° beyond the
 start/goal interval. Every transit caps each joint at 180° cumulative travel and
 30° extra travel over its endpoint distance. Collision-checked direct joint paths
 and nearby IK branches are compared with bounded OMPL alternatives. Survey keeps
-the incoming camera heading, inspection keeps the overview heading, and docking
-still uses the fixed rack orientation. The optional
+the incoming camera heading. Inspection aligns the image width with the jaw's
+long axis and selects the nearer of the two equivalent headings from the current
+camera orientation. Treatment keeps that selected direction through close-view
+refinement so the approach does not add a half-turn. Docking still uses the fixed rack orientation. The optional
 `max_real_joint_excursion_rad` commissioning cap can narrow the window on hardware.
 
 With an **empty arm**, and the tool removed or supported during bench tests:
@@ -616,8 +790,38 @@ ACKs alone do not prove movement, engagement or mechanical support.
 
 ### 6. Verify RViz alignment and perception
 
+Optional quick camera/robot consistency check, with the workflow and wrist camera
+already running and arm execution disabled:
+
+```bash
+ros2 launch dental_bringup verify_camera.launch.py \
+  output:="$DENTAL_LAB_DIR/camera_check.json"
+```
+
+Lay the four original IDs 0–3 flat and fixed on the table, clear of the fixtures.
+The encoded black square is 56 mm; the 83 mm backing is not the marker dimension.
+No measured card-to-card layout is needed. Use the existing 1280 x 720 RGB stream.
+With an empty arm, use freedrive to keep at least three of the same cards visible
+in three settled views: a central view, a lateral shift of at least 40 mm and a
+slightly tilted view (10–15 degrees), re-aimed to keep the cards centred. Release
+freedrive and settle for two seconds in each view; capture is automatic after
+ten fresh exposures. The cards and camera mounting must stay fixed throughout.
+The tool sends no robot or servo commands. It exits after sufficient diverse
+views, six captured views or the three-minute timeout. It never changes TF,
+factory calibration, intrinsics, depth or the workflow's verification flags.
+
+The separate JSON reports `geometry_status` (a 5 mm multi-view repeatability
+guide), `depth_status` and per-marker shifts. `inconclusive` means missing views,
+shared IDs or tilt/translation diversity. `recheck` can indicate marker print/
+corner quality, camera/robot timing or a mount/calibration mismatch; it does not
+identify which one. A consistent result does not certify absolute base position,
+tooth alignment or the brush TCP. Depth bias is diagnostic and never applied as
+a correction. This optional report does not gate the normal workflow.
+Add an RViz Image display for `/dental/verification/camera_overlay` to see its
+detected cards, then remove the cards and resume the fixture checks below.
+
 RViz includes MotionPlanning robot/scene geometry, **Live wrist depth**,
-**Jaw localisation - ArUco**, **Tooth inspection - blemishes**,
+**Jaw localisation**, **Tooth inspection - blemishes**,
 **Tool rack - colour and geometry**, **Dental coordinate frames**, red **Dental blemishes**
 and the cyan **Brush contact path**. The live cloud is
 `/dental/perception/depth_cloud` (RGB8, Best Effort); keep the camera driver's
@@ -632,16 +836,15 @@ ros2 run tf2_ros tf2_echo base_link dental_model
 ```
 
 Ctrl+C stops each monitor. Unchanged mounts give camera translation approximately
-`[-0.01615,-0.09938,0.02493]` m and virtual tip `[-0.00985,0,0.2308]` m from tool0.
+`[-0.01615,-0.09938,0.02493]` m and measured-length tip `[-0.00985,0,0.2208]` m from tool0.
 The pendant Base frame is not automatically `base_link`: use ROS TF. With the
 jaw fixed, compare two settled views; its base-frame pose and raw depth alignment
 should remain consistent. View-dependent shifts suggest extrinsics, wrong arm
 calibration or image/TF timing, not a collision-mesh offset to tune by eye.
 
-Viewed above with front/central teeth at the top, IDs are **1 top-left, 3 top-right,
-0 bottom-left, 2 bottom-right**, tabs pointing up. Encoded squares are 56 mm,
-raised 3 mm by the black disks. All markers move with the jaw. The mesh bottom
-must lie on the table and crown outlines must cover the actual tooth tops/stain.
+With jaw edges, measured edge spans and the keyed CAD outline should follow the
+wide white plate; the tooth overlay should follow the actual crowns. Use the placement and
+commissioning checks above before enabling the full cycle.
 
 ```bash
 ros2 topic echo /dental/perception/jaw_tracking --once
@@ -664,23 +867,22 @@ ros2 topic echo /dental/workcell/rack_stable --once
 ros2 run tf2_ros tf2_echo base_link tool_rack
 ```
 
-The coarse call installs the temporary obstacle and supplies a search region.
-Fine uses fresh RGB-D geometry within that region, so the rotated docking view
-does not need another YOLO detection. The prior cannot authorise docking by itself;
-the flange/rim and asymmetric lid must still pass the geometric checks.
+The coarse call installs a temporary obstacle and supplies the rack search region.
+At the close survey, check the fresh tape fit and its projected entrance against
+the actual rack. Registered depth verifies height where available.
 Automated pickup surveys with the optical centre **0.40 m above the tabletop**.
 Use `rack_survey_height_m:=0.40` at launch or
 `ros2 param set /rack_manager rack_survey_height_m 0.40` before a new exchange
-to configure it (accepted range 0.38–0.60 m). Fine needs a near-vertical view. Expect
-`RACK FINE | parked flange`, aligned green flange/lid contours and motor +X arrow.
-Green crosses show CAD screw positions; yellow learned points are diagnostic.
-Before return, with the tool on the arm, the fit says `empty rim`. Fine acceptance
+to configure it (accepted range 0.38–0.60 m). Fine needs a near-vertical view. In edge mode expect
+`RACK FINE | edges`, the supported edge count, metric fit, depth status, a projected CAD
+circle and motor +X arrow. Fine acceptance
 removes the coarse box and updates the rack, stored tool and TF together.
 
-Overview defaults to optical centre `[0.5201,0.1445,0.6900]` m in `base_link`.
-Both fixtures must fit its visible, reachable area. This camera cannot see an
-entire 1.60×1.40 m table from that height; no whole-table search is implemented.
-Adjust the session supervisor overview vector if the new station needs it.
+Overview defaults to optical centre `[0.523924,0.236293,0.571897]` m in `base_link`.
+The saved `overview_orientation_xyzw` reproduces the optical orientation captured
+on 2026-11-26. Localisation searches the full image; both fixtures' edge patterns and
+required geometry must remain visible within the reachable area. Adjust the
+session supervisor overview pose if a new station needs a different view.
 While idle, moving a fixture as a rigid assembly should update its mesh/TF and
 settle. Secure both fixtures before close movements.
 
@@ -699,9 +901,10 @@ p.write_text(yaml.safe_dump(data,sort_keys=False))
 PY
 ```
 
-This flag records verification; it does not perform calibration. If the unchanged
-assembly checks passed, copied jaw/tool verification settings are already usable.
-Changed assemblies require their own verification before retaining those flags.
+Set `jaw_tape_layout_verified: true` in the session perception YAML after completing
+the [jaw tape alignment checks](#coloured-edge-localisation-default). The
+supervisor reads this value on relaunch. Older printed-card verification applies
+only when starting with `jaw_localization:=aruco`.
 
 ### 7. Enable execution; test pickup and return separately
 
@@ -778,9 +981,97 @@ warnings. For rejection, check attachment/current, execution permissions,
 `ros2 param get /supervisor workcell_calibrated` and the stated fault. Do not
 raise depth/joint thresholds to bypass a busy, unknown or recovery state.
 
-After a fault, use the pendant stop if needed, secure the physical tool first,
-and restart only with the declared empty/parked state restored. Do not issue raw
-ChangeTool actions behind the manager or confirm an unsecured attachment.
+After a fault, use the pendant stop if needed and secure the physical tool first.
+The procedures below let the operator restore the declared physical tool state
+without restarting the workflow. Do not issue raw ChangeTool actions behind the
+manager or confirm an unsecured attachment.
 Opening USB can unlock the key; do not restart the controller while carrying a
 tool. After normal deposit, stop recording and main launch with Ctrl+C, then use
 the station's normal pendant shutdown procedure.
+
+### Repeatable procedures and cancellation
+
+Rebuild and restart the workflow once after updating `RunCycle.action`; subsequent
+procedure changes need no restart. All commands use the same sourced lab environment.
+Each explicit procedure is the operator's confirmation of its starting physical
+tool state. Software adoption updates attachment TF/collision geometry without
+opening USB or moving servos. Execution, calibration and contact guards remain active.
+
+```bash
+# Empty arm; tool parked and clamped: pick up, clean, deposit, overview.
+ros2 action send_goal /dental/supervisor/run_cycle \
+  dental_interfaces/action/RunCycle \
+  '{region_id: "", execute: true, procedure: "dock_clean_undock"}' --feedback
+
+# Tool physically attached: clean, deposit, overview.
+ros2 action send_goal /dental/supervisor/run_cycle \
+  dental_interfaces/action/RunCycle \
+  '{region_id: "", execute: true, procedure: "clean_undock"}' --feedback
+
+# Tool physically attached: clean only, retain tool at inspection.
+ros2 action send_goal /dental/supervisor/run_cycle \
+  dental_interfaces/action/RunCycle \
+  '{region_id: "", execute: true, procedure: "clean_only"}' --feedback
+```
+
+An omitted/empty procedure preserves the configured startup behaviour and tool
+checks. Explicit procedures replace only the initial attachment check. After a
+new tool-controller process starts with a manually attached tool, support it and
+initialise LOCK as described above. `clean_undock` checks `/dental/tools/serial_ready`
+before moving, so a cold USB connection cannot unexpectedly unlock a carried tool
+at the end of cleaning. Normal empty-arm pickup initialises USB itself.
+
+To enable actual contact, relaunch using the same verified station profile:
+
+```bash
+dental_lab_launch allow_real_execution:=true \
+  treatment_mode:=brush allow_real_contact_execution:=true
+ros2 topic echo /force_torque_sensor_broadcaster/ft_data --once
+ros2 param get /motion brushing.maximum_force_n
+ros2 run tf2_ros tf2_echo tool0 dental_brush_tip
+```
+
+Expect a fresh wrench, a 2.0 N provisional threshold, and TCP translation
+`[-0.00985, 0, 0.2208]` m for the unchanged mount. Bristles extend 10 mm beyond the
+CAD tool end, with zero intentional compression. Keep the jaw fixed with thin
+double-sided tape. The threshold measures change from a fresh stationary force
+baseline, not absolute contact force. [UR specifies 4 N force/torque sensor accuracy
+for the UR5e](https://www.universal-robots.com/manuals/EN/HTML/SW5_26/Content/prod-usr-man/complianceUR5e/H_g5_sections/appendix_g5/tech_spec_sheet.htm);
+the 2 N software guard is not a guaranteed physical 2 N limit or a safety-rated stop.
+Fresh/stable force data and the explicit contact permission are required for a real pass.
+
+Press **Ctrl+C in the accepted send-goal terminal** to cancel. Alternatively:
+
+```bash
+ros2 service call /dental/supervisor/run_cycle/_action/cancel_goal \
+  action_msgs/srv/CancelGoal '{}'
+```
+
+Cancellation requests a stop of the active MoveIt motion and prevents subsequent
+waypoints/servo operations. A servo command already sent must finish its ACK;
+there is no firmware stop command for that atomic operation. No automatic retract
+is requested after cancellation. This is a software cancellation, not the pendant
+stop. Wait for the terminal CANCELED result and verify the arm is stationary.
+
+Rack transits allow one fresh plan after a trajectory is rejected before planning
+completion and before any execution. Controller/preflight faults and close
+insertions are not retried. Both attempts enforce the existing collision and
+joint-travel limits.
+Rack surveys use `planning_mode=view` to compare both equivalent image headings
+at the same optical centre and height before executing the cheaper feasible path.
+Jaw inspection does the same and saves the executed pose for repeat visits.
+Docking clocking and the taught overview orientation remain fixed. Camera body,
+plate and receiver-stack geometry participate in normal collision checks.
+
+If brushing was dispatched, physically clear the brush from the tooth before
+acknowledging recovery:
+
+```bash
+ros2 service call /dental/supervisor/reset_after_stop std_srvs/srv/Trigger '{}'
+```
+
+The service checks stationary joints and refuses an active motion. It sends no
+movement, clears the contact-recovery latch and allows a newly prepared procedure
+on the same running nodes. It cannot verify physical clearance for the operator.
+If cancellation interrupted a tool exchange, support and manually restore a known
+physical tool state before selecting the matching procedure.

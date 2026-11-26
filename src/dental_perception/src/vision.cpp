@@ -35,6 +35,32 @@ cv::Vec3d ray(const cv::Point2d &pixel, const Camera &camera) {
                       camera.distortion);
   return {undistorted[0].x, undistorted[0].y, 1};
 }
+struct SurfaceSample {
+  cv::Point pixel;
+  cv::Vec3d local;
+  double offset;
+};
+struct CrownDepth {
+  int bright_pixels=0;
+  std::vector<SurfaceSample> valid;
+};
+bool on_crown(const SurfaceSample &sample,double half) {
+  return std::abs(sample.local[0])<=half && std::abs(sample.local[1])<=half;
+}
+// Metric coverage prevents an upsampled depth island or a single row from
+// masquerading as a measured crown. Sparse targets must interpolate inside this
+// hull, never extrapolate from a neighbouring tooth or from one white corner.
+bool distributed_surface(const std::vector<SurfaceSample> &samples,double half,
+                         const cv::Point2d &query={0,0}) {
+  if(samples.size()<6)return false;
+  std::vector<cv::Point2f> xy,hull;
+  for(const auto &sample:samples)xy.emplace_back(sample.local[0],sample.local[1]);
+  cv::convexHull(xy,hull);
+  if(hull.size()<3 || cv::contourArea(hull)<half*half)return false;
+  const auto bounds=cv::minAreaRect(hull).size;
+  return std::min(bounds.width,bounds.height)>=.8*half &&
+         cv::pointPolygonTest(hull,query,true)>=-.0001;
+}
 } // namespace
 std::pair<cv::Mat,cv::Mat> median_rgbd(const std::vector<cv::Mat> &rgb,
                                       const std::vector<cv::Mat> &depth,double maximum_spread_m) {
@@ -427,14 +453,85 @@ Inspection inspect(const cv::Mat &bgr, const cv::Mat &depth,
     if(patch_offsets.size()<3)
       throw std::runtime_error("Insufficient stable jaw-base depth reference: "+
           std::to_string(patch_offsets.size())+"/4 patches; need 3");
-    const double bias=median(patch_offsets);
-    if(std::abs(bias)>.010+1e-6 ||
-       *std::max_element(patch_offsets.begin(),patch_offsets.end())-
-           *std::min_element(patch_offsets.begin(),patch_offsets.end())>s.depth_tolerance_m+1e-6)
-      throw std::runtime_error(cv::format("Jaw-base depth datum inconsistent: offset %.1f mm, patch range %.1f mm; check camera/workcell alignment",
-          bias*1000.,(*std::max_element(patch_offsets.begin(),patch_offsets.end())-
+    const double centre=median(patch_offsets);
+    std::vector<double> coherent;
+    for(double v:patch_offsets)
+      if(std::abs(v-centre)<=.75*s.depth_tolerance_m+1e-6)coherent.push_back(v);
+    const double bias=coherent.empty()?centre:median(coherent);
+    if(coherent.size()<3 || std::abs(bias)>.012+1e-6)
+      throw std::runtime_error(cv::format("Jaw-base depth datum inconsistent: offset %.1f mm, %zu/4 coherent patches, range %.1f mm; check camera/workcell alignment",
+          bias*1000.,coherent.size(),(*std::max_element(patch_offsets.begin(),patch_offsets.end())-
                       *std::min_element(patch_offsets.begin(),patch_offsets.end()))*1000.));
-    result.depth_reference_bias_m=bias;result.depth_reference_patches=patch_offsets.size();
+    result.depth_reference_bias_m=bias;result.depth_reference_patches=coherent.size();
+  }
+  // Cache only observed bright-pixel measurements. No depth hole filling,
+  // per-tooth pose adjustment or camera calibration correction is performed.
+  std::vector<CrownDepth> crown_depth(teeth.size());
+  for(std::size_t i=0;i<teeth.size();++i){
+    const auto &t=teeth[i].camera_from_tooth;const auto inv=t.inverse();
+    const auto normal=t.rotation*cv::Vec3d(0,0,1);
+    const auto bounds=cv::boundingRect(crown_polygons[i]);
+    for(int y=bounds.y;y<bounds.br().y;++y)for(int x=bounds.x;x<bounds.br().x;++x){
+      if(!masks[i].at<uchar>(y,x) || grey.at<uchar>(y,x)<white*.75)continue;
+      ++crown_depth[i].bright_pixels;
+      const double z=depth.at<float>(y,x);if(!std::isfinite(z)||z<=0)continue;
+      const auto point=ray({double(x),double(y)},camera)*z;
+      crown_depth[i].valid.push_back({{x,y},inv.point(point),normal.dot(point-t.translation)});
+    }
+  }
+  double surface_reference=result.depth_reference_bias_m;
+  if(camera_from_jaw && teeth.size()>=3){
+    // Thin raised crowns can have a different stereo bias from the wide base.
+    // A majority of separated, independently measured crowns may establish one
+    // shared datum. Its bounded difference from the base must still distinguish
+    // the crowns from the CAD arch support, 9 mm below their tops.
+    struct Reference {std::size_t tooth;double offset;};
+    std::vector<Reference> candidates;
+    const double base_difference=std::min(.006,1.5*s.depth_tolerance_m);
+    for(std::size_t i=0;i<teeth.size();++i){
+      const auto &t=teeth[i].camera_from_tooth;
+      if((t.rotation*cv::Vec3d(0,0,1)).dot(camera_from_jaw->rotation*cv::Vec3d(0,0,1))<.999)continue;
+      const auto &measured=crown_depth[i];std::vector<double> offsets;
+      for(const auto &sample:measured.valid)
+        if(on_crown(sample,s.crown_half_size_m))offsets.push_back(sample.offset);
+      const bool dense=offsets.size()>=.5*measured.bright_pixels;
+      if(!dense){
+        // Sparse evidence may establish the SHARED datum only when it spans
+        // this crown, is the majority of its measured returns and remains in
+        // the existing base-relative height band. The 60%/20 mm multi-crown
+        // consensus below still applies independently.
+        offsets.clear();std::vector<SurfaceSample> support;
+        for(const auto &sample:measured.valid)
+          if(on_crown(sample,s.crown_half_size_m) &&
+             std::abs(sample.offset-result.depth_reference_bias_m)<=base_difference+1e-6 &&
+             std::abs(sample.offset)<=.012+1e-6){
+            offsets.push_back(sample.offset);support.push_back(sample);
+          }
+        if(offsets.size()<.6*measured.valid.size() ||
+           !distributed_surface(support,s.crown_half_size_m))continue;
+      }
+      if(static_cast<int>(offsets.size())<s.minimum_depth_pixels)continue;
+      const double offset=median(offsets);std::vector<double> deviations;
+      for(double v:offsets)deviations.push_back(std::abs(v-offset));
+      if(median(deviations)>s.depth_tolerance_m*.5+1e-6 ||
+         std::abs(offset-result.depth_reference_bias_m)>base_difference+1e-6 || std::abs(offset)>.012+1e-6)continue;
+      candidates.push_back({i,offset});
+    }
+    std::vector<Reference> best;
+    for(const auto &anchor:candidates){
+      std::vector<Reference> coherent;
+      for(const auto &v:candidates)if(std::abs(v.offset-anchor.offset)<=.75*s.depth_tolerance_m+1e-6)coherent.push_back(v);
+      if(coherent.size()>best.size())best=std::move(coherent);
+    }
+    double span=0.;
+    for(const auto &a:best)for(const auto &b:best)
+      span=std::max(span,cv::norm(teeth[a.tooth].camera_from_tooth.translation-teeth[b.tooth].camera_from_tooth.translation));
+    if(best.size()>=std::max<std::size_t>(3,(3*teeth.size()+4)/5) && span>=.020){
+      std::vector<double> offsets;for(const auto &v:best)offsets.push_back(v.offset);
+      surface_reference=median(offsets);
+      result.crown_depth_reference_bias_m=surface_reference;
+      result.crown_depth_reference_teeth=best.size();
+    }
   }
   for (std::size_t i = 0; i < teeth.size(); ++i) {
     const auto &tooth = teeth[i];
@@ -452,40 +549,53 @@ Inspection inspect(const cv::Mat &bgr, const cv::Mat &depth,
     const bool presence_only=camera_from_jaw && cv::countNonZero(possible_stain)<s.minimum_blob_pixels;
     const double depth_limit=presence_only?std::max(s.depth_tolerance_m,.006):s.depth_tolerance_m;
     std::vector<double> residuals, valid_offsets;
-    int reference_pixels=0;
+    std::vector<SurfaceSample> support;
+    const auto &measured=crown_depth[i];const int reference_pixels=measured.bright_pixels;
     // Ink often has weak/biasing IR depth. Estimate its surface from bright,
     // unmarked crown pixels, rather than requiring depth through the stain.
-    const double white_surface_threshold=white*.75;
-    for (int y = bounds.y; y < bounds.y+bounds.height; ++y)
-      for (int x = bounds.x; x < bounds.x+bounds.width; ++x) {
-        if (!mask.at<unsigned char>(y, x) || grey.at<unsigned char>(y,x)<white_surface_threshold)
-          continue;
-        ++reference_pixels;
-        const double z = depth.at<float>(y, x);
-        if (!std::isfinite(z) || z <= 0)
-          continue;
-        const auto p = ray({double(x), double(y)}, camera) * z;
-        valid_offsets.push_back(n.dot(p - t.translation)-result.depth_reference_bias_m);
-        const auto local = inv.point(p);
-        if (std::abs(local[2]-result.depth_reference_bias_m) <= depth_limit+1e-6 &&
-            std::abs(local[0]) <= s.crown_half_size_m &&
-            std::abs(local[1]) <= s.crown_half_size_m) {
-          residuals.push_back(n.dot(p - t.translation)-result.depth_reference_bias_m);
-        }
+    for(const auto &sample:measured.valid){
+      valid_offsets.push_back(sample.offset-surface_reference);
+      // Independent of the shared crown datum: the CAD arch is 9 mm below
+      // the crown. A 7.5 mm base-relative band excludes that lower surface,
+      // including a single bad tooth surrounded by otherwise valid crowns.
+      const bool height_supported=!camera_from_jaw ||
+          std::abs(sample.offset-result.depth_reference_bias_m)<=.0075+1e-6;
+      if(height_supported && on_crown(sample,s.crown_half_size_m) &&
+         std::abs(sample.offset-surface_reference)<=depth_limit+1e-6){
+        residuals.push_back(sample.offset-surface_reference);support.push_back(sample);
       }
-    if (static_cast<int>(residuals.size()) < s.minimum_depth_pixels ||
-        residuals.size() < 0.15 * reference_pixels) {
+    }
+    // High Accuracy stereo can leave holes on textureless white crowns. A clean
+    // tooth needs presence evidence, while stains need a measured target plane.
+    // Sparse presence is allowed only with the independent multi-crown datum;
+    // missing depth, a wrong surface or an isolated requested tooth still fails.
+    const double reference_fraction=presence_only && result.crown_depth_reference_teeth>=3?.05:.15;
+    const int required_depth=std::max(s.minimum_depth_pixels,
+        static_cast<int>(std::ceil(reference_fraction*reference_pixels)));
+    const bool sparse_fallback=static_cast<int>(residuals.size())<required_depth &&
+        camera_from_jaw && result.crown_depth_reference_teeth>=3 &&
+        static_cast<int>(residuals.size())>=s.minimum_depth_pixels &&
+        residuals.size()>=.6*measured.valid.size() &&
+        distributed_surface(support,s.crown_half_size_m);
+    if (static_cast<int>(residuals.size()) < required_depth && !sparse_fallback) {
       cv::polylines(result.overlay, std::vector<std::vector<cv::Point>>{crown_polygons[i]},
                     true, cv::Scalar(0, 165, 255), 2);
+      if(diagnostic_overlay)*diagnostic_overlay=result.overlay;
       const std::string offset_text = valid_offsets.empty() ? "unavailable" :
           cv::format("%.1f mm", median(valid_offsets) * 1000.);
+      const std::string base_offset=valid_offsets.empty() ? "unavailable" :
+          cv::format("%.1f mm",(median(valid_offsets)+surface_reference-result.depth_reference_bias_m)*1000.);
       throw std::runtime_error("Insufficient registered surface depth: " +
                                tooth.id + " (valid " + std::to_string(valid_offsets.size()) +
                                "/" + std::to_string(reference_pixels) + " bright reference pixels" +
                                ", on crown " + std::to_string(residuals.size()) +
+                               ", required " + std::to_string(required_depth) +
                                ", median normal offset " + offset_text +
-                               cv::format(", tolerance %.1f mm, base datum %.1f mm)",
-                                   depth_limit*1000.,result.depth_reference_bias_m*1000.));
+                               (camera_from_jaw?", base-relative offset "+base_offset:"")+
+                               cv::format(", tolerance %.1f mm, base datum %.1f mm, crown datum %.1f mm/%d teeth; sparse support %s)",
+                                   depth_limit*1000.,result.depth_reference_bias_m*1000.,
+                                   surface_reference*1000.,result.crown_depth_reference_teeth,
+                                   distributed_surface(support,s.crown_half_size_m)?"distributed":"insufficient/one-sided"));
     }
     const double offset = median(residuals);
     std::vector<double> deviation;
@@ -498,6 +608,10 @@ Inspection inspect(const cv::Mat &bgr, const cv::Mat &depth,
       throw std::runtime_error("Unstable tooth depth: " + tooth.id +
           cv::format(" (MAD %.3f mm, limit %.1f mm, median offset %.1f mm, %zu bright samples)",
                      spread*1000.,s.depth_tolerance_m*500.,offset*1000.,residuals.size()));
+    if(sparse_fallback)++result.sparse_depth_teeth;
+    // Blue dots are actual accepted bright-pixel depth, not interpolated cloud.
+    for(std::size_t j=0;j<support.size();j+=std::max<std::size_t>(1,support.size()/32))
+      cv::circle(result.overlay,support[j].pixel,1,cv::Scalar(255,200,40),-1);
     cv::Mat dark, ambiguous;
     const auto gray_region=grey(bounds),mask_region=mask(bounds);
     cv::compare(gray_region, threshold, dark, cv::CMP_LT);
@@ -535,9 +649,12 @@ Inspection inspect(const cv::Mat &bgr, const cv::Mat &depth,
           std::abs(local[1]) > s.crown_half_size_m)
         throw std::runtime_error(
             "Blemish does not intersect its tooth surface");
+      if(sparse_fallback && !distributed_surface(support,s.crown_half_size_m,{local[0],local[1]}))
+        throw std::runtime_error("Sparse crown depth does not surround blemish: "+tooth.id+
+                                 "; move to a clearer inspection view");
       const double z = depth.at<float>(cvRound(pixel.y), cvRound(pixel.x));
       if (std::isfinite(z) && z > 0 &&
-          std::abs(n.dot(direction*z-t.translation)-result.depth_reference_bias_m-offset) > s.depth_tolerance_m+1e-6)
+          std::abs(n.dot(direction*z-t.translation)-surface_reference-offset) > s.depth_tolerance_m+1e-6)
         throw std::runtime_error(
             "Blemish depth contradicts the measured tooth plane");
       const double mean = cv::mean(gray_region, component)[0];

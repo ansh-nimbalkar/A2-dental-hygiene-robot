@@ -10,8 +10,11 @@ import numpy as np
 
 ROOT=Path(__file__).resolve().parents[2]
 for package in ['dental_perception','dental_tool_control']:sys.path.insert(0,str(ROOT/'src'/package))
-from dental_tool_control.rack_manager import RackManager
+from dental_tool_control.rack_manager import RackManager,OperationCancelled,TransitPlanRejected
 from rclpy.action import GoalResponse
+
+def completed(value):
+    future=Future();future.set_result(value);return future
 
 
 class RackReturnTest(unittest.TestCase):
@@ -20,6 +23,7 @@ class RackReturnTest(unittest.TestCase):
         m.coarse_installed=False;m.state='attached';m.stable=True;m.pose_mode='preset';m.ready=True;m.busy=True
         m.use_rack_gripper=False;m.release_clearance=.003;m.approach_distance=.100
         m.locked=False;m.allowed=True;m.localised=True;m.releasing=False;m.close_started=False
+        m.cancel_requested=False;m.active_motion=None;m.active_servo=None;m.motion_pending=False;m.servo_pending=False
         import threading
         m.mutex=threading.RLock();m.rack=np.eye(4);m.rack[:3,3]=[.35,-.23,0]
         m.seat=np.eye(4);m.seat[:3,3]=[.00985,0,.187]
@@ -35,22 +39,22 @@ class RackReturnTest(unittest.TestCase):
         m.move=move
         def model(attached):m.state='attached' if attached else 'detached'
         m.model=Mock(side_effect=model)
-        accepted=S(accepted=True,get_result_async=lambda:S(result=S(success=servo_success,message='ACK mismatch')))
+        accepted=S(accepted=True,get_result_async=lambda:completed(S(result=S(success=servo_success,message='ACK mismatch'))))
         m.servo=S(send_goal_async=lambda g:accepted)
-        m.wait=lambda f,*a:f
+        m.wait=lambda f,*a:f.result() if isinstance(f,Future) else f
         h=Mock();m.phase=Mock()
         return m,h,moves
     @patch('dental_tool_control.rack_manager.time.sleep')
     def test_complete_return(self,_):
         m,h,moves=self.setup_manager();r=m.deposit(h)
-        self.assertTrue(r.success);self.assertEqual(moves,['ompl','ompl','rack_insert','rack_retract'])
+        self.assertTrue(r.success);self.assertEqual(moves,['view','ompl','rack_insert','rack_retract'])
         self.assertEqual(m.state,'detached');self.assertFalse(m.locked);self.assertFalse(m.busy)
         m.model.assert_called_once_with(False);h.succeed.assert_called_once()
     @patch('dental_tool_control.rack_manager.time.sleep')
     def test_release_above_rim_uses_new_empty_tool_goal(self,_):
         m,h,moves=self.setup_manager();waypoints=[];original=m.move
         def record(t,kind='ompl'):waypoints.append((kind,t.copy()));original(t,kind)
-        m.move=record;m.servo.send_goal_async=Mock(return_value=S(accepted=True,get_result_async=lambda:S(result=S(success=True))))
+        m.move=record;m.servo.send_goal_async=Mock(return_value=S(accepted=True,get_result_async=lambda:completed(S(result=S(success=True)))))
         self.assertTrue(m.deposit(h).success)
         release=next(t for kind,t in waypoints if kind=='rack_insert')
         self.assertAlmostEqual(release[2,3],.190)
@@ -67,7 +71,7 @@ class RackReturnTest(unittest.TestCase):
         m,h,moves=self.setup_manager();m.use_rack_gripper=True
         m.rack_servo=S(wait_for_service=lambda **kw:True,call_async=lambda _:S(success=False,message='injected rack failure'))
         self.assertFalse(m.deposit(h).success)
-        self.assertEqual(moves,['ompl']);m.model.assert_not_called()
+        self.assertEqual(moves,['view']);m.model.assert_not_called()
     @patch('dental_tool_control.rack_manager.time.sleep')
     def test_rack_remains_clamped_after_empty_withdrawal(self,_):
         m,h,moves=self.setup_manager();m.use_rack_gripper=True;events=[]
@@ -93,7 +97,7 @@ class RackReturnTest(unittest.TestCase):
         m.model.assert_not_called();self.assertNotIn('rack_retract',moves)
     @patch('dental_tool_control.rack_manager.time.sleep')
     def test_survey_fault_keeps_attached_state(self,_):
-        m,h,moves=self.setup_manager(fault='ompl');r=m.deposit(h)
+        m,h,moves=self.setup_manager(fault='view');r=m.deposit(h)
         self.assertFalse(r.success);self.assertEqual(m.state,'attached');self.assertFalse(m.locked)
         m.model.assert_not_called()
     @patch('dental_tool_control.rack_manager.time.sleep')
@@ -110,11 +114,11 @@ class RackReturnTest(unittest.TestCase):
     def test_pickup_attaches_only_after_lock_ack_and_opens_rack(self,_):
         m,h,moves=self.setup_manager();m.state='detached';m.coarse=None;m.parked=m.seat.copy();m.parked[2,3]+=.003
         events=[];m.bench=lambda client,data,label:events.append(label);m.key=Mock()
-        m.servo.send_goal_async=Mock(side_effect=lambda goal:events.append('servo '+goal.tool_id) or S(accepted=True,get_result_async=lambda:S(result=S(success=True))))
+        m.servo.send_goal_async=Mock(side_effect=lambda goal:events.append('servo '+goal.tool_id) or S(accepted=True,get_result_async=lambda:completed(S(result=S(success=True)))))
         original=m.model
         m.model=Mock(side_effect=lambda attached:events.append('attach') or original(attached))
         self.assertTrue(m.pickup(h).success)
-        self.assertEqual(moves,['ompl','ompl','rack_pick_insert','rack_pick_retract'])
+        self.assertEqual(moves,['view','ompl','rack_pick_insert','rack_pick_retract'])
         self.assertEqual(events,['Key UNLOCK','servo brush','attach'])
         self.assertEqual(m.state,'attached');self.assertFalse(m.locked)
     @patch('dental_tool_control.rack_manager.time.sleep')
@@ -145,7 +149,7 @@ class RackReturnTest(unittest.TestCase):
             p=pose(camera if child=='camera_color_optical_frame' else cad)
             return S(transform=S(translation=p.position,rotation=p.orientation))
         m.buf=S(lookup_transform=lookup);goals=[]
-        m.move=lambda t:goals.append(t.copy())
+        m.move=lambda t,kind:goals.append(t.copy())
         m.survey(h,pickup=True)
         m.search_region.assert_called_once_with(m.coarse)
         view=goals[0]@camera
@@ -167,10 +171,13 @@ class RackReturnTest(unittest.TestCase):
         def lookup(parent,child,stamp):
             p=pose(current if parent=='base_link' else np.eye(4))
             return S(transform=S(translation=p.position,rotation=p.orientation))
-        m.buf=S(lookup_transform=lookup);goals=[];m.move=lambda t:goals.append(t)
-        before=m.seat.copy();m.survey(h,pickup=True)
-        np.testing.assert_allclose(goals[0][:2,0],current[:2,0],atol=1e-12)
+        m.buf=S(lookup_transform=lookup);goals=[];m.move=lambda t,kind:goals.append(t)
+        before=m.seat.copy()
+        for pickup in [True,False]:
+            m.survey(h,pickup=pickup)
+            np.testing.assert_allclose(goals[-1][:2,0],current[:2,0],atol=1e-12)
         np.testing.assert_allclose(m.seat,before,atol=1e-12)
+        self.assertEqual(m.acquire.call_count,2)
     @patch('dental_tool_control.rack_manager.time.sleep')
     def test_pickup_and_return_use_same_rack_relative_orientation(self,_):
         from dental_perception.rack_geometry import matrix
@@ -206,14 +213,17 @@ class RackReturnTest(unittest.TestCase):
         m.coarse_observation(msg);self.assertIsNone(m.coarse);self.assertEqual(m.coarse_samples,[])
     def test_colour_observations_update_the_same_workcell_pipeline(self):
         from geometry_msgs.msg import PoseWithCovarianceStamped
-        m,h,moves=self.setup_manager();m.pose_mode='colour';m.candidates=[];m.last_stamp=0;m.table_z=0.
-        m.table=np.eye(4);m.size=np.array([1.6,1.4,.06]);m.cfg={'bounds_min_m':[-.041,-.070,0.],'bounds_max_m':[.074,.070,.1]}
-        m.get_clock=lambda:S(now=lambda:S(nanoseconds=10_100_000_000));m.move_rack=Mock()
-        for i in range(3):
-            msg=PoseWithCovarianceStamped();msg.header.frame_id='base_link';msg.header.stamp.sec=10;msg.header.stamp.nanosec=i*1000
-            msg.pose.pose.position.x=.5;msg.pose.pose.position.y=.1;msg.pose.pose.orientation.w=1.
-            m.observe(msg)
-        self.assertTrue(m.stable);m.move_rack.assert_called_once()
+        for mode in ['colour_edges','yolo']:
+            with self.subTest(mode=mode):
+                m,h,moves=self.setup_manager();m.pose_mode=mode;m.candidates=[];m.last_stamp=0;m.table_z=0.;m.stable=False
+                m.table=np.eye(4);m.size=np.array([1.6,1.4,.06]);m.cfg={'bounds_min_m':[-.041,-.070,0.],'bounds_max_m':[.074,.070,.1]}
+                m.get_clock=lambda:S(now=lambda:S(nanoseconds=10_100_000_000));m.move_rack=Mock()
+                for i in range(3):
+                    msg=PoseWithCovarianceStamped();msg.header.frame_id='base_link';msg.header.stamp.sec=10;msg.header.stamp.nanosec=i*1000
+                    msg.pose.pose.position.x=.5;msg.pose.pose.position.y=.1;msg.pose.pose.orientation.w=1.
+                    m.observe(msg)
+                    if i<2:self.assertFalse(m.stable);m.move_rack.assert_not_called()
+                self.assertTrue(m.stable);m.move_rack.assert_called_once()
     @patch('dental_tool_control.rack_manager.time.monotonic',return_value=100.)
     def test_fine_acquisition_uses_fresh_yaw_despite_scene_deadband(self,_):
         from dental_perception.rack_geometry import matrix
@@ -226,6 +236,15 @@ class RackReturnTest(unittest.TestCase):
         with patch('dental_tool_control.rack_manager.time.sleep',side_effect=fresh):m.acquire()
         final=m.move_rack.call_args.args[0]
         self.assertAlmostEqual(np.arctan2(final[1,0],final[0,0]),.010)
+    def test_preset_coarse_keeps_exact_scene_geometry_for_repeat_cycles(self):
+        m,h,moves=self.setup_manager();m.busy=False
+        m.install_coarse_obstacle=Mock()
+        response=m.coarse_request(S(),S(success=False,message=''))
+        self.assertTrue(response.success)
+        np.testing.assert_allclose(m.coarse,m.rack[:3,3])
+        m.install_coarse_obstacle.assert_not_called()
+        m.search_region.assert_called_with(m.coarse)
+
     def test_coarse_collision_box_covers_unknown_rack_yaw_and_is_removed_atomically(self):
         m,h,moves=self.setup_manager();m.cfg={'bounds_min_m':[-.041,-.070,0.],'bounds_max_m':[.074,.070,.1]}
         m.coarse=np.array([.5,.2,0.]);m.apply_scene=Mock()
@@ -244,12 +263,95 @@ class RackReturnTest(unittest.TestCase):
         pending=Future();m.motion=Mock();m.motion.send_goal_async.return_value=pending
         m.wait=Mock(side_effect=TimeoutError('late acceptance'))
         with self.assertRaises(TimeoutError):m.move(np.eye(4))
-        late=Mock(accepted=True);pending.set_result(late)
+        terminal=Future();late=Mock(accepted=True);late.get_result_async.return_value=terminal;pending.set_result(late)
         late.cancel_goal_async.assert_called_once();self.assertTrue(m.close_started)
+        self.assertTrue(m.motion_pending)
+        terminal.set_result(S(result=S(success=False)))
+        self.assertFalse(m.motion_pending)
+    def test_manual_preparation_updates_both_software_states_without_servo_commands(self):
+        for attached in [True,False,True]:
+            m,h,moves=self.setup_manager();m.busy=False;m.assume=Mock()
+            m.assume.wait_for_service.return_value=True;m.assume.call_async.return_value=S(success=True)
+            m.servo=Mock();m.key=Mock();m.rack_servo=Mock()
+            response=m.prepare_cycle(S(data=attached),S(success=False,message=''))
+            self.assertTrue(response.success,response.message)
+            self.assertEqual(m.assume.call_async.call_args.args[0].data,attached)
+            m.model.assert_called_once_with(attached)
+            self.assertEqual(m.state,'attached' if attached else 'detached')
+            m.servo.send_goal_async.assert_not_called();m.key.call_async.assert_not_called();m.rack_servo.call_async.assert_not_called()
+    def test_manual_preparation_cannot_override_a_pending_stop_or_servo(self):
+        for flag in ['busy','motion_pending','servo_pending']:
+            m,h,moves=self.setup_manager();m.busy=False;setattr(m,flag,True);m.assume=Mock()
+            response=m.prepare_cycle(S(data=True),S(success=False,message=''))
+            self.assertFalse(response.success);m.assume.call_async.assert_not_called();m.model.assert_not_called()
+    @patch('dental_tool_control.rack_manager.rclpy.ok',return_value=True)
+    def test_cancel_return_stops_active_motion_before_terminal_and_skips_servos(self,_):
+        import threading
+        m,h,moves=self.setup_manager();m.move=RackManager.move.__get__(m);m.wait=RackManager.wait.__get__(m)
+        result=Future();accepted=S(accepted=True,get_result_async=lambda:result)
+        def cancel():
+            if not result.done():result.set_result(S(result=S(success=False,executed=False,message='cancelled')))
+            return completed(S())
+        accepted.cancel_goal_async=Mock(side_effect=cancel)
+        timer=[]
+        def send(*args,**kwargs):
+            t=threading.Timer(.05,lambda:m.cancel(h));timer.append(t);t.start()
+            return completed(accepted)
+        m.motion=S(send_goal_async=send);m.bench=Mock();m.select_servo=Mock();h.is_cancel_requested=True
+        response=m.deposit(h)
+        for t in timer:t.join()
+        self.assertFalse(response.success);h.canceled.assert_called_once()
+        accepted.cancel_goal_async.assert_called();self.assertTrue(result.done());self.assertFalse(m.motion_pending)
+        m.bench.assert_not_called();m.select_servo.assert_not_called();m.model.assert_not_called()
+    def test_cancel_before_a_tool_step_never_dispatches_it(self):
+        m,h,moves=self.setup_manager();m.cancel_requested=True;m.key=Mock()
+        with self.assertRaises(OperationCancelled):RackManager.bench(m,m.key,False,'key')
+        m.key.assert_not_called()
     def test_unknown_state_never_dispatches_motion(self):
         m,h,moves=self.setup_manager();m.move=RackManager.move.__get__(m);m.state='unknown';m.motion=Mock()
         with self.assertRaisesRegex(RuntimeError,'unknown'):m.move(np.eye(4))
         m.motion.send_goal_async.assert_not_called()
+    def test_replans_a_rejected_transit_once_before_any_execution(self):
+        m,h,moves=self.setup_manager()
+        rejected=S(success=False,planned=False,executed=False,message='Trajectory rejected: Excessive cumulative transit joint travel')
+        m._move_once=Mock(side_effect=[rejected,S(success=True,executed=True)])
+        RackManager.move(m,np.eye(4))
+        self.assertEqual(m._move_once.call_count,2)
+    def test_transit_replanning_remains_bounded(self):
+        m,h,moves=self.setup_manager()
+        m._move_once=Mock(return_value=S(success=False,planned=False,executed=False,message='Trajectory rejected: joint travel'))
+        with self.assertRaisesRegex(RuntimeError,'joint travel'):RackManager.move(m,np.eye(4))
+        self.assertEqual(m._move_once.call_count,2)
+    def test_never_retries_execution_failures_or_close_insertions(self):
+        for kind,planned,executed,message in [
+            ('ompl',True,False,'Trajectory rejected: execution preflight'),
+            ('ompl',True,True,'controller stopped'),
+            ('ompl',False,False,'Execution blocked: missing scene'),
+            ('rack_insert',False,False,'Trajectory rejected: collision'),
+            ('rack_pick_insert',False,False,'Trajectory rejected: collision')]:
+            m,h,moves=self.setup_manager()
+            m._move_once=Mock(return_value=S(success=False,planned=planned,executed=executed,message=message))
+            with self.assertRaises(RuntimeError):RackManager.move(m,np.eye(4),kind)
+            m._move_once.assert_called_once()
+    def test_cancellation_prevents_a_second_planning_attempt(self):
+        m,h,moves=self.setup_manager()
+        def reject(*args):
+            m.cancel_requested=True
+            return S(success=False,planned=False,executed=False,message='Trajectory rejected: joint travel')
+        m._move_once=Mock(side_effect=reject)
+        with self.assertRaises(OperationCancelled):RackManager.move(m,np.eye(4))
+        m._move_once.assert_called_once()
+    @patch('dental_tool_control.rack_manager.time.sleep')
+    def test_survey_requests_heading_comparison_and_never_retries_an_executed_fault(self,_):
+        m,h,moves=self.setup_manager();m.coarse=None;targets=[]
+        def move(target,kind='ompl'):
+            targets.append((target.copy(),kind))
+            raise RuntimeError('controller stopped')
+        m.move=move;seat=m.seat.copy()
+        with self.assertRaisesRegex(RuntimeError,'controller stopped'):m.survey(h)
+        self.assertEqual(len(targets),1);self.assertEqual(targets[0][1],'view')
+        np.testing.assert_allclose(m.seat,seat)
+        m.acquire.assert_not_called();self.assertFalse(m.locked)
 
 
 if __name__=='__main__':unittest.main()

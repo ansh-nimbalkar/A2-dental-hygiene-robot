@@ -7,6 +7,7 @@
 # Encoded marker faces sit 3 mm above the table on the black mounting disks.
 perception:
   ros__parameters:
+    jaw_tape_layout_verified: false  # Set after checking all pads and crown alignment on this setup.
     marker_layout_verified: true
     allow_assumed_marker_layout: true
     marker_size_m: 0.056  # Black encoded square, NOT the backing.

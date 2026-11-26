@@ -32,6 +32,36 @@ def _vector(context, name, fallback):
     return " ".join(str(value) for value in values)
 
 
+def fixture_support(config):
+    table = config["objects"]["tabletop"]
+    mat = config["objects"].get("fixture_mat", {})
+    if not mat.get("enabled", False):
+        return table
+    if "fixture_mat" not in config["object_ids"] or mat.get("geometry_type") != "box":
+        raise RuntimeError("Register the enabled fixture_mat box in object_ids")
+
+    def horizontal_box(box):
+        x, y, z = box["position_m"]
+        w, h, thickness = box["dimensions_m"]
+        qx, qy, qz, qw = box["orientation_xyzw"]
+        if (not all(math.isfinite(v) for v in (x,y,z,w,h,thickness,qx,qy,qz,qw)) or
+                min(w,h,thickness) <= 0 or abs(qx)+abs(qy) > 1e-5 or
+                not math.isclose(qz*qz+qw*qw,1.,abs_tol=.001)):
+            raise RuntimeError("The tabletop and fixture_mat must be horizontal boxes with finite dimensions")
+        return x,y,z,w,h,thickness,2*math.atan2(qz,qw)
+
+    tx,ty,tz,tw,th,td,ta = horizontal_box(table)
+    x,y,z,w,h,d,a = horizontal_box(mat)
+    if not math.isclose(z-d/2,tz+td/2,abs_tol=.0002):
+        raise RuntimeError("The bottom of fixture_mat must rest on the tabletop")
+    dx, dy = x-tx, y-ty
+    c, s = abs(math.cos(a-ta)), abs(math.sin(a-ta))
+    if (abs(math.cos(ta)*dx+math.sin(ta)*dy)+(w*c+h*s)/2 > tw/2+.0002 or
+            abs(-math.sin(ta)*dx+math.cos(ta)*dy)+(w*s+h*c)/2 > th/2+.0002):
+        raise RuntimeError("fixture_mat extends outside the tabletop")
+    return mat
+
+
 def _setup(context):
     mode = LaunchConfiguration("robot_mode").perform(context)
     fake = mode == "fake"
@@ -73,10 +103,8 @@ def _setup(context):
         raise RuntimeError(f"{mode} mode requires profile={expected_profile}, calibrated={not fake}")
     if config.get("reference_frame") != "base_link":
         raise RuntimeError("The integrated UR5e workcell must use reference_frame=base_link")
-    rack_geometry=yaml.safe_load(Path(LaunchConfiguration("rack_config").perform(context)).expanduser().read_text())
-    rack_extension=float(rack_geometry.get("upper_extension_m",0.))
-    if not math.isfinite(rack_extension) or not 0<=rack_extension<=.020:
-        raise RuntimeError("Rack upper extension must be 0..20 mm")
+    support = fixture_support(config)
+    support_z = support["position_m"][2] + support["dimensions_m"][2]/2
     required = {"tabletop", "jaw_model", "tool_rack", "rear_safety_plane", "right_safety_plane"}
     if not fake and not all(
         name in config.get("object_ids", []) and config.get("objects", {}).get(name, {}).get("enabled") is True
@@ -120,15 +148,15 @@ def _setup(context):
             PythonLaunchDescriptionSource(str(bringup / "launch/perception.launch.py")),
             launch_arguments={"robot_mode": mode, "perception_config": perception_path,
                               "reliable_images": LaunchConfiguration("reliable_images"),
-                              "table_height_m": str(config["objects"]["tabletop"]["position_m"][2] +
-                                                    config["objects"]["tabletop"]["dimensions_m"][2] / 2.),
+                              "table_height_m": str(support_z),
+                              "jaw_localization": LaunchConfiguration("jaw_localization"),
+                              "rack_config": LaunchConfiguration("rack_config"),
                               "ros_domain_id": LaunchConfiguration("ros_domain_id")}.items(),
         )]
     workcell = Node(
         package="dental_workcell", executable="workcell_node", output="screen",
         parameters=[workcell_path, {"robot_mode": mode, "allow_provisional_workcell": provisional,
                                    "enable_localization": enable_perception,
-                                   "objects.tool_rack.mesh_z_extension_m": rack_extension,
                                    "external_rack_updates": tool_return}],
     )
 
@@ -180,13 +208,14 @@ def _setup(context):
                 "robot_mode": mode,
                 "enable_tool_return": tool_return,
                 "pickup_before_cleaning": ParameterValue(LaunchConfiguration("pickup_before_cleaning"), value_type=bool),
+                "refine_jaw_at_inspection": enable_perception and LaunchConfiguration("jaw_localization").perform(context)=="colour_edges",
                 "brush_tip_calibrated": tool_geometry["brush"].get("calibrated") is True,
-                "marker_layout_verified": perception_config.get("marker_layout_verified") is True,
+                "marker_layout_verified": perception_config.get("jaw_tape_layout_verified" if LaunchConfiguration("jaw_localization").perform(context)=="colour_edges" else "marker_layout_verified") is True,
                 "workcell_calibrated": config.get("profile") == "real" and config.get("calibrated") is True,
             }],
         ),
         TimerAction(period=5.0, actions=[workcell]),
-    ] + perception_nodes + tool_nodes(context, tool_return, fake, workcell_path, geometry_file, config)
+    ] + perception_nodes + tool_nodes(context, tool_return, fake, workcell_path, geometry_file, support_z)
 
 
 def tool_serial_port(value, fake=False):
@@ -206,7 +235,7 @@ def tool_serial_port(value, fake=False):
     return str(port)
 
 
-def tool_nodes(context, enabled, fake, workcell_path, geometry_file, config):
+def tool_nodes(context, enabled, fake, workcell_path, geometry_file, support_z):
     if not enabled:
         return []
     serial_port = tool_serial_port(LaunchConfiguration("tool_serial_port").perform(context), fake)
@@ -221,7 +250,6 @@ def tool_nodes(context, enabled, fake, workcell_path, geometry_file, config):
               "use_rack_gripper": ParameterValue(LaunchConfiguration("use_rack_gripper"), value_type=bool),
               "tool_geometry_file": geometry_file, "workcell_config": workcell_path,
               "pickup_before_cleaning": ParameterValue(LaunchConfiguration("pickup_before_cleaning"), value_type=bool)}
-    tabletop = config["objects"]["tabletop"]
     return [
         Node(package="dental_tool_control", executable="tool_control_node", output="screen",
              parameters=[str(Path(get_package_share_directory("dental_tool_control"))/"config/tool_control.yaml"),
@@ -238,7 +266,7 @@ def tool_nodes(context, enabled, fake, workcell_path, geometry_file, config):
              parameters=[{"rack_pose_mode": pose_mode, "rack_config": LaunchConfiguration("rack_config"),
                           "use_rack_gripper": ParameterValue(LaunchConfiguration("use_rack_gripper"), value_type=bool),
                           "rack_model": LaunchConfiguration("rack_model"),
-                          "table_height_m": tabletop["position_m"][2] + tabletop["dimensions_m"][2]/2}]),
+                          "table_height_m": support_z}]),
     ]
 
 
@@ -255,8 +283,9 @@ def generate_launch_description():
                               description="Localise R11 rack, pick up brush, clean and return tool; starts tool control"),
         DeclareLaunchArgument("pickup_before_cleaning", default_value="true", choices=["true", "false"],
                               description="Start empty with parked tool; false retains the earlier return-only cycle"),
+        DeclareLaunchArgument("jaw_localization", default_value="colour_edges", choices=["colour_edges", "aruco"]),
         DeclareLaunchArgument("rack_config", default_value=str(Path(get_package_share_directory("dental_description")) / "config/rack.yaml")),
-        DeclareLaunchArgument("rack_localization", default_value="colour", choices=["colour","yolo"], description="Live rack localisation: coloured tape pads (default), or legacy trained YOLO"),
+        DeclareLaunchArgument("rack_localization", default_value="colour_edges", choices=["colour_edges","yolo"], description="Live rack localisation: keyed upper-lid outline (default), or legacy YOLO"),
         DeclareLaunchArgument("rack_model", default_value="", description="Trained YOLOv8 pose ONNX; required only for rack_localization=yolo"),
         DeclareLaunchArgument("rack_survey_height_m", default_value="0.40", description="Wrist optical height above table for fresh rack geometry acquisition (0.38..0.60 m)"),
         DeclareLaunchArgument("use_rack_gripper", default_value="true", choices=["true", "false"],

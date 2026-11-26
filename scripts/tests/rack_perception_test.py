@@ -18,17 +18,16 @@ from dental_perception.rack_node import RackPerception,overlay_message,ready_rgb
 class RackOverlayTest(unittest.TestCase):
     def test_colour_production_callback_without_a_yolo_model(self):
         import tempfile
-        from rack_geometry_test import RackGeometryTest
+        from rack_edges_test import RackEdgesTest
         from rack_recorded_test import replay
-        fixture=RackGeometryTest();fixture.setUp();fixture.camera[2,3]=.4
-        fixture.cad[:,2]+=.0056
-        image=fixture.colour_image();depth,_=fixture.mesh_depth_fixture(False,extension=.0056)
+        fixture=RackEdgesTest();fixture.setUp()
+        image=fixture.render();depth=np.full(image.shape[:2],.45-.0744,np.float32)
         with tempfile.TemporaryDirectory(prefix='dental-colour-test-') as directory:
             path=Path(directory)/'synthetic.npz'
-            np.savez_compressed(path,image=image,depth=depth,k=fixture.k,d=fixture.d,base=fixture.camera)
-            report=replay(path,None,'empty',Path(directory),extension=.0056,method='colour')
+            np.savez_compressed(path,image=image,depth=depth,k=fixture.k,d=fixture.d,base=fixture.base)
+            report=replay(path,None,'empty',Path(directory),extension=.0056,method='colour_edges')
         self.assertTrue(report['fine']);self.assertTrue(report['missing_depth_diagnostic_only']);self.assertTrue(report['blank_rgb_rejected']);self.assertTrue(report['stale_rejected'])
-        self.assertLess(np.linalg.norm(np.array(report['position_m'])-fixture.rack[:3,3]),.001)
+        self.assertLess(np.linalg.norm(np.array(report['position_m'])-fixture.pose[:3,3]),.002)
     def test_exact_bgr_layout_and_acquisition_header(self):
         pixels=np.arange(72,dtype=np.uint8).reshape(4,6,3)[:,::2,:]
         header=Header(frame_id='camera_color_optical_frame');header.stamp.sec=123;header.stamp.nanosec=456

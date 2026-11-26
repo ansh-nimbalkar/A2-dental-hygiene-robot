@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="220mm" height="240mm" viewBox="-110 -115 220 240">
+  <title>Jaw v12 keyed edge tape placement</title>
+  <desc>Top view: 5 mm orange strips along the 188 by 53.7 mm wide plate section. A 15 mm green L replaces orange at front-left, CAD minus X plus Y. Leave a 44 mm front gap around the raised arch and tab; leave a 12 mm rear tab gap. Keep teeth and white reference areas clear.</desc>
+  <rect x="-110" y="-115" width="220" height="240" fill="white"/>
+  <g font-family="sans-serif" fill="#222" font-size="4">
+    <text x="0" y="-104" font-size="6" text-anchor="middle">JAW v12: TOP VIEW</text>
+    <text x="0" y="-97" text-anchor="middle">Front / central teeth / CAD +Y ↑</text>
+    <rect x="-5" y="-93.6" width="10" height="187.2" rx="3" fill="#eee" stroke="#777" stroke-width="0.4"/>
+    <rect x="-94" y="-26.85" width="188" height="53.7" rx="1" fill="#f6f6f6" stroke="#333" stroke-width="0.5"/>
+    <g fill="#f97316">
+      <rect x="-94" y="-26.85" width="5" height="53.7"/>
+      <rect x="89" y="-26.85" width="5" height="53.7"/>
+      <rect x="-94" y="-26.85" width="72" height="5"/>
+      <rect x="22" y="-26.85" width="72" height="5"/>
+      <rect x="-94" y="21.85" width="88" height="5"/>
+      <rect x="6" y="21.85" width="88" height="5"/>
+    </g>
+    <path d="M-94 -26.85 H-79 V-21.85 H-89 V-11.85 H-94 Z" fill="#16a34a"/>
+    <g fill="#ddd" stroke="#999" stroke-width="0.35">
+      <rect x="-60.57" y="9.62" width="6" height="6"/>
+      <rect x="-50.65" y="-1.13" width="6" height="6"/>
+      <rect x="-38.93" y="-10.34" width="6" height="6"/>
+      <rect x="-25.22" y="-16.85" width="6" height="6"/>
+      <rect x="-10.33" y="-19.64" width="6" height="6"/>
+      <rect x="4.33" y="-19.64" width="6" height="6"/>
+      <rect x="19.22" y="-16.85" width="6" height="6"/>
+      <rect x="32.93" y="-10.34" width="6" height="6"/>
+      <rect x="44.65" y="-1.13" width="6" height="6"/>
+      <rect x="54.57" y="9.62" width="6" height="6"/>
+    </g>
+    <g fill="none" stroke="#333" stroke-width="0.4">
+      <path d="M-94 -38 H94 M-94 -35 V-41 M94 -35 V-41"/>
+      <path d="M100 -26.85 V26.85 M97 -26.85 H103 M97 26.85 H103"/>
+      <path d="M-86 -24 L-70 -63 H-25"/>
+      <path d="M2 -26 L23 -75 H75"/>
+    </g>
+    <text x="0" y="-40" text-anchor="middle">188 mm wide section</text>
+    <text x="105" y="0" text-anchor="middle" transform="rotate(90 105 0)">53.7 mm</text>
+    <text x="-72" y="-68">GREEN L: 15 mm arms × 5 mm</text>
+    <text x="25" y="-80">44 mm front gap: arch + tab</text>
+    <text x="0" y="9" text-anchor="middle">Keep teeth / white base clear</text>
+    <text x="0" y="42" text-anchor="middle">ORANGE perimeter: 5 mm wide</text>
+    <text x="0" y="49" text-anchor="middle">Outer tape edge flush with wide plate edge</text>
+    <text x="0" y="65" text-anchor="middle">Leave 12 mm at rear tab; do not trace around tabs.</text>
+    <text x="0" y="106" text-anchor="middle">One layer, flat joins; matte colour preferred.</text>
+    <text x="0" y="115" text-anchor="middle" font-size="3.5">Placement diagram, not a calibration target. Use labelled dimensions.</text>
+  </g>
+</svg>

@@ -27,7 +27,7 @@ from dental_perception.rack_node import RackPerception,overlay_message
 from dental_perception.rack_geometry import quaternion
 
 
-def replay(path,net,occupancy,output,extension=0.,method='yolo'):
+def replay(path,net,occupancy,output,extension=0.,method='yolo',expect_fine=True):
     with np.load(path) as saved:
         data={key:saved[key] for key in ['image','depth','k','d','base']}
     bgr,depth=data['image'],data['depth']
@@ -38,7 +38,7 @@ def replay(path,net,occupancy,output,extension=0.,method='yolo'):
     node.extension=extension
     node.search_centre=None;node.detector_rotation=0;node.last=0;node.warned=0
     config=yaml.safe_load((ROOT/'src/dental_description/config/rack.yaml').read_text())
-    node.cad=np.array(config['keypoints_m']);node.colour_settings=config['colour_features']
+    node.cad=np.array(config['keypoints_m']);node.colour_settings=config['colour_features'];node.edge_settings=config.get('edge_features',{})
     node.cad[:,2]+=extension
     node.pub=Mock();node.coarse_pub=Mock();node.overlay=Mock();node.get_logger=lambda:Mock()
     tf=Transform();tf.translation.x,tf.translation.y,tf.translation.z=data['base'][:3,3].tolist()
@@ -64,19 +64,22 @@ def replay(path,net,occupancy,output,extension=0.,method='yolo'):
     coarse=node.coarse_pub.publish.call_args.args[0].pose.pose.position
     record={'capture':str(path),'method':method,'coarse':True,'inference_quarter_turns':node.detector_rotation}
     # Distant overview finds a survey target; docking requires a new close view.
-    close=data['base'][2,3]<.55
+    close=data['base'][2,3]<=.60 and data['base'][2,2]<=-.94
     if close:
         node.search_centre=np.array([coarse.x,coarse.y,coarse.z]);node.pub.reset_mock()
-        tick();assert node.pub.publish.called,'Close geometry search did not produce a fine pose'
-        msg=node.pub.publish.call_args.args[0];p=msg.pose.pose.position
-        record.update(fine=True,position_m=[p.x,p.y,p.z],sigma_xy_m=float(np.sqrt(msg.pose.covariance[0])))
+        tick()
+        assert node.pub.publish.called==expect_fine,'Unexpected fine-pose acceptance/rejection'
+        if expect_fine:
+            msg=node.pub.publish.call_args.args[0];p=msg.pose.pose.position
+            record.update(fine=True,position_m=[p.x,p.y,p.z],sigma_xy_m=float(np.sqrt(msg.pose.covariance[0])))
+        else:record['fine']=False
     else:record.update(fine='requires close survey')
     preview=node.overlay.publish.call_args.args[0]
     image=np.frombuffer(bytes(preview.data),np.uint8).reshape(preview.height,preview.width,3)
     cv2.imwrite(str(output/(path.stem+'.png')),image)
     node.pub.reset_mock();node.coarse_pub.reset_mock()
     tick(np.zeros_like(depth))
-    if method=='colour':
+    if method in ('colour_edges',):
         assert node.coarse_pub.publish.called,'Colour detection must tolerate missing circular depth'
         record['missing_depth_diagnostic_only']=True
     else:
@@ -92,7 +95,7 @@ def replay(path,net,occupancy,output,extension=0.,method='yolo'):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--method',choices=['colour','yolo'],default='yolo')
+    p.add_argument('--method',choices=['colour_edges','yolo'],default='yolo')
     p.add_argument('--model',type=Path,help='Required only for --method yolo')
     p.add_argument('--occupancy',choices=['parked','empty'],required=True)
     p.add_argument('--output',type=Path,required=True)

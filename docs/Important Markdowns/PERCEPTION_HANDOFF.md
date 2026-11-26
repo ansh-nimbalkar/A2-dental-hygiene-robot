@@ -1,7 +1,17 @@
+> Current localisation: `colour_edges` is the default for jaw and rack. Square-pad
+> pose methods have been removed. Follow the [current edge placement and validation
+> guide](../tool_return.md#coloured-edge-localisation-default). Camera intrinsics and
+> camera-to-tool TF are unchanged. ArUco remains a separate verification option.
+
 # Wrist RealSense: simulation and UR5e testing protocol
 
+The current default is keyed jaw edges. The printed-card calibration below applies to
+`jaw_localization:=aruco`. Follow the [jaw tape placement and commissioning guide](../tool_return.md#coloured-edge-localisation-default)
+for the new fixture and its independent layout verification.
+
+
 All launch entry points are in dental_bringup. The wrist RealSense supplies both
-ArUco localisation and registered RGB-D inspection; no overhead camera is used.
+edge localisation and registered RGB-D inspection; no overhead camera is used.
 Its mount is fixed to tool0, and the robot TF at image acquisition time supplies
 its changing pose in base_link.
 
@@ -323,8 +333,8 @@ disabled until the station checks are completed.
 
 The default mounting transform remains tool0 -> CAD:
 XYZ [0,0,0.0498] m, RPY [pi,0,0]. It combines the 5 mm camera plate, measured
-35 mm receiver datum and 9.8 mm CAD offset. The provisional 20 mm bristle
-extension puts dental_brush_tip at tool0 XYZ [-0.00985,0,0.2308] m.
+35 mm receiver datum and 9.8 mm CAD offset. The measured 10 mm bristle
+extension puts dental_brush_tip at tool0 XYZ [-0.00985,0,0.2208] m.
 
 The table top is base_link Z=0. Rack and safety boundaries still use the agreed
 provisional positions. ArUco black encoded squares are 56 mm, not the 83 mm
@@ -501,11 +511,13 @@ With robot motion disabled, use freedrive and release it before observing:
    when the pendant's active TCP is zero. base and base_link have different axis
    conventions. A pendant pose with an active brush TCP must instead be compared
    with the corresponding brush frame, not tool0.
-3. Confirm the configured bristle tip is at the physical bristle end. The 20 mm
-   extension remains an assumption until this is checked. A flange/tool0 pose is
+3. Confirm the configured bristle tip is at the physical bristle end. The measured
+   extension is 10 mm in the default and 2026-11-26 profile. A flange/tool0 pose is
    not the brush-tip pose.
-   The RealSense link currently provides TF, without a camera-housing collision
-   mesh; inspect housing/cable clearance separately when reviewing the real sweep.
+   The URDF now includes the course camera plate, D435 body bounds and a single
+   conservative receiver-stack envelope. The calibrated camera frame and TCP are
+   unchanged. Compare these shapes with the installed assembly; loose cables
+   still need a separate sweep-clearance check.
 4. Confirm table height, rack pose/extents and boundary placement agree with the
    station. Correct the session workcell YAML if needed. Grounding the jaw mesh
    to a configured table cannot establish the table's actual location.
@@ -593,7 +605,7 @@ motion/settling transients without widening the 4 mm crown check or retrying
 until a frame happens to pass. If the failure persists during repeated stationary
 inspections, check crown overlays, RGB-D registration and camera/tooth transforms.
 A physical brush-tip discrepancy is a separate calibration issue: verify the
-tool0-to-bristle-tip translation/orientation, including the provisional 20 mm
+tool0-to-bristle-tip translation/orientation, including the measured 10 mm
 bristle extension, before continuing near-tooth motion. Do not shift jaw/tooth
 frames to compensate for an incorrect TCP.
 
@@ -686,26 +698,31 @@ rejection remain active. Nearest equivalent in-bounds joint angles are chosen
 before planning; completed trajectories are never wrapped to conceal a turn.
 IK samples nearby and alternative elbow/wrist branches without the old 1.75-rad
 search box. Travel scoring penalises wrist travel twice and arm travel once.
-Three OMPL attempts are compared using their complete raw joint travel; RViz is
-then sent the selected plan, and logs report total joint/wrist travel in degrees.
+Up to three IK endpoints per requested heading are retained. Straight joint paths
+are sampled against the live scene every 0.002 rad; blocked nearer endpoints can
+receive two bounded OMPL attempts. Complete trajectory travel determines the
+selected plan, shown in RViz with total joint/wrist travel reported in the logs.
 This is a preference among sampled candidates, not a proof of a globally shortest
 collision-free path. Review the selected path before commissioning execution.
 Restart the rebuilt workflow before using 0.0: the old node rejected that value.
 
-Overview uses the live camera position captured on 2026-11-24:
-base_link [0.5201,0.1445,0.6900] m. Its captured horizontal heading is fixed,
-with roll/pitch levelled to look down. The outward tool0-to-camera_link direction
-is `overview_mount_azimuth_rad=0.228345` (about 13.08 degrees from +X towards +Y);
-the live optical heading is about -86.68 degrees. It does not depend on the
-starting wrist orientation. `overview_mount_frame` defaults to camera_link.
-The current lab_20261124_robot2 session configuration uses the same values.
+Overview uses the optical pose captured on 2026-11-26: base_link
+[0.523924,0.236293,0.571897] m, quaternion xyzw
+[-0.707492028,0.70672129,0.000052917,0.000214681]. Position and orientation are
+configured by `overview_position_m` and `overview_orientation_xyzw`; they do not
+depend on the starting wrist orientation. Older profiles without a quaternion
+retain the mount-azimuth convention. The 1.60 x 1.40 m worktop is a provisional
+coverage model; visible edges and the orientation key, a reachable view and
+consistent image-time transforms remain necessary.
 
-At the active 1280x720 intrinsics this view covers approximately 0.97 x 0.55 m
-on the tabletop. The 1.60 x 1.40 m worktop covers its full projected footprint.
-It is a provisional coverage model; detection still needs all four markers in
-view and treatment still needs a reachable collision-free target. The accepted
-downward pose passed the live calibrated robot's read-only IK and state-validity
-checks; no real motion was commanded by that verification.
+Jaw inspection and rack survey compare both equivalent image headings by joint
+travel while preserving the optical centre and viewing normal. The supervisor
+retains the executed inspection pose for return visits. Mechanical rack insertion
+keeps its CAD clocking. The camera plate, official D435 body bounds and one
+receiver-stack envelope now participate in arm/workcell collision checks; the
+measured 35 mm receiver stack and existing camera/TCP calibration are unchanged.
+This increment has offline fake-hardware verification; real assembly clearance
+and the selected paths still need commissioning review.
 
 Joint-limit rejection messages report
 the peak raw excursion over the entire trajectory, not the first threshold

@@ -71,10 +71,17 @@ def _setup(context):
     semantic_model = xacro.process_file(
         str(share / "srdf/ur.srdf.xacro"), mappings={"name": "ur", "prefix": ""},
     )
-    adjacent = semantic_model.createElement("disable_collisions")
-    for key, value in {"link1": "dental_ee_cad_origin", "link2": "dental_ee_bristles", "reason": "Adjacent"}.items():
-        adjacent.setAttribute(key, value)
-    semantic_model.documentElement.appendChild(adjacent)
+    camera_frame=ET.fromstring(model).find("joint[@name='dental_wrist_camera_joint']/child").get("link")
+    # Only fixed mating contacts. Camera/plate checks against wrist_2 and the
+    # rest of the arm/workcell remain active throughout planning and execution.
+    for first,second in [("dental_ee_cad_origin","dental_ee_bristles"),
+                         ("wrist_3_link","dental_camera_mount"),
+                         ("dental_camera_mount",camera_frame),
+                         ("dental_camera_mount","dental_receiver_housing"),
+                         ("dental_receiver_housing","dental_ee_cad_origin")]:
+        adjacent = semantic_model.createElement("disable_collisions")
+        for key,value in {"link1":first,"link2":second,"reason":"Adjacent"}.items():adjacent.setAttribute(key,value)
+        semantic_model.documentElement.appendChild(adjacent)
     semantic = {"robot_description_semantic": semantic_model.toxml()}
     kinematics = str(share / "config/kinematics.yaml")
     planning = {"robot_description_planning": config("joint_limits.yaml")}
@@ -129,7 +136,7 @@ def _setup(context):
         "Topic": {"Value": "/dental/motion/brushing_path", "Depth": 1,
                   "Reliability Policy": "Reliable", "Durability Policy": "Transient Local"},
     })
-    overlays = [("Jaw localisation - ArUco", "/dental/perception/localisation_overlay"),
+    overlays = [("Jaw localisation", "/dental/perception/localisation_overlay"),
                 ("Tooth inspection - blemishes", "/dental/perception/overlay")]
     if LaunchConfiguration("enable_tool_return").perform(context) == "true" and not fake:
         overlays.append(("Tool rack - colour and geometry", "/dental/perception/rack_overlay"))
@@ -142,6 +149,7 @@ def _setup(context):
                       "Reliability Policy": "Reliable", "Durability Policy": "Volatile"},
         })
     frames = ["base_link", "tool0", "dental_model", "dental_brush_tip", "camera_color_optical_frame", "tool_rack", "dental_tool_tip"]
+    frames += ["dental_camera_mount","dental_receiver_housing",camera_frame]
     frames += [f"tooth_{i:02d}" for i in range(1, 11)]
     manager["Displays"].append({
         "Class": "rviz_default_plugins/TF", "Name": "Dental coordinate frames",

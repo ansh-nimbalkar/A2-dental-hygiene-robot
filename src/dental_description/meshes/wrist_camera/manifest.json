@@ -1,0 +1,32 @@
+{
+  "plate_source": "cam_mount.step",
+  "plate_sha256": "a208da4fc5178f451c9b44f30550ab20d9d11e3006d1dc2d68813e8e7da91396",
+  "mesh_units": "millimetres",
+  "gmsh_version": "4.14.1",
+  "plate_bounds_mm": [
+    -37.50000010000001,
+    -45.0000001,
+    -1e-07,
+    112.5000001,
+    45.0000001,
+    5.0000001
+  ],
+  "plate_triangles": 41960,
+  "relative_volume_error": 4.920890377516945e-05,
+  "d435_mesh_source": "https://github.com/realsenseai/realsense-ros/blob/ros2-master/realsense2_description/meshes/d435.dae",
+  "d435_urdf_source": "https://github.com/realsenseai/realsense-ros/blob/ros2-master/realsense2_description/urdf/_d435.urdf.xacro",
+  "d435_mesh_sha256": "42f3b66f47a1f8f425a2e4dc07c1d9c283183167d8441f520a15623d98f9bf78",
+  "d435_camera_link_bounds_m": [
+    [
+      -0.0207547,
+      -0.0624142,
+      -0.0125
+    ],
+    [
+      0.0043,
+      0.0275001,
+      0.0125
+    ]
+  ],
+  "d435_representation": "Conservative box enclosing official visual mesh in existing camera_link; no optical TF replacement"
+}

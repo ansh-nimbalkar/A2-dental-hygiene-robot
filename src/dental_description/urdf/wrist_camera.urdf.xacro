@@ -1,0 +1,56 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro">
+  <xacro:macro name="dental_wrist_camera" params="geometry assembly">
+    <link name="dental_camera_mount">
+      <visual>
+        <geometry><mesh filename="package://dental_description/meshes/wrist_camera/cam_mount.stl" scale="0.001 0.001 0.001"/></geometry>
+        <material name="camera_plate_aluminium"><color rgba="0.55 0.59 0.64 1"/></material>
+      </visual>
+      <collision>
+        <geometry><mesh filename="package://dental_description/meshes/wrist_camera/cam_mount.stl" scale="0.001 0.001 0.001"/></geometry>
+      </collision>
+    </link>
+    <joint name="dental_camera_mount_joint" type="fixed">
+      <parent link="tool0"/><child link="dental_camera_mount"/>
+      <origin xyz="${' '.join([str(v) for v in assembly['camera_mount']['xyz_m']])}"
+              rpy="${' '.join([str(v) for v in assembly['camera_mount']['rpy_rad']])}"/>
+    </joint>
+    <link name="dental_receiver_housing">
+      <visual>
+        <geometry><box size="${' '.join([str(v) for v in assembly['receiver_stack']['dimensions_m']])}"/></geometry>
+        <material name="receiver_stack_envelope"><color rgba="0.42 0.45 0.50 0.8"/></material>
+      </visual>
+      <collision>
+        <geometry><box size="${' '.join([str(v) for v in assembly['receiver_stack']['dimensions_m']])}"/></geometry>
+      </collision>
+    </link>
+    <joint name="dental_receiver_housing_joint" type="fixed">
+      <parent link="tool0"/><child link="dental_receiver_housing"/>
+      <origin xyz="${' '.join([str(v) for v in assembly['receiver_stack']['xyz_m']])}"/>
+    </joint>
+
+    <!-- Official D435 mesh bounds expressed in the existing calibrated link.
+         No camera optical frames, masses or sensor extrinsics are replaced. -->
+    <link name="${geometry['wrist_camera']['frame']}">
+      <visual>
+        <origin xyz="${' '.join([str(v) for v in assembly['d435_body']['xyz_m']])}"/>
+        <geometry><box size="${' '.join([str(v) for v in assembly['d435_body']['dimensions_m']])}"/></geometry>
+        <material name="d435_aluminium"><color rgba="0.68 0.72 0.77 1"/></material>
+      </visual>
+      <visual>
+        <origin xyz="0.0042 -0.0175 0"/>
+        <geometry><box size="0.0002 0.086 0.021"/></geometry>
+        <material name="d435_front"><color rgba="0.06 0.07 0.08 1"/></material>
+      </visual>
+      <collision>
+        <origin xyz="${' '.join([str(v) for v in assembly['d435_body']['xyz_m']])}"/>
+        <geometry><box size="${' '.join([str(v) for v in assembly['d435_body']['dimensions_m']])}"/></geometry>
+      </collision>
+    </link>
+    <joint name="dental_wrist_camera_joint" type="fixed">
+      <parent link="tool0"/><child link="${geometry['wrist_camera']['frame']}"/>
+      <origin xyz="${' '.join([str(v) for v in geometry['wrist_camera']['xyz_m']])}"
+              rpy="${' '.join([str(v) for v in geometry['wrist_camera']['rpy_rad']])}"/>
+    </joint>
+  </xacro:macro>
+</robot>

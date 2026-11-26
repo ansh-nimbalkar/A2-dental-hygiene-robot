@@ -1,5 +1,4 @@
-"""Metric rack pose from deliberately placed green/orange tape pads."""
-from itertools import combinations,permutations
+"""Shared tape segmentation and independent flat-surface depth verification."""
 import cv2
 import numpy as np
 
@@ -8,122 +7,91 @@ def colour_masks(image,settings):
     hsv=cv2.cvtColor(image,cv2.COLOR_BGR2HSV)
     masks={}
     for name in ('green','orange'):
-        lower=np.asarray(settings[name+'_hsv_lower'],np.uint8)
-        upper=np.asarray(settings[name+'_hsv_upper'],np.uint8)
-        if lower.shape!=(3,) or upper.shape!=(3,) or np.any(lower>upper):
-            raise ValueError('Rack HSV bounds require ordered H/S/V triples')
-        mask=cv2.inRange(hsv,lower,upper)
+        lower=np.asarray(settings[name+'_hsv_lower'],float)
+        upper=np.asarray(settings[name+'_hsv_upper'],float)
+        if (lower.shape!=(3,) or upper.shape!=(3,) or
+                not np.isfinite([lower,upper]).all() or
+                np.any(lower<0) or np.any(upper<0) or
+                np.any(lower>[179,255,255]) or np.any(upper>[179,255,255]) or
+                np.any(lower[1:]>upper[1:])):
+            raise ValueError('Rack HSV bounds require valid H/S/V triples and ordered S/V')
+        if lower[0]>upper[0]:
+            high=cv2.inRange(hsv,lower,np.array([179,upper[1],upper[2]]))
+            low=cv2.inRange(hsv,np.array([0,lower[1],lower[2]]),upper)
+            mask=cv2.bitwise_or(high,low)
+        else:
+            mask=cv2.inRange(hsv,lower,upper)
+        if name=='green':
+            # Same chromatic support as C++ tape_colour_mask(). Keep the
+            # original dominant-green branch, including moderately desaturated
+            # tape. Sanded tape under blue lighting can instead be saturated
+            # cyan-green: accept its low red channel without requiring G > B.
+            # HSV alone includes the blue-lit white plastic in these captures.
+            blue,green,red=cv2.split(image.astype(np.float32))
+            other=np.maximum(blue,red)
+            dominant=(green>=1.05*other)&(green>=other+8.)
+            cyan=(green>=.90*blue)&(red<=.30*np.maximum(blue,green))&(green>=red+12.)
+            excess=dominant|cyan
+            mask=cv2.bitwise_and(mask,excess.astype(np.uint8)*255)
+            mask=cv2.morphologyEx(mask,cv2.MORPH_CLOSE,np.ones((3,3),np.uint8))
         masks[name]=cv2.morphologyEx(mask,cv2.MORPH_OPEN,np.ones((3,3),np.uint8))
     return masks
 
 
-def colour_rack_pose(image,cad,k,d,base,table_z,settings,masks=None):
-    """Fit a proper in-plane rigid transform to identified pad centres.
+def white_lid_support(image,cad,k,d,base,pose,inset=.008,minimum_lightness=110):
+    """Check plastic just inward of the outline corners, clear of the black tool.
 
-    Three green pads and one orange pad occupy the configured outer fasteners.
-    At least three pads, including orange, are required. Missing pads are never
-    inferred from a previous frame. Exposure-time camera TF and known lid height
-    map centroids to the horizontal lid plane; depth validates this independently.
+    Each corner samples small patches inboard along both axes. The
+    warm wooden worktop fails this colour check even when its hue resembles tape.
     """
-    cad=np.asarray(cad,float)[:4]
-    colours=settings['pad_colours']
-    if colours.count('orange')!=1 or colours.count('green')!=3 or len(colours)!=4:
-        raise ValueError('Rack tape layout requires three green pads and one orange pad')
-    if cad.shape!=(4,3) or not np.isfinite(cad).all() or np.ptp(cad[:,2])>1e-6:
-        raise ValueError('Rack tape pads require four coplanar CAD fasteners')
-    size=float(settings['pad_size_m'])
-    minimum=float(settings.get('pad_min_size_m',.004));maximum=float(settings.get('pad_max_size_m',.035))
-    if not .002<=minimum<=size<=maximum<=.050:
-        raise ValueError('Rack pad sizes require 2 mm <= minimum <= sample size <= maximum <= 50 mm')
-    height=table_z+cad[0,2]
-    masks=colour_masks(image,settings) if masks is None else masks
-    def deproject(pixels):
-        rays=np.c_[cv2.undistortPoints(np.asarray(pixels,float),k,d).reshape(-1,2),np.ones(len(pixels))]@base[:3,:3].T
-        if np.any(rays[:,2]>=-.1):raise ValueError('Rack tape view is not directed towards table')
-        distance=(height-base[2,3])/rays[:,2]
-        if np.any(distance<=0):raise ValueError('Rack tape plane is behind camera')
-        return (base[:3,3]+rays*distance[:,None])[:,:2]
-    blobs={};diagnostics={}
-    for name,mask in masks.items():
-        contours,_=cv2.findContours(mask,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)
-        found=[];regions=0;size_rejected=0;shape_rejected=0
-        for contour in contours:
-            if cv2.contourArea(contour)<8:continue
-            regions+=1
-            polygon=deproject(contour.reshape(-1,2))
-            area=cv2.contourArea(polygon.astype(np.float32))
-            _,dimensions,_=cv2.minAreaRect(polygon.astype(np.float32))
-            short,long=sorted(dimensions)
-            # Patch centres identify the CAD features; their edges need not be
-            # identical 8 mm squares. Hand-cut rectangles can be considerably
-            # larger. Metric size bounds still exclude large background regions.
-            if short<minimum or long>maximum or not .5*minimum**2<=area<=maximum**2:
-                size_rejected+=1;continue
-            solidity=cv2.contourArea(contour)/max(1.,cv2.contourArea(cv2.convexHull(contour)))
-            if long/short>3. or area/(short*long)<.5 or solidity<.75:
-                shape_rejected+=1;continue
-            moment=cv2.moments(contour)
-            pixel=np.array([moment['m10']/moment['m00'],moment['m01']/moment['m00']])
-            found.append((pixel,deproject([pixel])[0]))
-        if len(found)>12:raise ValueError('Too many same-colour pads; keep other coloured objects outside rack view')
-        blobs[name]=found
-        diagnostics[name]=f'{regions} regions, {size_rejected} size/{shape_rejected} shape rejects, {np.count_nonzero(mask)} mask pixels'
-    if not blobs['orange'] or len(blobs['green'])<2:
-        raise ValueError(f'Rack tape: {len(blobs["green"])} green, {len(blobs["orange"])} orange pads; need orange + at least two green. Green: {diagnostics["green"]}; orange: {diagnostics["orange"]}')
-    anchor=colours.index('orange');references=[i for i,c in enumerate(colours) if c=='green']
-    fits=[]
-    for orange in blobs['orange']:
-        for count in [3,2]:
-            if len(blobs['green'])<count:continue
-            for subset in combinations(references,count):
-                ids=[anchor,*subset];a=cad[ids,:2]
-                expected=np.linalg.norm(a[:,None]-a[None,:],axis=2)
-                for selected in permutations(blobs['green'],count):
-                    values=[orange,*selected];b=np.array([v[1] for v in values])
-                    if np.max(abs(np.linalg.norm(b[:,None]-b[None,:],axis=2)-expected))>.005:continue
-                    aa=a-a.mean(0);bb=b-b.mean(0)
-                    yaw=np.arctan2(np.sum(aa[:,0]*bb[:,1]-aa[:,1]*bb[:,0]),np.sum(aa*bb))
-                    co,si=np.cos(yaw),np.sin(yaw);rot=np.array([[co,-si],[si,co]])
-                    xy=b.mean(0)-rot@a.mean(0)
-                    errors=np.linalg.norm(a@rot.T+xy-b,axis=1);rms=float(np.sqrt(np.mean(errors**2)))
-                    if rms>.002 or errors.max()>.003:continue
-                    pixels=np.full((4,2),np.nan);pixels[ids]=np.array([v[0] for v in values])
-                    fits.append((len(ids),rms,yaw,xy,pixels))
-    if not fits:raise ValueError('Coloured pads do not match rack fastener spacing; check pad centres/colours')
-    fits.sort(key=lambda f:(-f[0],f[1]));count,error,yaw,xy,pixels=fits[0]
-    for _,_,other,position,_ in fits[1:]:
-        difference=abs(np.arctan2(np.sin(other-yaw),np.cos(other-yaw)))
-        if difference>np.deg2rad(5) or np.linalg.norm(position-xy)>.004:
-            raise ValueError('Coloured rack layout ambiguous; multiple positions/orientations fit')
-    co,si=np.cos(yaw),np.sin(yaw);pose=np.eye(4)
-    pose[:3,:3]=[[co,-si,0],[si,co,0],[0,0,1]];pose[:2,3]=xy;pose[2,3]=table_z
-    return pose,pixels,error
+    signs=np.sign(cad[:4,:2].mean(0)-cad[:4,:2])
+    points=np.repeat(cad[:4],3,axis=0)
+    steps=np.array([[inset,0],[0,inset],[inset,inset]])
+    points[:,:2]+=(signs[:,None,:]*steps).reshape(-1,2)
+    camera=np.linalg.inv(base)@pose
+    if np.any((points@camera[:3,:3].T+camera[:3,3])[:,2]<=0):return False
+    pixels=cv2.projectPoints(points,cv2.Rodrigues(camera[:3,:3])[0],camera[:3,3],k,d)[0].reshape(4,3,2)
+    supported=0
+    for corner in pixels:
+        white_neighbour=False
+        for x,y in np.rint(corner).astype(int):
+            if x<2 or y<2 or x>=image.shape[1]-2 or y>=image.shape[0]-2:continue
+            patch=cv2.cvtColor(image[y-2:y+3,x-2:x+3],cv2.COLOR_BGR2LAB).astype(float)
+            lightness,a,b=np.moveaxis(patch,-1,0)
+            white=(lightness>=minimum_lightness)&(b<=138)&(np.hypot(a-128,b-128)<=45)
+            if white.mean()>=.6:white_neighbour=True;break
+        if white_neighbour:supported+=1
+    return supported>=3
 
 
-def verify_colour_depth(depth,pixels,k,d,base,height,pad_size):
-    """Optional robust check on flat pad interiors, never on the entrance hole.
+def surface_depth_offset(depth,pixel,k,d,base,height,sample_width):
+    """Median world-Z residual from a well-supported, locally flat strip interior."""
+    radius=max(2,int(round(.30*sample_width*min(k[0,0],k[1,1])/max(.15,base[2,3]-height))))
+    x,y=np.rint(pixel).astype(int)
+    x0,x1=max(0,x-radius),min(depth.shape[1],x+radius+1)
+    y0,y1=max(0,y-radius),min(depth.shape[0],y+radius+1)
+    if x0>=x1 or y0>=y1:return None
+    yy,xx=np.mgrid[y0:y1,x0:x1]
+    z=depth[y0:y1,x0:x1].ravel()
+    good=np.isfinite(z)&(z>.15)&(z<1.5)
+    if good.sum()<8 or good.mean()<.4:return None
+    pixels=np.c_[xx.ravel()[good],yy.ravel()[good]].astype(float)
+    rays=np.c_[cv2.undistortPoints(pixels,k,d).reshape(-1,2),np.ones(good.sum())]
+    residual=(rays@base[2,:3])*z[good]+base[2,3]-height
+    mid=float(np.median(residual))
+    return mid if np.median(abs(residual-mid))<=.004 else None
 
-    Sparse/noisy stereo returns are diagnostic. Three consistent, well-supported
-    pads disagreeing with the known plane by >12 mm reject the measurement.
-    """
+
+def verify_colour_depth(depth,pixels,k,d,base,height,sample_width,sample_label='surfaces'):
+    """Three consistent, supported surface heights can veto the colour pose."""
     if depth is None:return 'depth unavailable'
     offsets=[]
-    radius=max(2,int(round(.30*pad_size*min(k[0,0],k[1,1])/max(.15,base[2,3]-height))))
     for pixel in pixels:
-        if not np.isfinite(pixel).all():continue
-        x,y=np.rint(pixel).astype(int)
-        x0,x1=max(0,x-radius),min(depth.shape[1],x+radius+1)
-        y0,y1=max(0,y-radius),min(depth.shape[0],y+radius+1)
-        if x0>=x1 or y0>=y1:continue
-        yy,xx=np.mgrid[y0:y1,x0:x1];z=depth[y0:y1,x0:x1].ravel()
-        good=np.isfinite(z)&(z>.15)&(z<1.5)
-        if good.sum()<8 or good.mean()<.4:continue
-        rays=np.c_[cv2.undistortPoints(np.c_[xx.ravel()[good],yy.ravel()[good]].astype(float),k,d).reshape(-1,2),np.ones(good.sum())]
-        world=(rays*z[good,None])@base[:3,:3].T+base[:3,3]
-        residual=world[:,2]-height;mid=float(np.median(residual))
-        if np.median(abs(residual-mid))<=.004:offsets.append(mid)
+        if np.isfinite(pixel).all():
+            offset=surface_depth_offset(depth,pixel,k,d,base,height,sample_width)
+            if offset is not None:offsets.append(offset)
     if not offsets:return 'depth sparse/noisy'
     mid=float(np.median(offsets));consistent=np.array(offsets)[abs(np.array(offsets)-mid)<=.004]
     if len(consistent)>=3 and abs(float(np.median(consistent)))>.012:
-        raise ValueError(f'Colour/depth height disagreement {mid*1000:+.1f} mm on {len(consistent)} pads; check camera/table geometry')
-    return f'depth {mid*1000:+.1f}mm/{len(offsets)} pads'
+        raise ValueError(f'Colour/depth height disagreement {mid*1000:+.1f} mm on {len(consistent)} {sample_label}; check camera/table geometry')
+    return f'depth {mid*1000:+.1f}mm/{len(offsets)} {sample_label}'

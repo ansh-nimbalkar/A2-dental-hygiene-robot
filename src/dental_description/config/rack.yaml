@@ -1,21 +1,23 @@
-# R11_motorised_rack_1station_full.stl, native CAD mm -> metres.
+# tool_rack1_with_spacer.stl, native CAD mm -> metres.
 # Spacer between base plate and upper body raises the WHOLE upper body:
 # lid, fasteners, entrance and parked tool; base plate stays on the table.
-# Coordinates below remain nominal CAD; runtime adds this once to upper Z values.
+# Landmarks below use the pre-spacer datum; add this once for targets. The mesh already includes it.
 upper_extension_m: 0.0056
-# Recommended: four uniform 8 x 8 mm pads, centred over the OUTER fastener recesses.
-# Hand-cut rectangular
-# patches are accepted from 4..35 mm across; placement centres set the geometry.
-# Viewed from above with motor/CAD +X to the right: orange is upper-right.
+# Default colour_edges pattern. Dimensions verified from horizontal triangles
+# at Z=74.4 mm in the spacer-inclusive STL. Height below excludes spacer once.
+edge_features:
+  bounds_xy_m: [-0.031, 0.074, -0.056, 0.056]
+  lid_height_m: 0.0688
+  strip_width_m: 0.005
+  key_length_m: 0.015
+# Shared HSV/chromatic segmentation for both edge patterns.
 colour_features:
-  pad_size_m: 0.008  # Recommended pad side; also defines central depth sampling.
-  pad_min_size_m: 0.004
-  pad_max_size_m: 0.035
-  pad_colours: [green, green, orange, green]
   green_hsv_lower: [35, 80, 50]
-  green_hsv_upper: [90, 255, 255]
-  orange_hsv_lower: [3, 150, 70]
-  orange_hsv_upper: [28, 255, 255]
+  green_hsv_upper: [100, 255, 255]
+  # D435 sees this tape across the red hue boundary. H lower > upper wraps
+  # through 179 -> 0. Saturation also includes the reflective orange patches.
+  orange_hsv_lower: [160, 65, 60]
+  orange_hsv_upper: [20, 255, 255]
 # Keypoints are the OUTER LID fasteners at Y=+/-52 mm, Z=68.8 mm.
 # The separate inner pattern at Y=+/-44 mm, Z=64.8 mm is not the labelled lid.
 keypoint_names: [screw_xmin_ymin, screw_xmax_ymin, screw_xmax_ymax, screw_xmin_ymax, entrance]
@@ -36,6 +38,6 @@ approach_distance_m: 0.100
 insertion_speed_mps: 0.020
 # Rack gripper supports the tool this far above the flange-on-rim seat during release.
 release_clearance_m: 0.003
-# These bounds describe the actual asymmetric CAD origin, not its box centre.
+# Spacer-inclusive mesh bounds relative to the entrance axis and bottom plane.
 bounds_min_m: [-0.041, -0.070, 0.0]
-bounds_max_m: [0.074, 0.070, 0.100]
+bounds_max_m: [0.074, 0.070, 0.1056]

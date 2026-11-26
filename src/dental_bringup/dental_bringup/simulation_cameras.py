@@ -1,8 +1,10 @@
 """Synthetic wrist RealSense RGB-D: markers and teeth share the same camera.
 
-Publishes images and camera TF only. It never commands robot motion.
+Publishes synthetic images, camera TF and an unloaded simulated wrench.
+It never commands robot motion and is not used by the real workflow.
 """
 from pathlib import Path
+from array import array as byte_array
 import cv2
 import numpy as np
 import yaml
@@ -13,7 +15,7 @@ from rclpy.node import Node
 from rclpy.qos import QoSProfile
 from rclpy.time import Time
 from sensor_msgs.msg import Image, CameraInfo
-from geometry_msgs.msg import TransformStamped
+from geometry_msgs.msg import TransformStamped, WrenchStamped
 from tf2_ros import Buffer, TransformListener, TransformBroadcaster, StaticTransformBroadcaster
 
 def matrix(xyz, q):
@@ -24,6 +26,13 @@ def matrix(xyz, q):
                  [2*(x*z-y*w), 2*(y*z+x*w), 1-2*(x*x+y*y)]]
     m[:3, 3] = xyz
     return m
+
+
+def matrix_rpy(xyz,rpy):
+    r,p,y=np.asarray(rpy)/2
+    return (matrix(xyz,[0,0,np.sin(y),np.cos(y)])@
+            matrix([0,0,0],[0,np.sin(p),0,np.cos(p)])@
+            matrix([0,0,0],[np.sin(r),0,0,np.cos(r)]))
 
 
 def transform_message(parent, child, m, stamp):
@@ -42,13 +51,13 @@ def image_message(array, encoding, frame, stamp):
     m.header.frame_id, m.header.stamp = frame, stamp
     m.height, m.width = array.shape[:2]
     m.encoding, m.step = encoding, array.strides[0]
-    m.data = array.tobytes()
+    m.data = byte_array('B',array.tobytes())
     return m
 
 
 
 class SyntheticCameras(Node):
-    def __init__(self, use_robot_tf=True, node_name="synthetic_dental_camera"):
+    def __init__(self, use_robot_tf=True, node_name="synthetic_dental_camera", jaw_localization="colour_edges"):
         super().__init__(node_name)
         # Bound rendering latency while MoveIt and TF processing share the CPU.
         cv2.setNumThreads(1)
@@ -61,19 +70,31 @@ class SyntheticCameras(Node):
         workcell = self.declare_parameter("workcell_config", str(description/"config/workcell.sim.yaml")).value
         geometry_file = self.declare_parameter("tool_geometry_file", str(description/"config/tool_geometry.yaml")).value
         perception_file = self.declare_parameter("perception_config", str(Path(get_package_share_directory("dental_perception"))/"config/perception.yaml")).value
-        scene = yaml.safe_load(Path(workcell).read_text())["dental_workcell"]["ros__parameters"]["objects"]
+        scene = yaml.safe_load(Path(workcell).read_text())["dental_workcell"]["ros__parameters"]
+        objects=scene["objects"]
         perception = yaml.safe_load(Path(perception_file).read_text())["perception"]["ros__parameters"]
-        self.teeth = scene["jaw_model"]["frames"]
-        table = scene["tabletop"]
+        self.teeth = objects["jaw_model"]["frames"]
+        table = objects["tabletop"]
+        self.mat = objects.get("fixture_mat") if "fixture_mat" in scene["object_ids"] else None
+        if self.mat and self.mat["enabled"]:
+            self.jaw[2,3]=self.mat["position_m"][2]+self.mat["dimensions_m"][2]/2
+        else:
+            self.mat = None
+            self.jaw[2,3]=table["position_m"][2]+table["dimensions_m"][2]/2
+        self.jaw_method=self.declare_parameter("jaw_localization",jaw_localization).value
         self.table_z = table["position_m"][2]+table["dimensions_m"][2]/2
         self.table = matrix(table["position_m"], table["orientation_xyzw"])
         self.table_dimensions = table["dimensions_m"]
         self.markers = []
-        yaw = perception["jaw_yaw_offset_rad"]
-        jaw_from_layout = matrix([0, 0, 0], [0, 0, -np.sin(yaw/2), np.cos(yaw/2)])
-        for i, pos, angle in zip(perception["marker_ids"], np.array(perception["marker_positions_m"]).reshape(4, 3), perception["marker_yaws_rad"]):
-            self.markers.append((i, jaw_from_layout@matrix(pos, [0, 0, np.sin(angle/2), np.cos(angle/2)])))
-        self.marker_size = perception["marker_size_m"]
+        if self.jaw_method=="aruco":
+            yaw = perception["jaw_yaw_offset_rad"]
+            jaw_from_layout = matrix([0, 0, 0], [0, 0, -np.sin(yaw/2), np.cos(yaw/2)])
+            for i, pos, angle in zip(perception["marker_ids"], np.array(perception["marker_positions_m"]).reshape(4, 3), perception["marker_yaws_rad"]):
+                self.markers.append((i, jaw_from_layout@matrix(pos, [0, 0, np.sin(angle/2), np.cos(angle/2)])))
+            self.marker_size = perception["marker_size_m"]
+            self.dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_ARUCO_ORIGINAL)
+            self.marker_images = {i: (cv2.aruco.generateImageMarker(self.dictionary, i, 200) if hasattr(cv2.aruco, "generateImageMarker")
+                                     else cv2.aruco.drawMarker(self.dictionary, i, 200)) for i, _ in self.markers}
         self.tool = self.jaw@matrix([0, .005, .376], [1, 0, 0, 0])@np.linalg.inv(self.optical)
         self.near_visits = 0
         self.scenario = self.declare_parameter("scenario", "persistent").value
@@ -86,9 +107,6 @@ class SyntheticCameras(Node):
         self.k = np.array([[self.focal, 0, self.width/2], [0, self.focal, self.height/2], [0, 0, 1.]])
         yy, xx = np.indices((self.height, self.width))
         self.rays = np.stack(((xx-self.width/2)/self.focal, (yy-self.height/2)/self.focal, np.ones_like(xx)), axis=2)
-        self.dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_ARUCO_ORIGINAL)
-        self.marker_images = {i: (cv2.aruco.generateImageMarker(self.dictionary, i, 200) if hasattr(cv2.aruco, "generateImageMarker")
-                                 else cv2.aruco.drawMarker(self.dictionary, i, 200)) for i, _ in self.markers}
         self.buffer = Buffer()
         self.listener = TransformListener(self.buffer, self)
         self.dynamic = TransformBroadcaster(self)
@@ -100,15 +118,29 @@ class SyntheticCameras(Node):
         self.info_pub = self.create_publisher(CameraInfo, "/camera/camera/color/camera_info", qos)
         static = []
         geometry = yaml.safe_load(Path(geometry_file).read_text())
+        self.tool_from_brush=(matrix_rpy(geometry['mount']['xyz_m'],geometry['mount']['rpy_rad'])@
+                              matrix_rpy(geometry['brush']['tip_xyz_m'],geometry['brush']['tip_rpy_rad']))
         link = matrix(geometry["wrist_camera"]["xyz_m"], geometry["wrist_camera"]["quaternion_xyzw"])
         if not use_robot_tf:
             static.extend([transform_message("tool0", "camera_color_optical_frame", self.optical, self.get_clock().now().to_msg()),
                            transform_message("tool0", "camera_link", link, self.get_clock().now().to_msg()),
-                           transform_message("tool0", "dental_brush_tip", matrix([-.00985, 0, .2308], [0, 0, 0, 1]), self.get_clock().now().to_msg())])
+                           transform_message("tool0", "dental_brush_tip", self.tool_from_brush, self.get_clock().now().to_msg())])
         else:
             static.append(transform_message("camera_link", "camera_color_optical_frame", np.linalg.inv(link)@self.optical, self.get_clock().now().to_msg()))
         self.static.sendTransform(static)
         self.timer = self.create_timer(.2, self.publish)
+        # Mock UR hardware leaves its F/T broadcaster inactive. Supply a neutral
+        # sensor only in this synthetic-camera node so the normal simulation can
+        # exercise the positive force guard without a physical sensor.
+        self.unloaded_wrench_pub = self.create_publisher(
+            WrenchStamped, "/force_torque_sensor_broadcaster/ft_data", 10)
+        self.unloaded_wrench_timer = self.create_timer(.02, self.publish_unloaded_wrench)
+
+    def publish_unloaded_wrench(self):
+        message = WrenchStamped()
+        message.header.stamp = self.get_clock().now().to_msg()
+        message.header.frame_id = "tool0_controller"
+        self.unloaded_wrench_pub.publish(message)
 
     def info(self, stamp):
         message = CameraInfo()
@@ -153,7 +185,15 @@ class SyntheticCameras(Node):
         table_points = (world-self.table[:3, 3])@self.table[:3, :3]
         valid = (z>0)&(np.abs(table_points[:, :, 0])<=self.table_dimensions[0]/2)&(np.abs(table_points[:, :, 1])<=self.table_dimensions[1]/2)
         depth[valid] = z[valid]
-        if self.send_markers:
+        if self.mat:
+            mat_pose=camera_from_base@matrix(self.mat["position_m"],self.mat["orientation_xyzw"])
+            dims=np.array(self.mat["dimensions_m"])
+            mat_pose[:3,3]+=mat_pose[:3,2]*dims[2]/2
+            polygon=self.polygon(mat_pose,dims[:2]/2)
+            if polygon is not None:
+                yy,xx=self.paint_depth(depth,polygon,mat_pose)
+                image[yy,xx]=24
+        if self.send_markers and self.jaw_method=="aruco":
             for i, jaw_from_marker in self.markers:
                 pose = camera_from_base@self.jaw@jaw_from_marker
                 backing = self.polygon(pose, .0415)
@@ -173,6 +213,20 @@ class SyntheticCameras(Node):
         if base_polygon is not None:
             yy,xx=self.paint_depth(depth,base_polygon,base_pose)
             image[yy,xx]=240
+        if self.send_markers and self.jaw_method=="colour_edges":
+            # Independent edge-aligned fixture: 5 mm orange perimeter and a
+            # 15 mm green L at CAD front-left. Teeth are painted last.
+            strips=[(-.094,-.089,-.02685,.02685),(-.094,-.006,-.02685,-.02185),
+                    (.006,.094,-.02685,-.02185),
+                    (.089,.094,-.02685,.02685),(-.094,-.022,.02185,.02685),
+                    (.022,.094,.02185,.02685)]
+            strips += [(-.094,-.079,.02185,.02685),(-.094,-.089,.01185,.02685)]
+            for index,(x0,x1,y0,y1) in enumerate(strips):
+                pose=camera_from_base@self.jaw@matrix([(x0+x1)/2,(y0+y1)/2,.005],[0,0,0,1])
+                polygon=self.polygon(pose,((x1-x0)/2,(y1-y0)/2))
+                if polygon is not None:
+                    yy,xx=self.paint_depth(depth,polygon,pose)
+                    image[yy,xx]=(0,180,0) if index>=6 else (0,110,255)
         for name, data in self.teeth.items():
             pose = camera_from_base@self.jaw@matrix(data["position_m"], data["orientation_xyzw"])
             polygon = self.polygon(pose, .003)

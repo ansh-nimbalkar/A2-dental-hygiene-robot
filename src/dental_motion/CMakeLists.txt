@@ -19,6 +19,7 @@ find_package(moveit_core REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(std_srvs REQUIRED)
 find_package(visualization_msgs REQUIRED)
 
 # Motion planning node
@@ -41,6 +42,7 @@ ament_target_dependencies(motion_node
   tf2_ros
   tf2
   std_msgs
+  std_srvs
   visualization_msgs
 )
 
@@ -60,6 +62,10 @@ if(BUILD_TESTING)
   target_compile_features(brushing_checks_test PUBLIC cxx_std_17)
   target_include_directories(brushing_checks_test PRIVATE src)
   ament_target_dependencies(brushing_checks_test moveit_core)
+  ament_add_gtest(view_pose_test test/view_pose_test.cpp)
+  target_compile_features(view_pose_test PUBLIC cxx_std_17)
+  target_include_directories(view_pose_test PRIVATE src)
+  ament_target_dependencies(view_pose_test moveit_core)
 endif()
 
 ament_package()

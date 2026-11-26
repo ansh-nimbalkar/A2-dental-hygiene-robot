@@ -164,7 +164,14 @@ ten modeled teeth, each with a 6 x 6 mm planar crown at local Z=26 mm.
 positive CAD X and are not anatomical/FDI numbers. These are CAD landmarks,
 not calibrated brush contact poses. Positions below are local to the jaw:
 
-Live localisation applies `jaw_yaw_offset_rad` between the nominal marker layout
+The default detector fits keyed coloured edges directly in the CAD frame. The jaw
+and rack share the measured mousepad top when a fixture mat is configured.
+The nine frames `gap_01_02` through `gap_09_10` give adjacent crown-centre
+midpoints with +X along the chord towards the higher tooth ID and +Z out of the
+plate. They are references at crown height. A probe depth requires a separate
+surface measurement. See [jaw tape and support setup](../tool_return.md#coloured-edge-localisation-default).
+
+The optional `jaw_localization:=aruco` applies `jaw_yaw_offset_rad` between the nominal marker layout
 and this CAD frame. The confirmed physical front pair is IDs 1/3, so the current
 default perception configuration records a pi offset; the nominal front pair is 0/2.
 See [the top-view layout diagram](../marker_jaw_layout.svg). The corrected jaw
@@ -180,12 +187,13 @@ marker depth independently checks the configured table surface.
 For live tracking the perception node intersects undistorted marker rays with
 the configured tabletop and fits only X/Y/yaw. Jaw bottom Z and roll/pitch stay
 on that plane; free 3D PnP is not used for the live tabletop fixture. Integrated
-bringup derives `table_height_m` from the table box; separate perception startup
+bringup derives `table_height_m` from the configured support box; separate perception startup
 defaults to the agreed base_link Z=0 tabletop. The workcell also enforces the
 oriented v12 footprint inside the table and any explicitly configured jaw bounds.
 
-Localisation starts unstable. Three consistent observations spanning at least
-0.8 seconds are required before a scene update. The accepted pose is held within
+Localisation starts unstable. Three consistent observations from the latest five,
+spanning at least 0.8 seconds and agreeing with the newest pose, are required
+before a scene update. The accepted pose is held within
 a 2 mm / 0.01 rad deadband, so small detector noise does not rewrite MoveIt or TF.
 Mesh and TF change together only after ApplyPlanningScene succeeds. Rejected or
 stale tracking freezes geometry and invalidates stability, including when unlocked.
@@ -195,13 +203,15 @@ when stability is lost.
 
 All four markers move rigidly with the jaw. In live localisation mode, moving
 it invalidates the current tracking until the replacement pose settles. The
-supervisor enables this mode at overview, acquires all four markers and locks
-the accepted scene before inspection/treatment. While locked, localisation is
+supervisor enables this mode at overview, acquires all four markers and holds
+the accepted scene during rack pickup. With colour localisation it reacquires a
+new settled pose at the close inspection view, requires inspection-ready depth
+quality and locks that refined pose before tooth inspection/treatment. While locked, localisation is
 paused and the saved mesh/TF pose stays fixed without any marker-visibility timer
 or heartbeat requirement. Marker observations do not alter or cancel a cycle.
 The jaw is assumed fixed during that cycle; physical changes are incorporated
 when live localisation resumes afterward. Each inspection still needs fresh
-registered RGB-D, independently of ArUco visibility. The jaw unlocks only after
+registered RGB-D, independently of landmark visibility. The jaw unlocks only after
 a terminal motion result. An unconfirmed stop leaves it locked and blocks new cycles.
 The existing lock_jaw service and jaw_locked topic expose these modes for idle
 localisation demonstrations; see the perception runbook.
@@ -222,8 +232,7 @@ localisation demonstrations; see the perception runbook.
 Optional per-object `frame_ids` / `frames` YAML entries are relative to its
 `tf_frame`, independently of mesh scale. Duplicate/root-cycle/invalid poses
 fail before scene changes. Enabled frames publish at 10 Hz after scene
-verification; disabling the jaw stops its landmark publication. Expect twelve
-workcell transforms: jaw, rack and ten teeth.
+verification; disabling the jaw stops its landmark publication. The workcell includes the jaw, rack, ten tooth frames and nine gap frames.
 
 ## End-effector geometry maintenance
 
@@ -266,11 +275,17 @@ if any joint travels more than 180 degrees in total, or exceeds its raw endpoint
 distance by `max_joint_detour_rad=0.523599...` (30 degrees). These checks apply to
 ordinary, Cartesian and rack moves. Intentional repeated brushing is separate.
 
-Rack surveys preserve the current camera heading; insertion still uses the fixed
-rack CAD axes for both pickup and return. Inspection uses the overview camera
-heading, avoiding a separate yaw change to match the jaw. Overview still keeps
-the camera mount outward. The 0.90 m ceiling leaves room for wrist bodies above
-the 0.69 m camera position; 0.85 m intersects overview wrist geometry. A real
+Rack surveys propose the current camera heading; jaw inspection aligns the jaw's
+long axis with the wide image dimension. Both use `planning_mode=view`: the motion
+node compares IK endpoints for both equivalent 180-degree image headings by raw
+joint travel before selecting a collision-checked path. The optical centre and
+viewing normal are identical; the calibrated off-axis camera requires a different
+tool0 position for each heading. After execution, the supervisor saves the actual
+inspection pose for repeat visits. Mechanical insertion still uses the fixed rack
+CAD axes for pickup and return, and overview keeps its taught orientation.
+The 0.90 m ceiling leaves room for wrist bodies above
+the captured 0.572 m camera position. The previous 0.69 m overview required
+this ceiling height to clear its wrist geometry. A real
 start in ceiling collision requires manual recovery to a valid posture, not
 disabling the collision guard. Fake startup faces the camera towards the table;
 real hardware always uses its actual joints.
@@ -325,7 +340,17 @@ awkward IK branches/OMPL failures, while 500 mm hover goals validate frame
 navigation only. Earlier Cartesian paths completed only 14.222% or 0% and were
 correctly rejected. Neither issue is resolved by the successful OMPL hover
 checks. The new cycle uses per-goal Cartesian descent/retract and reports a
-failure unless the complete segment plans. Receiver/camera collision meshes,
-measured brush TCP, physical perception accuracy, tool actuation and brushing
-remain verification/development work. Do not weaken the real raw-joint excursion
+failure unless the complete segment plans. The wrist assembly now includes the
+course `cam_mount.step` exported in millimetres, a box enclosing the official D435
+visual mesh in the calibrated camera_link, and one conservative 86 x 86 x 35 mm
+receiver-stack envelope. The confirmed 35 mm includes the female adapter; there
+is no additional adapter part or mounting offset. These shapes are configured in
+`wrist_assembly.yaml`; existing lab camera/TCP transforms remain unchanged.
+Only fixed mating pairs are allowed to overlap: plate/wrist_3, plate/camera,
+plate/receiver and receiver/EE. Checks against other arm links and the workcell
+remain active. The official D435 frame has an offset body, so centring a 90 mm
+box on camera_link would miss part of the actual case. Export bounds and hashes
+are in `meshes/wrist_camera/manifest.json`; loose cables are not modelled.
+Physical assembly clearance, perception accuracy, tool actuation and brushing
+still need lab verification. Do not weaken the real raw-joint excursion
 guard to force an inspection transit; begin from a commissioned nearby pose.

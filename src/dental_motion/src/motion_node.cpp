@@ -1,5 +1,8 @@
 #include "joint_motion.hpp"
 #include "brushing_motion.hpp"
+#include "view_pose.hpp"
+#include "tf2_ros/buffer.h"
+#include "tf2_ros/transform_listener.h"
 
 #include <algorithm>
 #include <atomic>
@@ -33,6 +36,7 @@
 
 #include "dental_interfaces/action/move_to_pose.hpp"
 #include "dental_interfaces/action/treat_target.hpp"
+#include "std_srvs/srv/trigger.hpp"
 #include "geometry_msgs/msg/pose.hpp"
 #include "moveit/move_group_interface/move_group_interface.h"
 #include "rack_motion.hpp"
@@ -67,6 +71,10 @@ class MotionNode : public rclcpp::Node {
     if (!has_parameter("target_link")) {
       declare_parameter<std::string>("target_link", "tool0");
     }
+    if (!has_parameter("view_optical_frame"))
+      declare_parameter<std::string>("view_optical_frame", "camera_color_optical_frame");
+    view_tf_ = std::make_shared<tf2_ros::Buffer>(get_clock());
+    view_listener_ = std::make_shared<tf2_ros::TransformListener>(*view_tf_);
     if (!has_parameter("planning_time_s")) {
       declare_parameter<double>("planning_time_s", 5.0);
     }
@@ -154,7 +162,7 @@ class MotionNode : public rclcpp::Node {
           if (goal->target_pose.header.frame_id.empty() ||
               !valid_pose(goal->target_pose.pose) ||
               (!goal->planning_mode.empty() && goal->planning_mode != "ompl" &&
-               goal->planning_mode != "cartesian" &&
+               goal->planning_mode != "cartesian" && goal->planning_mode != "view" &&
                !(get_parameter("enable_tool_return").as_bool() && (goal->planning_mode=="rack_insert" || goal->planning_mode=="rack_retract" || goal->planning_mode=="rack_pick_insert" || goal->planning_mode=="rack_pick_retract")))) {
             RCLCPP_WARN(
                 get_logger(),
@@ -228,6 +236,29 @@ class MotionNode : public rclcpp::Node {
           }).detach();
         });
 
+    recovery_group_=create_callback_group(rclcpp::CallbackGroupType::Reentrant);
+    reset_srv_=create_service<std_srvs::srv::Trigger>("/dental/motion/reset_after_stop",
+        [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,std::shared_ptr<std_srvs::srv::Trigger::Response> res){
+          if(busy_.exchange(true)){res->message="Motion action is still active; stop is not yet confirmed";return;}
+          BusyGuard guard{busy_};
+          try{
+            if(!move_group_ready_)throw std::runtime_error("Motion state monitor is not ready");
+            auto first=move_group_->getCurrentState(1.);
+            if(!first)throw std::runtime_error("No current robot state");
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            auto second=move_group_->getCurrentState(1.);
+            if(!second)throw std::runtime_error("No second robot state");
+            const auto *group=second->getJointModelGroup(planning_group_);
+            std::vector<double> a,b,v;first->copyJointGroupPositions(group,a);second->copyJointGroupPositions(group,b);
+            if(second->hasVelocities())second->copyJointGroupVelocities(group,v);
+            for(std::size_t i=0;i<a.size();++i)
+              if(!std::isfinite(a[i])||!std::isfinite(b[i])||std::abs(b[i]-a[i])>.001 ||
+                 (!v.empty() && (!std::isfinite(v[i])||std::abs(v[i])>.01)))
+                throw std::runtime_error("Robot is moving; recovery was not acknowledged");
+            res->success=brushing_->reset_recovery(res->message);
+          }catch(const std::exception &e){res->message=e.what();}
+        },rmw_qos_profile_services_default,recovery_group_);
+
     RCLCPP_INFO(
         get_logger(),
         "Motion node ready (group=%s, target_link=%s)",
@@ -274,7 +305,8 @@ class MotionNode : public rclcpp::Node {
   bool set_seeded_joint_target(
       const geometry_msgs::msg::PoseStamped &target,
       const geometry_msgs::msg::PoseStamped &continuation,
-      std::vector<std::vector<double>> &targets,std::string &reason) {
+      std::vector<std::vector<double>> &targets,std::string &reason,
+      const std::shared_ptr<MoveGoalHandle> &handle) {
     const auto state = move_group_->getCurrentState(2.0);
     if (!state) {
       reason = "Current robot state unavailable for IK";
@@ -360,16 +392,20 @@ class MotionNode : public rclcpp::Node {
     // The fake driver's straight-elbow initial pose is singular. Small seed
     // perturbations expose nearby branches without changing the actual start.
     for (std::size_t seed_index = 0; seed_index < seeds.size(); ++seed_index) {
+      if(handle->is_canceling()){reason="IK search cancelled";return false;}
       moveit::core::RobotState seed(*state);
       seed.setJointGroupPositions(group, seeds[seed_index]);
       seed.enforceBounds(group);
       moveit::core::robotStateToRobotStateMsg(seed, ik.robot_state);
       ik.robot_state.is_diff=true;  // Preserve the live scene's attached tool.
       auto future = client->async_send_request(request);
-      if (future.wait_for(std::chrono::seconds(3)) != std::future_status::ready) {
-        client->remove_pending_request(future);
-        reason = "MoveIt IK query timed out";
-        return false;
+      const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+      while (future.wait_for(std::chrono::milliseconds(50)) != std::future_status::ready) {
+        if(handle->is_canceling() || std::chrono::steady_clock::now()>deadline){
+          client->remove_pending_request(future);
+          reason = handle->is_canceling()?"IK search cancelled":"MoveIt IK query timed out";
+          return false;
+        }
       }
       const auto response = future.get();
       if (response->error_code.val != moveit_msgs::msg::MoveItErrorCodes::SUCCESS) {
@@ -779,7 +815,7 @@ class MotionNode : public rclcpp::Node {
         planning_success = build_cartesian_plan(
             goal->target_pose, plan, planning_error);
 
-      } else if (planning_mode == "ompl") {
+      } else if (planning_mode == "ompl" || planning_mode == "view") {
         RCLCPP_INFO(
             get_logger(), "Planning OMPL movement");
 
@@ -793,11 +829,38 @@ class MotionNode : public rclcpp::Node {
 
         move_group_->setStartStateToCurrentState();
         std::vector<std::vector<double>> targets;
-        if (set_seeded_joint_target(target, goal->cartesian_continuation,targets,planning_error)) {
+        std::vector<geometry_msgs::msg::PoseStamped> poses{target};
+        if(planning_mode=="view") {
+          if(target.header.frame_id!="base_link")
+            throw std::runtime_error("View planning requires a base_link tool pose");
+          const auto fixed=view_tf_->lookupTransform(target_link_,get_parameter("view_optical_frame").as_string(),
+              tf2::TimePointZero,tf2::durationFromSec(1.)).transform;
+          geometry_msgs::msg::Pose optical;optical.position.x=fixed.translation.x;
+          optical.position.y=fixed.translation.y;optical.position.z=fixed.translation.z;optical.orientation=fixed.rotation;
+          const auto opposite=dental_motion::opposite_view(dental_motion::rack_pose(target.pose),dental_motion::rack_pose(optical));
+          auto alternative=target;const Eigen::Quaterniond q(opposite.linear());
+          alternative.pose.position.x=opposite.translation().x();alternative.pose.position.y=opposite.translation().y();alternative.pose.position.z=opposite.translation().z();
+          alternative.pose.orientation.x=q.x();alternative.pose.orientation.y=q.y();alternative.pose.orientation.z=q.z();alternative.pose.orientation.w=q.w();
+          poses.push_back(alternative);
+        }
+        for(const auto &pose:poses) {
+          if(cancelled())return;
+          std::vector<std::vector<double>> candidates;
+          if(set_seeded_joint_target(pose,goal->cartesian_continuation,candidates,planning_error,goal_handle))
+            targets.insert(targets.end(),candidates.begin(),candidates.end());
+        }
+        if (!targets.empty()) {
           const auto start=move_group_->getCurrentState(2.);
           if(!start)throw std::runtime_error("Transit start state unavailable");
           const auto *group=start->getJointModelGroup(planning_group_);
           std::vector<double> initial;start->copyJointGroupPositions(group,initial);
+          // Compare both equivalent image headings by actual joint travel,
+          // including shoulder/elbow motion, before choosing a path to execute.
+          std::sort(targets.begin(),targets.end(),[&](const auto &a,const auto &b){
+            return dental_motion::joint_travel(group->getVariableNames(),initial,a).cost()<
+                   dental_motion::joint_travel(group->getVariableNames(),initial,b).cost();
+          });
+          if(planning_mode=="view")RCLCPP_INFO(get_logger(),"Comparing %zu collision-free IK endpoints across both camera headings",targets.size());
           std::vector<std::vector<double>> blocked;
           double best_cost=std::numeric_limits<double>::infinity();bool direct_selected=false;
           // The first valid straight joint path is the cheapest direct candidate.
@@ -1070,11 +1133,15 @@ class MotionNode : public rclcpp::Node {
   std::string planning_group_;
   std::string target_link_;
 
+  std::shared_ptr<tf2_ros::Buffer> view_tf_;
+  std::shared_ptr<tf2_ros::TransformListener> view_listener_;
   std::atomic<bool> busy_{false};
   std::atomic<bool> move_group_ready_{false};
   std::mutex active_goal_mutex_;
   std::weak_ptr<MoveGoalHandle> active_goal_;
   rclcpp::TimerBase::SharedPtr cancel_watchdog_;
+  rclcpp::CallbackGroup::SharedPtr recovery_group_;
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr reset_srv_;
 
   std::unique_ptr<
       moveit::planning_interface::MoveGroupInterface>
@@ -1090,7 +1157,11 @@ class MotionNode : public rclcpp::Node {
 int main(int argc, char **argv) {
   rclcpp::init(argc, argv);
   auto node = std::make_shared<MotionNode>();
-  rclcpp::spin(node);
+  // Recovery waits for fresh joint messages in its own callback group; keep
+  // subscriptions/watchdogs running while that stationary check is in progress.
+  rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(),3);
+  executor.add_node(node);
+  executor.spin();
   rclcpp::shutdown();
   return 0;
 }
