@@ -19,11 +19,11 @@ TEST(BrushStroke, ZeroCompressionAndCompleteRetraction) {
   ASSERT_EQ(points.size(), 23u);
   for (size_t i = 0; i + 1 < points.size(); ++i) {
     EXPECT_NEAR(points[i].z(), 0, 1e-12);
-    EXPECT_LE(std::abs(points[i].x()), .002000001);
+    EXPECT_LE(std::abs(points[i].x()), .002500001);
   }
   EXPECT_LT((points.back() - h.translation()).norm(), 1e-12);
-  EXPECT_NEAR(points[1].x(), -.002, 1e-12);
-  EXPECT_NEAR(points[2].x(), .002, 1e-12);
+  EXPECT_NEAR(points[1].x(), -.0025, 1e-12);
+  EXPECT_NEAR(points[2].x(), .0025, 1e-12);
 }
 TEST(BrushStroke, EdgeStrokeStaysOnCrown) {
   auto h = hover();
@@ -81,11 +81,49 @@ TEST(BrushStroke, RehearsalPreservesTcpAndMaintainsStandoff) {
     EXPECT_NEAR(p.z(), .01, 1e-12);
   EXPECT_LT((points.back() - h.translation()).norm(), 1e-12);
   EXPECT_THROW(brush_points(Eigen::Vector3d::Zero(), Eigen::Vector3d::UnitZ(),
-                            Eigen::Isometry3d::Identity(), h, {}, .005),
+                            Eigen::Isometry3d::Identity(), h, {}, -.001),
                std::runtime_error);
   auto low = h;
   low.translation().z() = .006;
   EXPECT_THROW(brush_points(Eigen::Vector3d::Zero(), Eigen::Vector3d::UnitZ(),
                             Eigen::Isometry3d::Identity(), low, {}, .01),
                std::runtime_error);
+}
+
+TEST(BrushStroke, RaisedContactPreservesRehearsalXYAndReturnsToOriginalHover) {
+  const auto h=hover();
+  const BrushStroke stroke;
+  const auto contact=brush_points(Eigen::Vector3d::Zero(),Eigen::Vector3d::UnitZ(),
+                                Eigen::Isometry3d::Identity(),h,stroke,.004);
+  const auto rehearsal=brush_points(Eigen::Vector3d::Zero(),Eigen::Vector3d::UnitZ(),
+                                  Eigen::Isometry3d::Identity(),h,stroke,.01);
+  ASSERT_EQ(contact.size(),rehearsal.size());
+  for(std::size_t i=0;i+1<contact.size();++i){
+    EXPECT_NEAR(contact[i].x(),rehearsal[i].x(),1e-12);
+    EXPECT_NEAR(contact[i].y(),rehearsal[i].y(),1e-12);
+    EXPECT_NEAR(rehearsal[i].z()-contact[i].z(),.006,1e-12);
+    EXPECT_NEAR(contact[i].z(),.004,1e-12);
+  }
+  EXPECT_LT((contact.back()-rehearsal.back()).norm(),1e-12);
+}
+
+TEST(BrushStroke, RaisedPlaneFollowsToothNormalAndNeverChangesTheTargetOrHover) {
+  auto tooth=Eigen::Isometry3d::Identity();
+  tooth.linear()=Eigen::AngleAxisd(.2,Eigen::Vector3d::UnitY()).toRotationMatrix();
+  tooth.translation()=Eigen::Vector3d(.2,.1,.03);
+  const Eigen::Vector3d point=tooth.translation(),normal=tooth.linear().col(2);
+  auto h=hover();h.linear()=tooth.linear()*h.linear();h.translation()=point+.01*normal;
+  const auto points=brush_points(point,normal,tooth,h,{},.004);
+  for(std::size_t i=0;i+1<points.size();++i)
+    EXPECT_NEAR((points[i]-point).dot(normal),.004,1e-12);
+  EXPECT_LT((points.back()-h.translation()).norm(),1e-12);
+  EXPECT_THROW(brush_points(point,normal,tooth,h,{},.02),std::runtime_error);
+}
+
+TEST(BrushStroke, SlightlyWiderFasterDefaultsStillHaveBoundedSettings) {
+  EXPECT_NO_THROW((BrushStroke{.0025,10,.035}).validate());
+  EXPECT_THROW((BrushStroke{.0026,10,.035}).validate(),std::runtime_error);
+  EXPECT_THROW((BrushStroke{.0025,10,.036}).validate(),std::runtime_error);
+  EXPECT_THROW(brush_points(Eigen::Vector3d::Zero(),Eigen::Vector3d::UnitZ(),
+                           Eigen::Isometry3d::Identity(),hover(),{},.031),std::runtime_error);
 }

@@ -12,6 +12,7 @@
 #include <string>
 #include <thread>
 #include <type_traits>
+#include "cycle_rearm.hpp"
 
 #include "dental_interfaces/action/inspect_teeth.hpp"
 #include "dental_interfaces/action/change_tool.hpp"
@@ -55,6 +56,11 @@ public:
     declare_parameter<bool>("allow_real_contact_execution", false);
     declare_parameter<std::string>("treatment_mode", "noncontact");
     declare_parameter<double>("brushing_timeout_s",900.);
+    declare_parameter<bool>("repeat_cycles",false);
+    declare_parameter<double>("repeat_loss_s",3.);
+    declare_parameter<double>("repeat_translation_m",.010);
+    declare_parameter<double>("repeat_rotation_rad",.0872664626);
+    declare_parameter<double>("repeat_countdown_s",3.);
     const auto treatment=get_parameter("treatment_mode").as_string();
     if(treatment!="noncontact" && treatment!="brush" && treatment!="brush_rehearsal")throw std::runtime_error("Invalid treatment_mode");
 
@@ -188,6 +194,13 @@ public:
                std::shared_ptr<const RunCycle::Goal> goal) {
           CyclePlan plan;
           try{plan=cycle_plan(*goal);}catch(const std::exception &e){RCLCPP_ERROR(get_logger(),"RunCycle rejected: %s",e.what());return rclcpp_action::GoalResponse::REJECT;}
+          if(goal->execute && get_parameter("repeat_cycles").as_bool()){
+            try{rearm_settings().validate();}catch(const std::exception &e){RCLCPP_ERROR(get_logger(),"RunCycle rejected: %s",e.what());return rclcpp_action::GoalResponse::REJECT;}
+            if(!plan.pickup || !plan.deposit){
+              RCLCPP_ERROR(get_logger(),"Repeat mode requires the full dock_clean_undock procedure");
+              return rclcpp_action::GoalResponse::REJECT;
+            }
+          }
           if(plan.deposit &&
              ((!plan.manual && !(plan.pickup?tool_detached_:tool_attached_)) || !rack_client_->service_is_ready() || !return_client_->action_server_is_ready() ||
               (plan.pickup && !pick_client_->action_server_is_ready()))) {
@@ -270,6 +283,66 @@ public:
 private:
   struct CyclePlan {bool pickup=false,deposit=false,manual=false;};
   struct CycleCancelled : std::runtime_error {using std::runtime_error::runtime_error;};
+  dental_supervisor::RearmSettings rearm_settings() const {
+    return {get_parameter("repeat_loss_s").as_double(),get_parameter("repeat_translation_m").as_double(),
+            get_parameter("repeat_rotation_rad").as_double(),get_parameter("repeat_countdown_s").as_double()};
+  }
+  static dental_supervisor::RearmPose rearm_pose(const geometry_msgs::msg::Pose &p){
+    return {{p.position.x,p.position.y,p.position.z},{p.orientation.x,p.orientation.y,p.orientation.z,p.orientation.w}};
+  }
+  void verify_repeat_permissions(const std::string &treatment){
+    if(contact_recovery_required_ || motion_stop_unconfirmed_)
+      throw std::runtime_error("Repeat stopped: motion/contact recovery is required");
+    if(!get_parameter("allow_execution_requests").as_bool())
+      throw std::runtime_error("Repeat stopped: execution permission was disabled");
+    if(get_parameter("treatment_mode").as_string()!=treatment)
+      throw std::runtime_error("Repeat stopped: treatment mode changed; send a new request");
+    if(get_parameter("robot_mode").as_string()=="real"){
+      if(!get_parameter("brush_tip_calibrated").as_bool() || !get_parameter("marker_layout_verified").as_bool() ||
+         !get_parameter("workcell_calibrated").as_bool())
+        throw std::runtime_error("Repeat stopped: real verification flags were disabled");
+      if(treatment=="brush" && !get_parameter("allow_real_contact_execution").as_bool())
+        throw std::runtime_error("Repeat stopped: contact execution permission was disabled");
+    }
+  }
+  bool wait_for_next_jaw(const std::shared_ptr<RunCycleHandle> &handle,
+                        const geometry_msgs::msg::PoseStamped &previous,uint32_t treated,const std::string &treatment){
+    dental_supervisor::CycleRearm rearm(rearm_pose(previous.pose),rearm_settings());
+    const auto not_before=now().nanoseconds();
+    std::string announced;
+    while(rclcpp::ok()){
+      check_cancel();
+      if(!get_parameter("repeat_cycles").as_bool())return false;
+      verify_repeat_permissions(treatment);
+      dental_interfaces::msg::JawTracking tracking;
+      geometry_msgs::msg::PoseStamped pose;
+      bool stable;
+      {
+        std::lock_guard<std::mutex> lock(jaw_mutex_);
+        tracking=tracking_;pose=jaw_pose_;stable=jaw_stable_;
+      }
+      const auto captured=rclcpp::Time(tracking.header.stamp).nanoseconds();
+      const double age=(now().nanoseconds()-captured)/1e9;
+      const auto pose_stamp=rclcpp::Time(pose.header.stamp).nanoseconds();
+      const double pose_age=(now().nanoseconds()-pose_stamp)/1e9;
+      const bool fresh=tracking.header.frame_id=="base_link" && captured>not_before && age>=-.1 && age<.8;
+      const bool accepted=stable && pose.header.frame_id=="base_link" && pose_stamp>not_before && pose_age>=-.1 && pose_age<2.;
+      const auto state=rearm.observe(captured/1e9,fresh,tracking.state==tracking.OCCLUDED,
+          tracking.state==tracking.TRACKING && tracking.marker_count>=(tracking.edge_localisation?3:4),
+          accepted,rearm_pose(pose.pose));
+      using Phase=dental_supervisor::RearmPhase;
+      std::string phase;
+      if(!fresh)phase="WAITING_FOR_FRESH_JAW_TRACKING";
+      else if(state==Phase::WaitingForLoss)phase="WAITING_FOR_JAW_REMOVAL";
+      else if(state==Phase::ConfirmingLoss)phase="CONFIRMING_JAW_LOSS";
+      else if(state==Phase::WaitingForChangedPose)phase="WAITING_FOR_CHANGED_JAW";
+      else if(state==Phase::Countdown)phase="RESTART_IN_"+std::to_string(static_cast<int>(std::ceil(rearm.remaining_s())))+"S";
+      else return true;
+      if(phase!=announced){cycle_phase(handle,phase,treated);announced=phase;}
+      std::unique_lock<std::mutex> lock(jaw_mutex_);jaw_cv_.wait_for(lock,std::chrono::milliseconds(100));
+    }
+    throw std::runtime_error("Shutdown while waiting for the next jaw");
+  }
   CyclePlan cycle_plan(const RunCycle::Goal &goal) const {
     const bool enabled=get_parameter("enable_tool_return").as_bool();
     if(goal.procedure.empty())return {enabled && get_parameter("pickup_before_cleaning").as_bool(),enabled,false};
@@ -602,9 +675,18 @@ private:
     const auto plan=cycle_plan(*handle->get_goal());
     const auto treatment=get_parameter("treatment_mode").as_string();
     const bool brushing=treatment!="noncontact",rehearsal=treatment=="brush_rehearsal";
+    const bool repeat_request=handle->get_goal()->execute && get_parameter("repeat_cycles").as_bool();
+    uint64_t completed_cycles=0;
     try {
+      if(repeat_request && (!plan.pickup || !plan.deposit))
+        throw std::runtime_error("Repeat mode requires the full dock_clean_undock procedure");
+      for(;;){
+      result=std::make_shared<RunCycle::Result>();
+      if(repeat_request)verify_repeat_permissions(treatment);
       const bool execute = handle->get_goal()->execute;
-      if(execute && plan.manual && get_parameter("enable_tool_return").as_bool()){
+      if(completed_cycles>0 && !tool_detached_)
+        throw std::runtime_error("Repeat stopped: tool is no longer confirmed parked/detached");
+      if(execute && completed_cycles==0 && plan.manual && get_parameter("enable_tool_return").as_bool()){
         cycle_phase(handle,"PREPARING_TOOL_STATE",0);
         auto request=std::make_shared<Lock::Request>();request->data=!plan.pickup;
         auto future=prepare_client_->async_send_request(request);
@@ -674,6 +756,7 @@ private:
         std::lock_guard<std::mutex> lock(jaw_mutex_);
         jaw = jaw_pose_;
       }
+      const auto overview_jaw=jaw;
       if(execute && plan.deposit) {
         cycle_phase(handle,"COARSE_LOCALISING_RACK",0);
         auto future=rack_client_->async_send_request(std::make_shared<AcquireRack::Request>());
@@ -746,6 +829,7 @@ private:
         if(tangent.dot(camera_pose.getBasis().getColumn(0))<0)tangent=-tangent;
       }
       std::map<std::string, int> attempts;
+      bool inspection_complete=false;
       const int maximum = get_parameter("maximum_attempts").as_int();
       for (int round = 0; round < 31; ++round) {
         const double settle=get_parameter("inspection_settle_s").as_double();
@@ -765,6 +849,7 @@ private:
           findings=inspect(handle,result->treated_count);
         }
         if (findings.findings.empty()) {
+          inspection_complete=true;
           result->success = true;
           result->message = "Completed RGB-D inspection: no blemishes remain";
           break;
@@ -784,6 +869,7 @@ private:
         if (!selected->success)
           throw std::runtime_error(selected->message);
         if (!selected->has_target) {
+          inspection_complete=true;
           std::set<std::string> unresolved;
           for (const auto &f : findings.findings)
             unresolved.insert(f.tooth_id);
@@ -853,6 +939,21 @@ private:
       lock_jaw(false);
       locked = false;
       check_cancel();
+      ++completed_cycles;
+      if(!repeat_request || !get_parameter("repeat_cycles").as_bool())break;
+      if(!plan.pickup || !plan.deposit || !tool_detached_)
+        throw std::runtime_error("Repeat stopped: full tool return and empty arm must be confirmed");
+      if(!inspection_complete)
+        throw std::runtime_error(result->message);
+      cycle_phase(handle,"CYCLE_COMPLETE_"+std::to_string(completed_cycles),result->treated_count);
+      RCLCPP_INFO(get_logger(),"Repeat cycle %llu completed: %s; empty arm waiting at overview",
+          static_cast<unsigned long long>(completed_cycles),result->message.c_str());
+      if(!wait_for_next_jaw(handle,overview_jaw,result->treated_count,treatment))break;
+      check_cancel();
+      if(!get_parameter("repeat_cycles").as_bool())break;
+      cycle_phase(handle,"STARTING_CYCLE_"+std::to_string(completed_cycles+1),0);
+      }
+      if(repeat_request)result->message+="; repeat mode ended after "+std::to_string(completed_cycles)+" completed cycles";
       guard.release();
       if (result->success)
         handle->succeed(result);

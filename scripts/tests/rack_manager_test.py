@@ -21,6 +21,7 @@ class RackReturnTest(unittest.TestCase):
     def setup_manager(self, fault='', servo_success=True):
         m=RackManager.__new__(RackManager)
         m.coarse_installed=False;m.state='attached';m.stable=True;m.pose_mode='preset';m.ready=True;m.busy=True
+        m.perception_detail='';m.perception_detail_at=0.;m.pose_rejection='';m.last_stamp=0
         m.use_rack_gripper=False;m.release_clearance=.003;m.approach_distance=.100
         m.locked=False;m.allowed=True;m.localised=True;m.releasing=False;m.close_started=False
         m.cancel_requested=False;m.active_motion=None;m.active_servo=None;m.motion_pending=False;m.servo_pending=False
@@ -100,6 +101,23 @@ class RackReturnTest(unittest.TestCase):
         m,h,moves=self.setup_manager(fault='view');r=m.deposit(h)
         self.assertFalse(r.success);self.assertEqual(m.state,'attached');self.assertFalse(m.locked)
         m.model.assert_not_called()
+    @patch('dental_tool_control.rack_manager.time.monotonic',return_value=100.)
+    def test_fine_timeout_reports_recent_detector_rejection(self,_):
+        m,h,moves=self.setup_manager();m.candidates=[]
+        m.perception_status(S(data='RACK NOT VALID | Waiting for fresh exposure-time robot TF'))
+        detail=m.acquisition_detail()
+        self.assertIn('0/3 settled poses',detail)
+        self.assertIn('exposure-time robot TF',detail)
+        m.perception_detail_at=95.
+        self.assertNotIn('Waiting for fresh exposure-time',m.acquisition_detail())
+        self.assertIn('no recent rack detector status',m.acquisition_detail())
+    def test_fine_timeout_distinguishes_pose_rejection_from_scatter(self):
+        m,h,moves=self.setup_manager();m.candidates=[np.eye(4) for _ in range(3)]
+        m.candidates[0][0,3]=-.002;m.candidates[2][0,3]=.002
+        m.pose_rejection='Rack covariance exceeds 5 mm'
+        detail=m.acquisition_detail()
+        self.assertIn('XY spread 2.00 mm (limit 1.00 mm)',detail)
+        self.assertIn('Rack covariance exceeds 5 mm',detail)
     @patch('dental_tool_control.rack_manager.time.sleep')
     def test_withdrawal_fault_requires_recovery(self,_):
         m,h,moves=self.setup_manager(fault='rack_retract');r=m.deposit(h)

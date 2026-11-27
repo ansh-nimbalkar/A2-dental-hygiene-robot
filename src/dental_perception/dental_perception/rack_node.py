@@ -101,6 +101,7 @@ class RackPerception(Node):
         self.pub=self.create_publisher(PoseWithCovarianceStamped,'/dental/perception/rack_pose',10)
         self.coarse_pub=self.create_publisher(PoseWithCovarianceStamped,'/dental/perception/rack_coarse_pose',10)
         self.overlay=self.create_publisher(Image,'/dental/perception/rack_overlay',1)
+        self.status=self.create_publisher(String,'/dental/perception/rack_status',10)
         self.subs=[self.create_subscription(Image,'/camera/camera/color/image_raw',self.rgb.append,qos_profile_sensor_data,callback_group=self.sensor_group),self.create_subscription(Image,'/camera/camera/aligned_depth_to_color/image_raw',self.depth.append,qos_profile_sensor_data,callback_group=self.sensor_group),self.create_subscription(CameraInfo,'/camera/camera/color/camera_info',lambda m:setattr(self,'info',m),qos_profile_sensor_data,callback_group=self.sensor_group)]
         self.net=None;self.warned=0
         if self.mode=='yolo' and self.model:
@@ -114,7 +115,8 @@ class RackPerception(Node):
         p=msg.poses[0].position;centre=np.array([p.x,p.y,p.z])
         if np.isfinite(centre).all() and abs(centre[2]-self.table_z)<.002:self.search_centre=centre
     def publish_pose(self,publisher,pose,colour,sigma):
-        if (self.get_clock().now().nanoseconds-self.last)>1.e9:raise ValueError('Rack frame is stale')
+        age=(self.get_clock().now().nanoseconds-self.last)/1e9
+        if age>1.:raise ValueError(f'Rack frame is stale: image age {age:.2f} s exceeds 1.00 s')
         msg=PoseWithCovarianceStamped();msg.header.stamp=colour.header.stamp;msg.header.frame_id='base_link'
         msg.pose.pose.position.x,msg.pose.pose.position.y,msg.pose.pose.position.z=pose[:3,3].tolist()
         q=quaternion(pose[:3,:3]);msg.pose.pose.orientation.x,msg.pose.pose.orientation.y,msg.pose.pose.orientation.z,msg.pose.pose.orientation.w=q.tolist()
@@ -152,6 +154,7 @@ class RackPerception(Node):
         colour=self.rgb[-1]
         if self.stamp(colour)==self.last:return
         image=None;coarse_valid=False;expected_overview=False;observed_edges=None
+        started=time.monotonic()
         colour_mode=self.mode=='colour_edges'
         try:
             if self.mode=='yolo' and self.net is None:raise ValueError('Set rack_model to the trained five-keypoint YOLOv8 ONNX file')
@@ -220,7 +223,8 @@ class RackPerception(Node):
                 fine_box=np.array(box,float);padding=np.maximum(fine_box[2:]*.10,8.)
                 fine_box[:2]-=padding;fine_box[2:]+=2*padding
                 pose,rim_error=fine_rack_pose(metric,fine_box,k,d,base,self.table_z,parked,self.clearance,image=raw_image,depth_bias=bias,upper_extension=self.extension)
-            if (self.get_clock().now().nanoseconds-self.last)>1.e9:raise ValueError('Rack inference too slow; frame is stale')
+            age=(self.get_clock().now().nanoseconds-self.last)/1e9
+            if age>1.:raise ValueError(f'Rack inference too slow; image age {age:.2f} s, processing {time.monotonic()-started:.2f} s (age limit 1.00 s)')
             self.publish_pose(self.pub,pose,colour,max(.0007,rim_error,fit_error))
             if seed is not None:
                 self.publish_pose(self.coarse_pub,pose,colour,.02);coarse_valid=True
@@ -241,6 +245,7 @@ class RackPerception(Node):
         cv2.rectangle(image,(0,0),(image.shape[1],8+24*len(lines)),(25,25,25),-1)
         for index,line in enumerate(lines):
             cv2.putText(image,line,(8,24+24*index),0,.55,status_colour,1,cv2.LINE_AA)
+        self.status.publish(String(data=text))
         self.overlay.publish(overlay_message(image,colour.header))
 
 def main():

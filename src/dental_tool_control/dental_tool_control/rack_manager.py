@@ -81,6 +81,7 @@ class RackManager(Node):
         self.parked=self.seat.copy()
         if self.use_rack_gripper:self.parked[2,3]+=self.release_clearance
         self.coarse=None;self.coarse_stamp=0;self.coarse_samples=[];self.coarse_installed=False
+        self.perception_detail='';self.perception_detail_at=0.;self.pose_rejection=''
         self.body=mesh(desc/'meshes/end_effector_v7/tool.stl')
         self.apply=self.create_client(ApplyPlanningScene,'/apply_planning_scene',callback_group=self.group)
         self.get=self.create_client(GetPlanningScene,'/get_planning_scene',callback_group=self.group)
@@ -94,6 +95,7 @@ class RackManager(Node):
         self.state_pub=self.create_publisher(String,'/dental/tools/attachment_state',qos);self.stable_pub=self.create_publisher(Bool,'/dental/workcell/rack_stable',qos);self.lock_pub=self.create_publisher(Bool,'/dental/workcell/rack_locked',qos);self.pose_pub=self.create_publisher(PoseStamped,'/dental/workcell/rack_pose',qos)
         self.search_pub=self.create_publisher(PoseArray,'/dental/workcell/rack_search_region',qos)
         self.sub=self.create_subscription(PoseWithCovarianceStamped,'/dental/perception/rack_pose',self.observation,10)
+        self.status_sub=self.create_subscription(String,'/dental/perception/rack_status',self.perception_status,10)
         self.coarse_sub=self.create_subscription(PoseWithCovarianceStamped,'/dental/perception/rack_coarse_pose',self.coarse_observation,10)
         self.coarse_srv=self.create_service(Trigger,'/dental/workcell/acquire_rack_coarse',self.coarse_request,callback_group=self.group)
         self.command_sub=self.create_subscription(String,'/dental/tools/current',self.command,qos)
@@ -195,6 +197,8 @@ class RackManager(Node):
         change.object_colors=[colour];self.apply_scene(change);self.coarse_installed=True
     def observation(self,msg):
         with self.mutex:self.observe(msg)
+    def perception_status(self,msg):
+        with self.mutex:self.perception_detail=msg.data;self.perception_detail_at=time.monotonic()
     def observe(self,msg):
         if self.locked or self.pose_mode not in ('colour_edges','yolo'):return
         try:
@@ -209,13 +213,14 @@ class RackManager(Node):
             if not np.isfinite(msg.pose.covariance).all() or max(msg.pose.covariance[0],msg.pose.covariance[7])>.000025:raise ValueError('Rack covariance exceeds 5 mm')
             stamp=msg.header.stamp.sec*10**9+msg.header.stamp.nanosec
             if stamp<=self.last_stamp:return
+            self.pose_rejection=''
             if self.candidates and (np.linalg.norm(t[:2,3]-self.candidates[0][:2,3])>.003 or np.linalg.norm(t[:3,:3]-self.candidates[0][:3,:3])>.04):self.candidates=[];self.stable=False
             self.candidates.append(t);self.candidates=self.candidates[-3:];self.last=time.monotonic();self.last_stamp=stamp
             if len(self.candidates)==3 and self.ready:
                 avg=t.copy();avg[:2,3]=np.mean([x[:2,3] for x in self.candidates],axis=0)
                 if np.linalg.norm(avg[:2,3]-self.rack[:2,3])>.0015 or np.linalg.norm(avg[:3,:3]-self.rack[:3,:3])>.015:self.move_rack(avg)
                 self.stable=True;self.localised=True
-        except Exception as e:self.stable=False;self.candidates=[];self.get_logger().warning('Rack update rejected: '+str(e))
+        except Exception as e:self.stable=False;self.candidates=[];self.pose_rejection=str(e);self.get_logger().warning('Rack update rejected: '+str(e))
     def coarse_observation(self,msg):
         with self.mutex:
             age=(self.get_clock().now().nanoseconds-msg.header.stamp.sec*10**9-msg.header.stamp.nanosec)/1e9
@@ -363,7 +368,22 @@ class RackManager(Node):
                         c,s=np.cos(yaw),np.sin(yaw);final[:3,:3]=[[c,-s,0],[s,c,0],[0,0,1]]
                         self.move_rack(final);return
             time.sleep(.05)
-        raise RuntimeError('No fresh stable rack pose; check rack colour/geometry overlay')
+        raise RuntimeError('No fresh stable rack pose; '+self.acquisition_detail())
+    def acquisition_detail(self):
+        with self.mutex:
+            detail=f'{len(self.candidates)}/3 settled poses'
+            if self.candidates:
+                centre=np.mean([x[:2,3] for x in self.candidates],axis=0)
+                spread=max(np.linalg.norm(x[:2,3]-centre) for x in self.candidates)
+                detail+=f', XY spread {spread*1000:.2f} mm (limit 1.00 mm)'
+            if self.last_stamp:
+                age=(self.get_clock().now().nanoseconds-self.last_stamp)/1e9
+                detail+=f', last fine pose age {age:.2f} s'
+            if self.pose_rejection:detail+='; pose rejected: '+self.pose_rejection
+            if self.perception_detail and time.monotonic()-self.perception_detail_at<=3.:
+                detail+='; '+self.perception_detail
+            else:detail+='; no recent rack detector status; check colour overlay and image-time TF'
+            return detail
     def acquire_request(self,req,res):
         if self.busy:res.message='Tool return owns rack localisation';return res
         try:self.acquire();res.success=True;res.message='Rack pose accepted by MoveIt'

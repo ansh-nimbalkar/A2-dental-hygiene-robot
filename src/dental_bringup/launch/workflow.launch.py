@@ -203,6 +203,7 @@ def _setup(context):
             package="dental_supervisor", executable="supervisor_node", output="screen",
             parameters=[perception_path, {
                 "treatment_mode": LaunchConfiguration("treatment_mode"),
+                "repeat_cycles": ParameterValue(LaunchConfiguration("repeat_cycles"), value_type=bool),
                 "allow_real_contact_execution": ParameterValue(LaunchConfiguration("allow_real_contact_execution"), value_type=bool),
                 "allow_execution_requests": ParameterValue(allow_execution, value_type=bool),
                 "robot_mode": mode,
@@ -275,6 +276,8 @@ def generate_launch_description():
         DeclareLaunchArgument("velocity_scaling", default_value="", description="Transit velocity fraction: fake 0.30, real 0.15"),
         DeclareLaunchArgument("acceleration_scaling", default_value="", description="Transit acceleration fraction: fake 0.20, real 0.10"),
         DeclareLaunchArgument("treatment_mode", default_value="noncontact", choices=["noncontact", "brush_rehearsal", "brush"]),
+        DeclareLaunchArgument("repeat_cycles", default_value="false", choices=["true", "false"],
+                              description="After full pickup/clean/return, wait for >=3 s jaw loss and a changed stable pose before repeating"),
         DeclareLaunchArgument("brushing_config", default_value=str(Path(get_package_share_directory("dental_motion")) / "config/brushing.yaml")),
         DeclareLaunchArgument("allow_real_contact_execution", default_value="false", choices=["true", "false"]),
         DeclareLaunchArgument("tool_geometry_file", default_value=str(Path(get_package_share_directory("dental_description")) / "config/tool_geometry.yaml")),

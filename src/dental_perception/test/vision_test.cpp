@@ -133,7 +133,7 @@ TEST_F(InspectionTest, DepthFailurePreservesCrownOverlayAndExplainsMismatch) {
     const std::string message = error.what();
     EXPECT_NE(message.find("valid "), std::string::npos);
     EXPECT_NE(message.find("on crown 0"), std::string::npos);
-    EXPECT_NE(message.find("offset -50.0 mm"), std::string::npos);
+    EXPECT_NE(message.find("offset -50.000 mm"), std::string::npos);
   }
   EXPECT_EQ(overlay.size(), rgb.size());
   EXPECT_GT(cv::norm(overlay, rgb, cv::NORM_L1), 0);
@@ -364,6 +364,7 @@ TEST_F(InspectionTest, KnownBaseDatumCorrectsSharedBiasInBothDirections) {
 }
 TEST_F(InspectionTest, BaseDatumDoesNotHideIndependentCrownMisregistration) {
   measured_base(.006);
+  cv::rectangle(rgb,{158,118},{162,122},cv::Scalar(10,10,10),-1);
   cv::rectangle(depth,{145,105},{175,135},cv::Scalar(.286),-1);
   EXPECT_THROW(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw),std::runtime_error);
 }
@@ -392,6 +393,8 @@ TEST_F(InspectionTest, CleanVisibilityDoesNotRequireAContactAccurateDepthButStai
   EXPECT_THROW(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw),std::runtime_error);
   rgb.setTo(cv::Scalar(240,240,240));
   cv::rectangle(depth,{145,105},{175,135},cv::Scalar(.303),-1); // The lower arch support is not a crown.
+  EXPECT_TRUE(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw).findings.empty());
+  cv::rectangle(rgb,{158,118},{162,122},cv::Scalar(10,10,10),-1);
   EXPECT_THROW(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw),std::runtime_error);
 }
 TEST_F(InspectionTest, ReferencedStainTargetsStayOnCadCrownAndRejectContradictoryInk) {
@@ -402,6 +405,45 @@ TEST_F(InspectionTest, ReferencedStainTargetsStayOnCadCrownAndRejectContradictor
   ASSERT_EQ(result.findings.size(),1u);
   EXPECT_LT(cv::norm(result.findings[0].point-cv::Vec3d(0,0,.3)),1e-6);
   depth.at<float>(120,160)=.28;
+  EXPECT_THROW(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw),std::runtime_error);
+}
+TEST_F(InspectionTest, ProjectedQuantizedDepthAtFourMillimetreBoundaryDoesNotFlicker) {
+  cv::rectangle(rgb,{158,118},{162,122},cv::Scalar(10,10,10),-1);
+  for(double sign:{-1.,1.})for(double offset:{.004,.004004,.004006}){
+    measured_base();cv::rectangle(depth,{145,105},{175,135},cv::Scalar(.3-sign*offset),-1);
+    const auto raw=depth.clone();
+    const auto result=dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw);
+    ASSERT_EQ(result.findings.size(),1u);
+    EXPECT_LT(cv::norm(result.findings[0].point-cv::Vec3d(0,0,.3)),1e-6);
+    EXPECT_EQ(cv::norm(raw,depth,cv::NORM_INF),0.);
+  }
+  for(double sign:{-1.,1.}){
+    measured_base();cv::rectangle(depth,{145,105},{175,135},cv::Scalar(.3-sign*.004020),-1);
+    EXPECT_THROW(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw),std::runtime_error);
+  }
+}
+TEST_F(InspectionTest, TinyInkDepthBoundaryAllowanceStillRejectsActualContradictions) {
+  measured_base();cv::rectangle(rgb,{158,118},{162,122},cv::Scalar(10,10,10),-1);
+  depth.at<float>(120,160)=.3-.004006;
+  EXPECT_EQ(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw).findings.size(),1u);
+  depth.at<float>(120,160)=.3-.004020;
+  EXPECT_THROW(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw),std::runtime_error);
+}
+TEST_F(InspectionTest, SmallRaisedDarkBlemishDoesNotBiasTheMeasuredToothPlane) {
+  cv::rectangle(rgb,{158,118},{162,122},cv::Scalar(10,10,10),-1);
+  for(double height:{.001,.002,.003,.004}){
+    measured_base(.006);
+    cv::rectangle(depth,{158,118},{162,122},cv::Scalar(.294-height),-1);
+    const auto raw=depth.clone();
+    const auto result=dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw);
+    ASSERT_EQ(result.findings.size(),1u);
+    EXPECT_NEAR(result.depth_reference_bias_m,.006,1e-6);
+    EXPECT_NEAR(result.findings[0].point[2],.3,1e-6);
+    EXPECT_EQ(cv::norm(raw,depth,cv::NORM_INF),0.);
+  }
+  // A raised contact surface is distinct from the CAD tooth surface: do not
+  // silently authorise larger discrepancies without its physical dimensions.
+  cv::rectangle(depth,{158,118},{162,122},cv::Scalar(.288),-1);
   EXPECT_THROW(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw),std::runtime_error);
 }
 
@@ -436,6 +478,61 @@ TEST_F(CrownReferenceTest, IndependentBaseAndMajorityCrownsHandleDifferentialSte
     EXPECT_NEAR(result.crown_depth_reference_bias_m,sign*.002,1e-6);
   }
 }
+TEST_F(CrownReferenceTest, FourCoherentBasePatchesUseMidpointRatherThanUpperDepthStep) {
+  for(double sign:{-1.,1.})for(double inner_bias:{.0079,.0089}){
+    crowns(sign*inner_bias,sign*.002);
+    for(int x:{20,300})cv::rectangle(depth,{x-15,110},{x+15,130},cv::Scalar(.321-sign*.0069),-1);
+    last_depth(.3-sign*.0008);
+    cv::rectangle(rgb,{238,118},{242,122},cv::Scalar(10,10,10),-1);
+    const auto result=dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw);
+    EXPECT_EQ(result.depth_reference_patches,4);
+    EXPECT_NEAR(result.depth_reference_bias_m,sign*(inner_bias+.0069)/2,1e-6);
+    ASSERT_EQ(result.findings.size(),1u);
+    EXPECT_LT(cv::norm(result.findings[0].point-cv::Vec3d(.04,0,.3)),.0001);
+  }
+}
+TEST_F(CrownReferenceTest, MidpointCannotBridgeIncoherentPatchesOrValidateArchSupport) {
+  cv::rectangle(rgb,{238,118},{242,122},cv::Scalar(10,10,10),-1);
+  crowns(.011,.002);
+  for(int x:{20,300})cv::rectangle(depth,{x-15,110},{x+15,130},cv::Scalar(.321-.0069),-1);
+  EXPECT_THROW(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw),std::runtime_error);
+  crowns(.0089,.002);
+  for(int x:{20,300})cv::rectangle(depth,{x-15,110},{x+15,130},cv::Scalar(.321-.0069),-1);
+  last_depth(.3011); // 9 mm below the independently centred base-referenced top.
+  EXPECT_THROW(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw),std::runtime_error);
+}
+TEST_F(CrownReferenceTest, DenseSharedCrownsDoNotFlickerAcrossSixMillimetreBaseDifference) {
+  // Lab failure: base datum 8.9 mm, dense crowns about 2 mm. Millimetre
+  // quantisation moves their differential just either side of the 6 mm gate.
+  for(double sign:{-1.,1.})for(double difference:{.0058,.006,.0062,.0069,.0071,.0074}){
+    SCOPED_TRACE(difference*sign);
+    crowns(sign*.0089,sign*(.0089-difference));
+    cv::rectangle(rgb,{238,118},{242,122},cv::Scalar(10,10,10),-1);
+    const auto original=depth.clone();
+    const auto result=dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw);
+    ASSERT_EQ(result.findings.size(),1u);
+    EXPECT_EQ(result.findings[0].tooth_id,"tooth_6");
+    EXPECT_EQ(result.crown_depth_reference_teeth,6);
+    EXPECT_NEAR(result.depth_reference_bias_m,sign*.0089,1e-6);
+    EXPECT_NEAR(result.crown_depth_reference_bias_m,sign*(.0089-difference),1e-6);
+    EXPECT_LT(cv::norm(result.findings[0].point-cv::Vec3d(.04,0,.3)),.0001);
+    EXPECT_EQ(cv::norm(original,depth,cv::NORM_INF),0.);
+  }
+}
+TEST_F(CrownReferenceTest, ExtendedDenseConsensusStillRejectsLowerArchAndUnsupportedCrowns) {
+  cv::rectangle(rgb,{238,118},{242,122},cv::Scalar(10,10,10),-1);
+  for(double difference:{.0076,.008,.009}){
+    crowns(.0089,.0089-difference);
+    EXPECT_THROW(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw),std::runtime_error);
+  }
+  crowns(.0089,.0089);last_depth(.298); // One inconsistent tooth cannot establish a shared datum.
+  EXPECT_THROW(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw),std::runtime_error);
+  crowns(.0089,.002);sparse_crowns(); // The extra band requires dense, distributed measurements.
+  EXPECT_THROW(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw),std::runtime_error);
+  crowns(.0089,.002); // Three of six is not the required 60% majority.
+  for(int i=3;i<6;++i){const int x=80+i*32;cv::rectangle(depth,{x-7,113},{x+7,127},cv::Scalar(.3001),-1);}
+  EXPECT_THROW(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw),std::runtime_error);
+}
 TEST_F(CrownReferenceTest, SharedCrownDatumKeepsTargetsOnCadAndRejectsMissingOrWrongSurfaces) {
   crowns();last_depth(.301);
   cv::rectangle(rgb,{238,118},{242,122},cv::Scalar(10,10,10),-1);
@@ -448,6 +545,7 @@ TEST_F(CrownReferenceTest, SharedCrownDatumKeepsTargetsOnCadAndRejectsMissingOrW
   EXPECT_THROW(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw),std::runtime_error);
 }
 TEST_F(CrownReferenceTest, ArchSupportCannotBecomeAConsensusCrownReference) {
+  cv::rectangle(rgb,{238,118},{242,122},cv::Scalar(10,10,10),-1);
   crowns(.006,-.003); // All crown masks now see the support 9 mm below the base-corrected top.
   EXPECT_THROW(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw),std::runtime_error);
   crowns();
@@ -466,20 +564,24 @@ TEST_F(CrownReferenceTest, AReferenceNeedsIndependentBaseSupportAndSeparatedTeet
     const int x=148+i*12;
     cv::rectangle(depth,{x-5,115},{x+5,125},cv::Scalar(i==2?.301:.298),-1);
   }
+  cv::rectangle(rgb,{171,119},{173,121},cv::Scalar(10,10,10),-1);
   EXPECT_THROW(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw),std::runtime_error);
 }
-TEST_F(CrownReferenceTest, CleanSparseDepthNeedsSharedCrownsButCannotAuthoriseStainOrBackground) {
+TEST_F(CrownReferenceTest, CleanDepthHolesDoNotBlockRgbInspectionButTargetsNeedMeasuredSamples) {
   crowns();last_depth(0.);
   for(int y=118;y<=121;++y)for(int x=238;x<=240;++x)depth.at<float>(y,x)=.298;
   const auto result=dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw);
   EXPECT_TRUE(result.findings.empty());EXPECT_GE(result.crown_depth_reference_teeth,5);
-  EXPECT_THROW(dp::inspect(rgb,depth,camera,{teeth.back()},{},nullptr,&jaw),std::runtime_error);
+  EXPECT_EQ(result.rgb_only_teeth,6);
+  EXPECT_TRUE(dp::inspect(rgb,depth,camera,{teeth.back()},{},nullptr,&jaw).findings.empty());
   cv::rectangle(rgb,{238,118},{242,122},cv::Scalar(10,10,10),-1);
   EXPECT_THROW(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw),std::runtime_error);
   rgb.setTo(cv::Scalar(240,240,240));
   for(int y=118;y<=121;++y)for(int x=238;x<=240;++x)depth.at<float>(y,x)=.310;
-  EXPECT_THROW(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw),std::runtime_error);
+  EXPECT_TRUE(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw).findings.empty());
   last_depth(0.);
+  EXPECT_TRUE(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw).findings.empty());
+  cv::rectangle(rgb,{238,118},{242,122},cv::Scalar(10,10,10),-1);
   EXPECT_THROW(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw),std::runtime_error);
 }
 TEST_F(CrownReferenceTest, DistributedSparseCrownsValidateStainWithoutInventingDepth) {
@@ -490,34 +592,43 @@ TEST_F(CrownReferenceTest, DistributedSparseCrownsValidateStainWithoutInventingD
   const auto result=dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw);
   ASSERT_EQ(result.findings.size(),1u);
   EXPECT_EQ(result.crown_depth_reference_teeth,6);
-  EXPECT_EQ(result.sparse_depth_teeth,1);
+  EXPECT_EQ(result.target_depth_teeth,1);
   EXPECT_NEAR(result.crown_depth_reference_bias_m,.002,1e-6);
   EXPECT_LT(cv::norm(result.findings[0].point-cv::Vec3d(.04,0,.3)),.0001);
   EXPECT_EQ(cv::norm(raw,depth,cv::NORM_INF),0.);
 }
-TEST_F(CrownReferenceTest, SparseCollinearOrIsolatedSamplesCannotValidateStain) {
+TEST_F(CrownReferenceTest, TargetDepthDoesNotRequireAreaCoverageOrSpatialHull) {
   crowns();sparse_crowns();
   for(int i=0;i<6;++i){
     const int x=80+i*32;
     cv::rectangle(depth,{x-7,113},{x+7,127},cv::Scalar(0),-1);
-    for(int dx=-4;dx<=4;++dx)depth.at<float>(120,x+dx)=.298;
+    for(int dx=-4;dx<=4;++dx)depth.at<float>(115,x+dx)=.298;
   }
   cv::rectangle(rgb,{238,118},{242,122},cv::Scalar(10,10,10),-1);
-  EXPECT_THROW(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw),std::runtime_error);
+  const auto result=dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw);
+  ASSERT_EQ(result.findings.size(),1u);
+  EXPECT_EQ(result.target_depth_teeth,1);
+  EXPECT_EQ(result.rgb_only_teeth,5);
+  EXPECT_LT(cv::norm(result.findings[0].point-cv::Vec3d(.04,0,.3)),.0001);
 }
-TEST_F(CrownReferenceTest, SparseTargetCannotExtrapolateBeyondMeasuredSupport) {
+TEST_F(CrownReferenceTest, ReferencedTargetUsesCadSurfaceWithoutRequiringDepthHullAtInk) {
   crowns();sparse_crowns();
   cv::rectangle(rgb,{244,124},{245,125},cv::Scalar(10,10,10),-1);
   depth.at<float>(124,244)=0.;
-  EXPECT_THROW(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw),std::runtime_error);
+  const auto result=dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw);
+  ASSERT_EQ(result.findings.size(),1u);
+  EXPECT_NEAR(result.findings[0].point[2],.3,1e-6);
+  EXPECT_LE(std::abs(result.findings[0].point[0]-.04),.003);
 }
 TEST_F(CrownReferenceTest, SparseArchOrMissingToothCannotBorrowNeighbourDepth) {
+  cv::rectangle(rgb,{238,118},{242,122},cv::Scalar(10,10,10),-1);
   crowns();sparse_crowns(.303);
   EXPECT_THROW(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw),std::runtime_error);
   crowns();sparse_crowns();last_depth(0.);
   EXPECT_THROW(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw),std::runtime_error);
 }
 TEST_F(CrownReferenceTest, SingleArchSurfaceCannotPassUsingOtherCrownsDatum) {
+  cv::rectangle(rgb,{238,118},{242,122},cv::Scalar(10,10,10),-1);
   crowns();last_depth(.303); // 9 mm below top relative to independent base datum.
   EXPECT_THROW(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw),std::runtime_error);
 }
@@ -529,5 +640,82 @@ TEST_F(CrownReferenceTest, SparseDepthDoesNotBypassTemporalStabilityOrInkContrad
   const auto fused=dp::median_rgbd({rgb,rgb,rgb},{depth,shifted,other});
   EXPECT_THROW(dp::inspect(rgb,fused.second,camera,teeth,{},nullptr,&jaw),std::runtime_error);
   depth.at<float>(120,240)=.280;
+  EXPECT_THROW(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw),std::runtime_error);
+}
+
+TEST_F(CrownReferenceTest, UnrelatedCleanTeethWithMissingDepthDoNotBlockTarget) {
+  crowns();
+  for(int i=0;i<5;++i){
+    const int x=80+i*32;
+    cv::rectangle(depth,{x-7,113},{x+7,127},cv::Scalar(0),-1);
+  }
+  last_depth(0.);
+  // Only nine returns along one edge of the target tooth; no shared crown datum.
+  for(int x=236;x<=244;++x)depth.at<float>(115,x)=.294;
+  cv::rectangle(rgb,{238,118},{242,122},cv::Scalar(10,10,10),-1);
+  const auto original=depth.clone();
+  const auto result=dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw);
+  ASSERT_EQ(result.findings.size(),1u);
+  EXPECT_EQ(result.findings[0].tooth_id,"tooth_6");
+  EXPECT_EQ(result.rgb_only_teeth,5);
+  EXPECT_EQ(result.target_depth_teeth,1);
+  EXPECT_EQ(result.crown_depth_reference_teeth,0);
+  EXPECT_LT(cv::norm(result.findings[0].point-cv::Vec3d(.04,0,.3)),.0001);
+  EXPECT_EQ(cv::norm(original,depth,cv::NORM_INF),0.);
+}
+TEST_F(CrownReferenceTest, AllCleanCrownsCanHaveDepthHolesButJawBaseMustRemainValidated) {
+  crowns();
+  for(int i=0;i<6;++i){
+    const int x=80+i*32;
+    cv::rectangle(depth,{x-7,113},{x+7,127},cv::Scalar(0),-1);
+  }
+  const auto result=dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw);
+  EXPECT_TRUE(result.findings.empty());
+  EXPECT_EQ(result.rgb_only_teeth,6);
+  EXPECT_EQ(result.target_depth_teeth,0);
+  depth.setTo(0.);
+  EXPECT_THROW(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw),std::runtime_error);
+}
+TEST_F(CrownReferenceTest, MissingDepthCannotTurnAnAmbiguousShadowIntoClean) {
+  crowns();last_depth(0.);
+  cv::rectangle(rgb,{238,118},{242,122},cv::Scalar(110,110,110),-1);
+  try{
+    dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw);
+    FAIL()<<"Ambiguous RGB must fail even when local depth is unavailable";
+  }catch(const std::runtime_error &error){
+    EXPECT_NE(std::string(error.what()).find("Shadow/illumination is ambiguous"),std::string::npos);
+  }
+}
+TEST_F(CrownReferenceTest, MultipleBlemishedTeethEachRequireTheirOwnDepth) {
+  crowns();
+  for(int x:{80,240})cv::rectangle(rgb,{x-2,118},{x+2,122},cv::Scalar(10,10,10),-1);
+  const auto result=dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw);
+  ASSERT_EQ(result.findings.size(),2u);
+  EXPECT_EQ(result.findings[0].tooth_id,"tooth_1");
+  EXPECT_EQ(result.findings[1].tooth_id,"tooth_6");
+  EXPECT_EQ(result.target_depth_teeth,2);
+  EXPECT_EQ(result.rgb_only_teeth,4);
+  last_depth(0.);
+  EXPECT_THROW(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw),std::runtime_error);
+}
+TEST_F(CrownReferenceTest, TargetCanAgreeWithBaseWhenNeighbourCrownsHaveDifferentStereoBias) {
+  for(double sign:{-1.,1.})for(double target_bias:{.0069,.007,.008}){
+    crowns(sign*.0089,sign*.0029);
+    last_depth(.3-sign*target_bias);
+    cv::rectangle(rgb,{238,118},{242,122},cv::Scalar(10,10,10),-1);
+    const auto result=dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw);
+    ASSERT_EQ(result.findings.size(),1u);
+    EXPECT_GE(result.crown_depth_reference_teeth,5);
+    EXPECT_NEAR(result.crown_depth_reference_bias_m,sign*.0029,1e-6);
+    EXPECT_LT(cv::norm(result.findings[0].point-cv::Vec3d(.04,0,.3)),.0001);
+  }
+}
+TEST_F(CrownReferenceTest, AMinorityOfGoodDepthCannotHideWrongTargetSurface) {
+  crowns();last_depth(.303); // Most returns see the 9 mm lower support.
+  for(int x=236;x<=241;++x)depth.at<float>(115,x)=.294;
+  cv::rectangle(rgb,{238,118},{242,122},cv::Scalar(10,10,10),-1);
+  EXPECT_THROW(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw),std::runtime_error);
+  last_depth(0.);
+  for(int x=236;x<=240;++x)depth.at<float>(115,x)=.294; // Five samples remain insufficient.
   EXPECT_THROW(dp::inspect(rgb,depth,camera,teeth,{},nullptr,&jaw),std::runtime_error);
 }

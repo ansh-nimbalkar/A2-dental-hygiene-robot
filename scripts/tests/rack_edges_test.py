@@ -97,6 +97,17 @@ class RackEdgesTest(unittest.TestCase):
         with self.assertRaises(ValueError):self.solve(self.render(parked=True,flange_radius=.050))
     def test_missing_key_cannot_authorise_clocking(self):
         with self.assertRaisesRegex(ValueError,'orange'):self.solve(self.render(key=False))
+    def test_warm_table_grain_cannot_merge_into_the_orange_orientation_key(self):
+        for yaw in [-1.5,0.,.7]:
+            image=self.render(yaw)
+            background=np.all(image==[109,118,132],axis=2)
+            image[background]=[85,99,116]  # Measured wood: orange HSV but low red/green contrast.
+            pose,*_=self.solve(image)
+            self.assertLess(np.linalg.norm(pose[:2,3]-self.pose[:2,3]),.002)
+    def test_orange_wood_cannot_replace_a_missing_orientation_key(self):
+        image=self.render(key=False)
+        image[np.all(image==[109,118,132],axis=2)]=[85,99,116]
+        with self.assertRaisesRegex(ValueError,'orange'):self.solve(image)
     def test_wrong_dimensions_are_rejected(self):
         with self.assertRaises(ValueError):self.solve(self.render(dimensions=(-.031,.074,-.065,.065)))
     def test_blank_image_rejected(self):

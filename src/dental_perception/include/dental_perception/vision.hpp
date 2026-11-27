@@ -73,7 +73,8 @@ struct Inspection {
   int depth_reference_patches = 0;
   double crown_depth_reference_bias_m = 0.;
   int crown_depth_reference_teeth = 0;
-  int sparse_depth_teeth = 0;  // Independently supported sparse fallback, not filled depth.
+  int rgb_only_teeth = 0;  // Clean teeth checked in RGB after jaw-base validation.
+  int target_depth_teeth = 0;  // Stained teeth with measured local depth support.
 };
 struct Settings {
   double crown_half_size_m = 0.003;
@@ -102,6 +103,8 @@ JawEstimate localise(const cv::Mat &bgr, const Camera &camera,
                      cv::Mat *overlay = nullptr, double jaw_yaw_offset_rad = 0.,
                      const Transform *base_from_camera = nullptr, double table_height_m = 0.,
                      const cv::Mat *registered_depth_m = nullptr, double depth_tolerance_m = .01);
+// With an independently validated jaw base, clean teeth use RGB only; local
+// measured depth is required only on teeth containing detected black blemishes.
 Inspection inspect(const cv::Mat &bgr, const cv::Mat &depth_m,
                    const Camera &camera, const std::vector<Tooth> &teeth,
                    const Settings &settings = {}, cv::Mat *diagnostic_overlay = nullptr,

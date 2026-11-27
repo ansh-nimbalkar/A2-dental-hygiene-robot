@@ -40,7 +40,7 @@ def replay(path,net,occupancy,output,extension=0.,method='yolo',expect_fine=True
     config=yaml.safe_load((ROOT/'src/dental_description/config/rack.yaml').read_text())
     node.cad=np.array(config['keypoints_m']);node.colour_settings=config['colour_features'];node.edge_settings=config.get('edge_features',{})
     node.cad[:,2]+=extension
-    node.pub=Mock();node.coarse_pub=Mock();node.overlay=Mock();node.get_logger=lambda:Mock()
+    node.pub=Mock();node.coarse_pub=Mock();node.overlay=Mock();node.status=Mock();node.get_logger=lambda:Mock()
     tf=Transform();tf.translation.x,tf.translation.y,tf.translation.z=data['base'][:3,3].tolist()
     tf.rotation.x,tf.rotation.y,tf.rotation.z,tf.rotation.w=quaternion(data['base'][:3,:3]).tolist()
     node.buf=S(lookup_transform=lambda *a,**kw:S(transform=tf))

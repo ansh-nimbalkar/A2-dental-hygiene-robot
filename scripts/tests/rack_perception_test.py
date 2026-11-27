@@ -40,7 +40,7 @@ class RackOverlayTest(unittest.TestCase):
     def detector(self):
         node=RackPerception.__new__(RackPerception);node.mode='yolo';node.last=0;node.warned=0
         msg=Image();msg.header.stamp.sec=1;msg.header.frame_id='camera_color_optical_frame'
-        node.rgb=deque([msg]);node.bridge=Mock();node.overlay=Mock();node.get_logger=Mock()
+        node.rgb=deque([msg]);node.bridge=Mock();node.overlay=Mock();node.status=Mock();node.get_logger=Mock()
         node.net=None;node.info=None;node.depth=deque()
         return node
     def test_detection_failure_still_publishes_live_overlay(self):
@@ -50,6 +50,7 @@ class RackOverlayTest(unittest.TestCase):
         msg=node.overlay.publish.call_args.args[0]
         self.assertEqual(msg.encoding,'bgr8');self.assertEqual(msg.header,node.rgb[-1].header)
         self.assertTrue(any(msg.data),'Failure banner must remain visible')
+        self.assertIn('Set rack_model',node.status.publish.call_args.args[0].data)
     def test_bad_camera_image_does_not_kill_node(self):
         node=self.detector();node.bridge.imgmsg_to_cv2.side_effect=ValueError('bad image encoding')
         node.detect()

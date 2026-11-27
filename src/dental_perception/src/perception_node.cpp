@@ -648,11 +648,11 @@ private:
         markers.markers.push_back(label);
       }
       dp::draw_hud(measured.overlay,id?"INSPECTION | STAIN FOUND":"INSPECTION | CLEAN",
-          cv::format("Teeth %zu | stains %u | 3-frame RGB-D | depth tol %.1f mm\nBase %+.1f mm (%d/4) | crowns %+.1f mm (%d) | sparse %d | lag %.2f s",
+          cv::format("Teeth %zu | stains %u | 3-frame RGB-D | depth tol %.1f mm\nBase %+.1f mm (%d/4) | crowns %+.1f mm (%d) | depth targets %d | RGB clean %d | lag %.2f s",
               teeth.size(),id,settings_.depth_tolerance_m*1000.,measured.depth_reference_bias_m*1000.,
               measured.depth_reference_patches,
               (measured.crown_depth_reference_teeth?measured.crown_depth_reference_bias_m:measured.depth_reference_bias_m)*1000.,
-              measured.crown_depth_reference_teeth,measured.sparse_depth_teeth,(now().nanoseconds()-stamp(rgb->header))/1e9),
+              measured.crown_depth_reference_teeth,measured.target_depth_teeth,measured.rgb_only_teeth,(now().nanoseconds()-stamp(rgb->header))/1e9),
           id?cv::Scalar(40,175,255):cv::Scalar(90,220,130));
       if (handle->is_canceling())
         throw std::runtime_error("Inspection cancelled");

@@ -21,4 +21,10 @@ ament_target_dependencies(supervisor_node
 )
 
 install(TARGETS supervisor_node DESTINATION lib/${PROJECT_NAME})
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(cycle_rearm_test test/cycle_rearm_test.cpp)
+  target_compile_features(cycle_rearm_test PUBLIC cxx_std_17)
+  target_include_directories(cycle_rearm_test PRIVATE src)
+endif()
 ament_package()

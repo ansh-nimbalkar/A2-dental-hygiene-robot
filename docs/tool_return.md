@@ -173,38 +173,46 @@ five, spanning at least 0.8 seconds. Invalid geometry or stale input still clear
 acquisition. Inspection's base-depth datum likewise requires three coherent
 patches; one isolated bad patch is excluded, while a two-versus-two disagreement
 is rejected. The common close-view depth-bias limit is 12 mm.
+The scalar inspection base datum uses the midpoint median of its already-coherent
+patch estimates, avoiding an upward depth-step bias when four patches straddle
+two quantised values. Patch outlier/coherence limits remain unchanged.
 Inspection also checks whether the raised crowns share a different stereo-depth
 bias from the flat base. A crown datum needs at least three separated crowns
 spanning 20 mm, a 60% majority of the requested teeth and a coherent depth fit.
-Its difference from the independently validated base datum is limited to 6 mm
-(or less for a tighter configured tolerance); the 9 mm lower arch support must
-still fail. Normal-depth tolerance and stability gates remain in place. This shared datum affects
+Sparse crown evidence retains the 6 mm base-difference limit (or less with a
+tighter configured tolerance). Dense, spatially distributed crowns may use the
+existing 7.5 mm outer height band when establishing the shared datum, avoiding a
+6 mm threshold cliff from differential stereo bias. The 9 mm lower arch support must
+not become a crown datum. Normal-depth tolerance and stability gates remain in place. This shared datum affects
 depth validation only: tooth TFs, raw cloud and CAD brush targets remain fixed.
 The inspection overlay reports both base and crown datums and their support counts.
-With a verified shared crown datum, an entirely bright, unmarked tooth may use
-5% crown-depth coverage (at least six fused bright samples) to establish presence.
-The usual stained-tooth gate remains 15% coverage. A sparse exception is now
-available only with the independently validated base and shared crown datum:
-at least six observed bright samples must span both crown directions, cover a
-convex hull of at least one quarter of the crown area (9 mm² for the default
-6 × 6 mm crown), and form at least 60% of that tooth's valid bright depth returns.
-The hull must contain the crown centre and every proposed stain target. One
-depth island, a row of returns or neighbour-only support cannot authorise a target.
-Sparse, distributed crowns can also establish the shared datum, retaining its
-existing height, spread, separation and majority checks.
+After that independent jaw-base validation, inspection classifies every requested
+tooth in RGB first. Visibly clean teeth need no crown depth returns. Missing or
+noisy depth on an unrelated clean tooth therefore does not stop cleaning. RGB
+visibility, image resolution, brightness and ambiguous-shadow checks still apply.
+This clean result relies on the registered rigid CAD model; it is not an
+independent depth confirmation of each physical tooth.
 
-An independent 7.5 mm base-relative guard rejects the CAD arch support 9 mm
-below the crown, even when neighbouring teeth establish a different crown datum.
-The existing 4 mm target tolerance (default), temporal agreement, depth spread,
-ink-depth contradiction and RGB shadow checks are unchanged. Zero depth on a tooth
-still fails. Raw depth, camera calibration, tooth TFs and CAD target positions are
-not altered or filled. A single-tooth inspection without a shared datum retains
-the usual density requirement.
+Only teeth with detected black blemishes need local depth validation. At least
+six measured bright crown samples must agree with the closer of the independently
+validated base or optional shared crown datum, within the existing 4 mm target
+tolerance. They must represent at least half of that tooth's valid crown returns.
+No percentage of projected image area, convex hull, or depth directly through the
+ink is required. A single requested tooth uses the same rule. Every blemished
+tooth is validated before its findings are published, not only the first one.
 
-RViz's tooth inspection image draws blue/cyan dots at the measured bright-pixel
-depth supports and reports `sparse N` for teeth using the exception. Green crown
-outlines are projected CAD, not measured boundaries. Failures report valid/required
-counts, base/crown offsets and whether sparse support was spatially sufficient.
+The independent 7.5 mm base-relative guard still rejects the CAD arch support
+9 mm below a target crown. Depth-spread, temporal agreement and contradictory
+ink-depth checks remain. Surface/ink comparisons allow 0.01 mm projection-boundary
+roundoff. A blemished tooth with no usable depth still fails; unrelated teeth
+cannot supply its samples. Raw depth, calibration, tooth TFs and CAD brush targets
+are not altered or filled. Inspection without a jaw-base reference retains its
+previous per-tooth depth-density requirement.
+
+RViz's tooth inspection image draws blue/cyan dots at measured target-depth
+samples and reports `depth targets N` and `RGB clean N`. Green crown outlines are
+projected CAD, not measured boundaries. Depth failures identify the affected
+target tooth, measured/required counts and base/crown offsets.
 Repeat standalone inspection with a known stain before enabling an approach.
 The deterministic offline check is:
 
@@ -569,8 +577,10 @@ at the centre and corners of the usable RGB-D field, with all jaw markers visibl
 
 Offline tests verify software behaviour. Live camera/hand-eye alignment, colour
 detection of the parked tool, gripper support and key engagement need physical
-verification. Contact brushing now uses the measured 10 mm bristle extension and
-a provisional 2 N baseline-relative force cutoff, approved as an estimate.
+verification. Contact brushing uses the measured 10 mm bristle extension and
+a stroke plane 4 mm outwards from the nominal tooth surface. This is a local
+brushing adjustment; the TCP, docking geometry and tooth TFs are unchanged.
+The default zero force cutoff disables wrench-baseline capture and force monitoring.
 It still requires explicit real-contact permission. Servo ACKs are not engagement sensing.
 
 ### 1. Build and create one environment for the new robot/station
@@ -1026,19 +1036,24 @@ To enable actual contact, relaunch using the same verified station profile:
 ```bash
 dental_lab_launch allow_real_execution:=true \
   treatment_mode:=brush allow_real_contact_execution:=true
-ros2 topic echo /force_torque_sensor_broadcaster/ft_data --once
 ros2 param get /motion brushing.maximum_force_n
+ros2 param get /motion brushing.surface_offset_m
 ros2 run tf2_ros tf2_echo tool0 dental_brush_tip
 ```
 
-Expect a fresh wrench, a 2.0 N provisional threshold, and TCP translation
+Expect `brushing.maximum_force_n` to be `0.0` and TCP translation
 `[-0.00985, 0, 0.2208]` m for the unchanged mount. Bristles extend 10 mm beyond the
-CAD tool end, with zero intentional compression. Keep the jaw fixed with thin
-double-sided tape. The threshold measures change from a fresh stationary force
-baseline, not absolute contact force. [UR specifies 4 N force/torque sensor accuracy
-for the UR5e](https://www.universal-robots.com/manuals/EN/HTML/SW5_26/Content/prod-usr-man/complianceUR5e/H_g5_sections/appendix_g5/tech_spec_sheet.htm);
-the 2 N software guard is not a guaranteed physical 2 N limit or a safety-rated stop.
-Fresh/stable force data and the explicit contact permission are required for a real pass.
+CAD tool end. Contact uses a +/-2.5 mm, ten-cycle stroke capped at 35 mm/s,
+with acceleration scaling 0.35. `brushing.surface_offset_m=0.004` raises the
+stroke 4 mm along the outward tooth normal, without changing the initial or
+return hover. Rehearsal stays at +10 mm. The side-to-side range is clipped to
+the existing crown bounds; approach/retract stay at 3 mm/s. Keep the jaw fixed
+with thin double-sided tape.
+No wrench topic or baseline is required in this position-controlled mode. Contact
+force is not measured or limited by this mode; it depends on actual alignment and
+bristle deflection. Collision checks, joint limits, cancellation and real execution
+permissions remain active. A positive `brushing.maximum_force_n` explicitly restores
+the optional baseline-relative force guard and its fresh/stable wrench requirement.
 
 Press **Ctrl+C in the accepted send-goal terminal** to cancel. Alternatively:
 
@@ -1063,6 +1078,18 @@ Jaw inspection does the same and saves the executed pose for repeat visits.
 Docking clocking and the taught overview orientation remain fixed. Camera body,
 plate and receiver-stack geometry participate in normal collision checks.
 
+Rack return still needs three fresh fine poses agreeing within the existing
+1 mm XY spread limit. A shifted rack may be reacquired after it settles; it is
+not forced back to its original coordinates. Secure the rack to avoid movement
+during engagement. Occupied and empty racks use the same colour-edge calibration.
+The orange orientation-key mask additionally rejects low red/green-contrast
+wood grain that can otherwise connect to the tape and invalidate its contour.
+Metric fit, orientation, ambiguity and exposure-time TF checks are unchanged.
+Acquisition timeouts now include pose count/spread, any pose rejection, and the
+recent detector reason from `/dental/perception/rack_status`. Stale-frame errors
+also report image age and, when applicable, processing time; their age limits
+are unchanged. Run builds and heavy simulation tests between physical cycles.
+
 If brushing was dispatched, physically clear the brush from the tooth before
 acknowledging recovery:
 
@@ -1075,3 +1102,62 @@ movement, clears the contact-recovery latch and allows a newly prepared procedur
 on the same running nodes. It cannot verify physical clearance for the operator.
 If cancellation interrupted a tool exchange, support and manually restore a known
 physical tool state before selecting the matching procedure.
+
+### Repeat after an operator changes the jaw
+
+Repeat mode is off by default. After updating/restarting the supervisor once,
+enable it with `repeat_cycles:=true` on the existing real/fake workflow launch,
+or set it while idle and send the usual full-cycle goal:
+
+```bash
+ros2 param set /supervisor repeat_cycles true
+ros2 action send_goal /dental/supervisor/run_cycle \
+  dental_interfaces/action/RunCycle \
+  '{region_id: "", execute: true, procedure: "dock_clean_undock"}' --feedback
+```
+
+The action stays active across cycles. At overview, with the tool deposited and
+the jaw unlocked for live localisation, feedback reports `CYCLE_COMPLETE_N` and
+`WAITING_FOR_JAW_REMOVAL`. Cover/remove the jaw's keyed outline for at least
+three seconds of fresh camera observations; wait for `WAITING_FOR_CHANGED_JAW`.
+Reposition it by at least 10 mm **or** rotate it by at least 5 degrees, adjust the
+blemish and secure it again. A stable, fresh workcell pose starts a three-second
+`RESTART_IN_3S` countdown. Further movement/loss resets that countdown. The same
+pickup, inspection, treatment, tool return and overview sequence then repeats.
+
+Camera/TF outages, invalid geometry, brief occlusion, an unchanged jaw and stale
+poses do not trigger a restart. Comparison uses the previous overview acquisition,
+avoiding apparent changes caused by switching between overview and close views.
+No motion/servo requests are issued while waiting. Pose visibility is not human
+detection: keep hands clear before the countdown ends. Secure fixtures for each
+active cycle. Real execution/calibration/contact permissions remain required.
+
+Normal unresolved blemishes after the attempt limit still deposit the tool and
+wait for the next operator change. An active-cycle motion, inspection or tool
+fault stops the action; it is not retried forever. Automatic repeats verify the
+tool remains parked/detached instead of adopting an assumed tool state again.
+`treated_count` remains a per-cycle pass count; the completion phase identifies
+the cycle number. Repeat mode requires a complete pickup/return procedure;
+`clean_only` and `clean_undock` retain their single-cycle use with repeat disabled.
+
+To finish the current cycle, return to overview and end the repeating action:
+
+```bash
+ros2 param set /supervisor repeat_cycles false
+```
+
+While already waiting, that command ends the action immediately without motion.
+Ctrl+C in the accepted send-goal terminal, or the existing cancel service above,
+cancels immediately using the established stop/recovery behaviour. Enabling
+repeat again requires a new explicit RunCycle goal. Thresholds are
+`repeat_loss_s` (minimum 3), `repeat_translation_m`, `repeat_rotation_rad`, and
+`repeat_countdown_s`, read on entry to each waiting period. Changing treatment
+mode while armed stops repeat; send a new goal for the new treatment mode.
+
+Offline checks (isolated fake hardware only):
+
+```bash
+build/dental_supervisor/cycle_rearm_test
+/usr/bin/python3 scripts/tests/perception_workflow.py \
+  --moveit --tool-return --repeat-cycles --domain-id 97
+```

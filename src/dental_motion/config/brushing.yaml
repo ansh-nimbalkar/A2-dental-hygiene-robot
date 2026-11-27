@@ -1,11 +1,12 @@
 motion:
   ros__parameters:
-    brushing.stroke_amplitude_m: 0.002  # +/-2 mm, clipped to the target crown.
+    brushing.surface_offset_m: 0.004  # Raise the stroke 4 mm along the outward tooth normal; TCP unchanged.
+    brushing.stroke_amplitude_m: 0.0025  # +/-2.5 mm, still clipped to the target crown.
     brushing.cycles: 10
-    brushing.speed_mps: 0.030
-    brushing.stroke_acceleration_scaling: 0.30  # Small bounded strokes; TCP speed cap still applies.
+    brushing.speed_mps: 0.035
+    brushing.stroke_acceleration_scaling: 0.35  # Modest increase for the side-to-side strokes only.
     brushing.approach_speed_mps: 0.003  # Contact approach/retract stay slow.
-    # Provisional commissioning threshold on baseline-relative force, approved as an estimate.
-    # This is not a certified physical 2 N limit; UR5e sensor accuracy is specified as 4 N.
-    brushing.maximum_force_n: 2.0
+    # Position-controlled contact uses the rehearsal stroke at the tooth surface.
+    # Zero disables the wrench baseline/guard; a positive value opts back in.
+    brushing.maximum_force_n: 0.0
     brushing.wrench_topic: /force_torque_sensor_broadcaster/ft_data

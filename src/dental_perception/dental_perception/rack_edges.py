@@ -40,6 +40,13 @@ def colour_rack_edges(image,k,d,base,table_z,colour_settings,settings,extension=
     plane=table_z+height
     if base[2,3]<=plane+.10:raise ValueError('Rack outline plane too close/behind camera')
     masks=colour_masks(image,colour_settings)
+    # Warm table grain shares orange HSV and can connect to the physical L,
+    # making its contour much larger than the key. The fluorescent orange tape
+    # has a stronger red/green contrast (lab 1.9-2.7 versus wood 1.1-1.25).
+    # Keep this key-specific: do not alter jaw segmentation or metric fit limits.
+    blue,green,red=cv2.split(image.astype(np.float32))
+    key_chroma=(red>=1.35*green)&(red>=1.15*blue)&(red>=green+15.)
+    masks['orange']=cv2.bitwise_and(masks['orange'],key_chroma.astype(np.uint8)*255)
     xmin,xmax,ymin,ymax=bounds
     dims=np.array([xmax-xmin,ymax-ymin])
 

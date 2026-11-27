@@ -330,8 +330,10 @@ def main():
     parser.add_argument("--domain-id",type=int,default=96,help="Isolated test domain (default 96); must contain no other nodes")
     parser.add_argument("--tool-return", action="store_true", help="Full persistent-blemish cycle then R11 deposit/release on fake hardware")
     parser.add_argument("--procedures",action="store_true",help="Switch all three operator-prepared procedures without restarting fake hardware")
+    parser.add_argument("--repeat-cycles",action="store_true",help="Verify overview waiting, human jaw-change handshake, repeat and cancellation on fake hardware")
     parser.add_argument("--cancel-cycle",action="store_true",help="SIGINT the send_goal client during real fake-controller motion")
     parser.add_argument("--brushing", action="store_true",help="Contact strokes and synthetic force-stop checks on fake UR hardware")
+    parser.add_argument("--position-only", action="store_true",help="Focused --brushing check with no wrench stream and one successful cleaning pass")
     parser.add_argument("--rehearsal",action="store_true",help="Full non-contact brushing rehearsal on fake UR hardware")
     parser.add_argument("--rviz", action="store_true", help="Show the --moveit regression in RViz")
     parser.add_argument("--execution-disabled", action="store_true",
@@ -342,6 +344,7 @@ def main():
     if args.tool_return and (not args.moveit or args.execution_disabled):
         parser.error("--tool-return requires --moveit with fake execution")
     if args.procedures and not args.tool_return:parser.error('--procedures requires --tool-return')
+    if args.repeat_cycles and not args.tool_return:parser.error('--repeat-cycles requires --tool-return')
     if args.cancel_cycle and (not args.moveit or args.execution_disabled):parser.error('--cancel-cycle requires executing fake MoveIt')
     if args.execution_disabled and not args.moveit:
         parser.error("--execution-disabled requires --moveit")
@@ -349,6 +352,7 @@ def main():
         parser.error("--rviz requires --moveit")
     if args.brushing and (not args.moveit or args.execution_disabled):
         parser.error("--brushing requires --moveit with fake execution")
+    if args.position_only and not args.brushing:parser.error('--position-only requires --brushing')
     if args.rehearsal and (not args.moveit or args.execution_disabled or args.brushing):
         parser.error("--rehearsal requires --moveit and cannot combine with --brushing/--execution-disabled")
     if args.fixture_mat and not args.tool_return:parser.error("--fixture-mat requires --tool-return")
@@ -411,6 +415,7 @@ def main():
                 options=["treatment_mode:=brush","brushing_config:="+str(config_path)]
             if args.rehearsal:options=["treatment_mode:=brush_rehearsal"]
             if args.tool_return:options += ["enable_tool_return:=true"]
+            if args.repeat_cycles:options += ["repeat_cycles:=true"]
             if args.fixture_mat:
                 profile=yaml.safe_load((DESCRIPTION/"config/workcell.sim.yaml").read_text())
                 scene=profile["dental_workcell"]["ros__parameters"]
@@ -455,6 +460,84 @@ def main():
             eventually(lambda:states and states[-1]=='detached',seconds=30)
             brush=node.buffer.lookup_transform('tool0','dental_brush_tip',Time()).transform.translation
             np.testing.assert_allclose([brush.x,brush.y,brush.z],[-.00985,0.,.2208],atol=1e-6)
+            if args.repeat_cycles:
+                control=node.monitor.create_client(SetParameters,'/supervisor/set_parameters')
+                assert control.wait_for_service(timeout_sec=10)
+                def repeat_enabled(value):
+                    reply=wait(control.call_async(SetParameters.Request(parameters=[Parameter('repeat_cycles',value=value).to_parameter_msg()])))
+                    assert reply.results[0].successful,reply
+                def observe_phase(message):phases.append((message.feedback.phase,time.monotonic(),message.feedback.treated_count))
+                def seen(name):return any(p==name for p,_,_ in phases)
+                def tcp():
+                    t=node.buffer.lookup_transform('base_link','tool0',Time()).transform.translation
+                    return np.array([t.x,t.y,t.z])
+                # Graceful stop while waiting retains a normal single-cycle result.
+                node.scenario='clean'
+                first=wait(cycle.send_goal_async(RunCycle.Goal(execute=True,procedure='dock_clean_undock'),feedback_callback=observe_phase))
+                assert first.accepted
+                completed=first.get_result_async()
+                eventually(lambda:seen('CYCLE_COMPLETE_1') and seen('WAITING_FOR_JAW_REMOVAL'),seconds=240)
+                fixed=tcp();time.sleep(1.)
+                assert not completed.done() and np.linalg.norm(tcp()-fixed)<.001
+                repeat_enabled(False)
+                result=wait(completed,5).result
+                assert result.success and 'after 1 completed cycles' in result.message,result
+                print('PASS: repeat mode parks the tool and holds overview; disabling repeat ends the waiting action without motion',flush=True)
+                # A normal unresolved outcome also waits; it is not a motion fault.
+                repeat_enabled(True);node.scenario='persistent';phases.clear()
+                active=wait(cycle.send_goal_async(RunCycle.Goal(execute=True,procedure='dock_clean_undock'),feedback_callback=observe_phase))
+                assert active.accepted
+                completed=active.get_result_async()
+                eventually(lambda:seen('CYCLE_COMPLETE_1') and seen('WAITING_FOR_JAW_REMOVAL'),seconds=300)
+                assert any(p=='CYCLE_COMPLETE_1' and n==3 for p,_,n in phases),phases
+                fixed=tcp();time.sleep(1.)
+                assert not seen('STARTING_CYCLE_2') and not completed.done()
+                # Busy ownership spans the waiting interval.
+                manual=ActionClient(node.monitor,MoveToPose,'/dental/supervisor/move_to_pose')
+                request=MoveToPose.Goal();request.target_pose.header.frame_id='base_link';request.target_pose.pose.orientation.w=1.
+                assert not wait(manual.send_goal_async(request)).accepted
+                node.send_rgb=node.send_depth=False;time.sleep(3.5)
+                node.send_rgb=node.send_depth=True
+                eventually(lambda:node.stable and phases[-1][0]=='WAITING_FOR_JAW_REMOVAL',seconds=15)
+                assert not seen('STARTING_CYCLE_2')
+                node.send_markers=False;time.sleep(1.8);node.send_markers=True
+                eventually(lambda:node.stable and phases[-1][0]=='WAITING_FOR_JAW_REMOVAL',seconds=15)
+                assert not seen('STARTING_CYCLE_2') and np.linalg.norm(tcp()-fixed)<.001
+                print('PASS: camera outage, brief occlusion and an unchanged jaw do not restart or move the arm',flush=True)
+                # A deliberate >=3 s removal arms reinspection, but same-pose
+                # replacement is insufficient. Human then changes pose and stain.
+                node.send_markers=False
+                eventually(lambda:phases[-1][0]=='WAITING_FOR_CHANGED_JAW',seconds=12)
+                node.send_markers=True
+                eventually(lambda:node.stable,seconds=15);time.sleep(1.)
+                assert not seen('STARTING_CYCLE_2')
+                node.jaw=node.jaw@matrix([.025,0.,0.],[0,0,np.sin(.12/2),np.cos(.12/2)])
+                node.scenario='clean'
+                eventually(lambda:seen('RESTART_IN_3S'),seconds=20)
+                eventually(lambda:seen('STARTING_CYCLE_2'),seconds=15)
+                countdown=next(t for p,t,_ in phases if p=='RESTART_IN_3S')
+                restart=next(t for p,t,_ in phases if p=='STARTING_CYCLE_2')
+                assert restart-countdown>=2.8,(countdown,restart)
+                eventually(lambda:seen('CYCLE_COMPLETE_2') and phases[-1][0]=='WAITING_FOR_JAW_REMOVAL',seconds=240)
+                assert sum(p=='LOCKING_TOOL' for p,_,_ in phases)==2
+                assert sum(p=='RELEASING_TOOL' for p,_,_ in phases)==2
+                assert sum(p=='PREPARING_TOOL_STATE' for p,_,_ in phases)==1,'Automatic repeats must verify parked state, not adopt it again'
+                assert states[-1]=='detached' and not completed.done()
+                cancelled=wait(active.cancel_goal_async());assert cancelled.goals_canceling
+                response=wait(completed,5);assert response.status==GoalStatus.STATUS_CANCELED,response
+                repeat_enabled(False)
+                check=wait(cycle.send_goal_async(RunCycle.Goal(execute=False)));assert check.accepted
+                assert wait(check.get_result_async(),90).result.success
+                print('PASS: >=3 s genuine jaw loss + changed stable pose + countdown repeats the complete cycle; cancellation at overview releases ownership',flush=True)
+                phases.clear()
+                single=wait(cycle.send_goal_async(RunCycle.Goal(execute=True,procedure='dock_clean_undock'),feedback_callback=observe_phase))
+                assert single.accepted
+                result=wait(single.get_result_async(),240).result
+                assert result.success and result.treated_count==0 and states[-1]=='detached',result
+                assert not seen('CYCLE_COMPLETE_1') and not seen('STARTING_CYCLE_2')
+                print('PASS: repeat disabled preserves the original one-shot pickup/clean/return action',flush=True)
+                print('Repeat-cycle regression passed. No physical hardware was used.',flush=True)
+                return
             if args.cancel_cycle:
                 from signal import SIGINT
                 moving=[];cancel_phases=[]
@@ -794,13 +877,46 @@ def main():
         acm_request=GetPlanningScene.Request()
         acm_request.components.components=PlanningSceneComponents.ALLOWED_COLLISION_MATRIX
         original_acm=wait(scene_client.call_async(acm_request)).scene.allowed_collision_matrix
+        def position_brushing_cycle():
+            setting('brushing.maximum_force_n',0.)
+            node.force_timer.cancel()
+            node.scenario='persistent'
+            paths_before=len(node.brush_paths)
+            position_phases=[]
+            position_sub=node.monitor.create_subscription(TreatTarget.Impl.FeedbackMessage,
+                '/dental/motion/treat_target/_action/feedback',
+                lambda m:position_phases.append(m.feedback.phase),10,callback_group=node.monitor_group)
+            def clear_stain_after_brushing(message):
+                if message.feedback.phase=='RETRACTING' and message.feedback.treated_count==1:
+                    node.scenario='clean'
+            time.sleep(.4)
+            try:
+                handle=wait(cycle.send_goal_async(RunCycle.Goal(execute=True),feedback_callback=clear_stain_after_brushing))
+                assert handle.accepted
+                result=wait(handle.get_result_async(),240).result
+                assert result.success and result.treated_count==1,result
+                assert 'BRUSHING' in position_phases and 'ZERO_LOAD_WRENCH_BASELINE' not in position_phases,position_phases
+                assert len(node.brush_paths)>paths_before
+                path=node.brush_paths[-1].markers[0].points
+                tooth=node.jaw@matrix(node.teeth['tooth_05']['position_m'],node.teeth['tooth_05']['orientation_xyzw'])
+                local=(np.array([[p.x,p.y,p.z] for p in path])-tooth[:3,3])@tooth[:3,:3]
+                height=config['motion']['ros__parameters']['brushing.surface_offset_m']
+                assert np.max(abs(local[:-1,2]-height))<.0001,local
+                assert .004<np.ptp(local[:-1,0])<=.0051,local
+            finally:node.monitor.destroy_subscription(position_sub)
+            print('PASS: position-controlled contact completes the same stroke without a wrench stream or baseline',flush=True)
+
+        if args.position_only:
+            position_brushing_cycle()
+            print('Focused position-controlled brushing regression passed. No physical hardware was used.',flush=True)
+            return
         scenarios = ["persistent"] if args.moveit else ["clean", "clears", "persistent"]
         for scenario in scenarios:
             node.scenario, node.near_visits, node.moves = scenario, 0, []
             if scenario=="persistent" and not args.moveit:
-                # First batch has invalid crown depth; after recovery, simulate
+                # First batch has invalid TARGET depth; after recovery, simulate
                 # one missed stain. A clean confirmation must recover it.
-                node.corrupt_tooth_depth=True;node.scenario="clean"
+                node.corrupt_tooth_depth=True
             goal = RunCycle.Goal(); goal.execute = True
             phases = []
             phase_times=[]
@@ -810,6 +926,7 @@ def main():
                 if not args.moveit and scenario=="persistent":
                     if message.feedback.phase.startswith("RETRYING_INSPECTION"):
                         node.corrupt_tooth_depth=False
+                        node.scenario="clean"
                     if message.feedback.phase=="CONFIRMING_CLEAN":
                         node.scenario="persistent"
             handle = wait(cycle.send_goal_async(goal, feedback_callback=record_phase))
@@ -851,7 +968,9 @@ def main():
                     if args.rehearsal:
                         assert abs(points[-1].z-points[0].z)<.0001
                         assert .034<points[0].z<.039
-                    else:assert .009<points[-1].z-points[0].z<.011
+                    else:
+                        expected_gap=.01-config['motion']['ros__parameters']['brushing.surface_offset_m']
+                        assert abs(points[-1].z-points[0].z-expected_gap)<.001
                 begins=[t for phase,t in phase_times if phase.startswith("REHEARSING_" if args.rehearsal else "BRUSHING_")]
                 ends=[t for phase,t in phase_times if phase=="RETRACTING"]
                 durations=[end-start for start,end in zip(begins,ends)]
@@ -968,7 +1087,15 @@ def main():
             finally:node.sparse_crown_depth=False
             eventually(lambda:node.stable and not node.locked)
             print('PASS: distributed sparse crown depth completes stain treatment and clean reinspection',flush=True)
-            node.corrupt_tooth_depth=True;node.moves=[]
+            node.corrupt_tooth_depth=True;node.scenario='clean';node.moves=[]
+            try:
+                clean=wait(wait(cycle.send_goal_async(RunCycle.Goal(execute=True))).get_result_async(),60).result
+                assert clean.success and clean.treated_count==0,clean
+                assert len(node.moves)==2,'RGB-clean crowns must not create a treatment approach'
+            finally:node.corrupt_tooth_depth=False
+            eventually(lambda:node.stable and not node.locked)
+            print('PASS: unreliable depth on RGB-clean teeth does not block a confirmed-clean cycle',flush=True)
+            node.corrupt_tooth_depth=True;node.scenario='persistent';node.moves=[]
             try:
                 failed=wait(wait(cycle.send_goal_async(RunCycle.Goal(execute=True))).get_result_async(),60).result
                 assert not failed.success and failed.treated_count==0 and "after 3 fresh inspection batches" in failed.message,failed
@@ -1195,8 +1322,17 @@ def main():
             accepted=wait(treat.send_goal_async(rehearsal));assert accepted.accepted
             reply=wait(accepted.get_result_async(),30).result
             assert not reply.success and not reply.contact_started and "hardware" in reply.message.lower(),reply
+            # A zero cutoff now permits position-controlled real contact when
+            # explicitly authorised; fake hardware must still block dispatch.
+            setting('allow_real_contact_execution',True)
+            setting('brushing.maximum_force_n',0.)
+            accepted=wait(treat.send_goal_async(contact));assert accepted.accepted
+            reply=wait(accepted.get_result_async(),30).result
+            assert not reply.success and not reply.contact_started and 'hardware' in reply.message.lower(),reply
+            setting('allow_real_contact_execution',False)
+            setting('brushing.maximum_force_n',2. if args.brushing else 0.)
             setting("robot_mode","fake");setting("allow_real_execution",False)
-            print("PASS: real rehearsal plans without contact permission; hardware identity still blocks execution on fake driver",flush=True)
+            print("PASS: rehearsal and authorised zero-cutoff contact retain real hardware identity checks",flush=True)
             request_scene=GetPlanningScene.Request();request_scene.components.components=PlanningSceneComponents.WORLD_OBJECT_GEOMETRY
             original=next(o for o in wait(scene_client.call_async(request_scene)).scene.world.collision_objects if o.id=="jaw_model")
             blocked=copy.deepcopy(original);blocked.operation=blocked.ADD
@@ -1243,6 +1379,7 @@ def main():
                 assert restarted.accepted,'Stationary operator recovery must permit another request'
                 result=wait(restarted.get_result_async(),90).result;assert result.success,result
                 print('PASS: confirmed stationary force-stop recovery permits a new procedure without restarting nodes',flush=True)
+                position_brushing_cycle()
         print("All synthetic regression checks passed. No physical hardware was used.", flush=True)
     except KeyboardInterrupt:
         print("Stopping synthetic workflow.", flush=True)
