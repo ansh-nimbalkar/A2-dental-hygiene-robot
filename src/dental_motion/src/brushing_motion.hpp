@@ -28,6 +28,7 @@ public:
            const std::function<void()> &release_motion);
   void watchdog(Group *group);
   bool recovery_required() const { return recovery_required_; }
+  bool reset_recovery(std::string &reason);
 
 private:
   template <typename T> T setting(const std::string &name, T value) {

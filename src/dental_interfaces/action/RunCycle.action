@@ -2,6 +2,10 @@
 string region_id
 # Explicit execution request; false plans one inspection/approach sequence only.
 bool execute
+# Empty keeps configured startup behaviour and checks. Explicit procedures confirm
+# that the operator has physically prepared the expected initial tool state.
+# dock_clean_undock: empty arm + parked tool; clean_undock/clean_only: tool attached.
+string procedure
 ---
 bool success
 uint32 treated_count

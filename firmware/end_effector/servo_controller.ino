@@ -3,9 +3,10 @@
 // Anything else gets "ERR <reason>\n" and nothing moves.
 //
 // Servos: SF3218MG, 270 deg over 500-2500 us. Angles are physical degrees.
-// Channel 0: end effector key, pin 3 -> box D1 -> wrist D1. Key v10: UNLOCK = 0, LOCK = 80, wall at 82.5.
+// Channel 0: end effector key, pin 3 -> box D1 -> wrist D1. Logical UNLOCK=0, LOCK=55.
+//            KEY_REVERSED maps these to physical 55 and 0 degrees respectively.
 // Channel 1: rack gripper (brush station), pin 5. Power from box 5V, ground to box data 0 GND.
-//            Rack v11: OPEN = 0, HOLD = jaws just touching the shank (about 82), CLAMP = HOLD + 2.
+//            Rack v11: OPEN=0, HOLD=100, CLAMP=102 (logical degrees).
 // Both servos share the box 5V, so the ROS node only moves one at a time. Note the rack servo still
 // draws holding current while clamped, so check the box 5V can supply about 3 A.
 //
@@ -39,8 +40,8 @@ const int  KEY_SPAN     = 55;   // physical angle of the old "lock" position, wh
 
 const int PINS[NUM_CH]      = {3, 5};
 const int MIN_DEG[NUM_CH]   = {0, 0};
-const int MAX_DEG[NUM_CH] = {KEY_SPAN, RACK_MAX};  // key: short of the v10 wall; rack: HOLD + 8
-const int START_DEG[NUM_CH] = {0, RACK_HOLD};       // key unlocked, rack holding a parked tool
+const int MAX_DEG[NUM_CH] = {KEY_SPAN, RACK_MAX};  // bounded key span; rack CLAMP + 2
+const int START_DEG[NUM_CH] = {0, RACK_CLAMP};      // key unlocked, parked tool stays clamped until pickup
 
 Servo servos[NUM_CH];
 String line;

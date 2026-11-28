@@ -1,5 +1,8 @@
 #include "joint_motion.hpp"
 #include "brushing_motion.hpp"
+#include "view_pose.hpp"
+#include "tf2_ros/buffer.h"
+#include "tf2_ros/transform_listener.h"
 
 #include <algorithm>
 #include <atomic>
@@ -16,6 +19,8 @@
 #include <vector>
 
 #include "moveit_msgs/msg/display_trajectory.hpp"
+#include "moveit_msgs/msg/constraints.hpp"
+#include "moveit_msgs/msg/joint_constraint.hpp"
 #include "moveit_msgs/srv/get_position_ik.hpp"
 #include "moveit_msgs/srv/get_cartesian_path.hpp"
 #include "moveit_msgs/srv/get_planning_scene.hpp"
@@ -27,11 +32,16 @@
 #include "moveit/robot_state/conversions.h"
 #include "moveit/robot_trajectory/robot_trajectory.h"
 #include "moveit/trajectory_processing/time_optimal_trajectory_generation.h"
+#include "moveit/trajectory_processing/iterative_time_parameterization.h"
 
 #include "dental_interfaces/action/move_to_pose.hpp"
 #include "dental_interfaces/action/treat_target.hpp"
+#include "std_srvs/srv/trigger.hpp"
 #include "geometry_msgs/msg/pose.hpp"
 #include "moveit/move_group_interface/move_group_interface.h"
+#include "rack_motion.hpp"
+#include "std_msgs/msg/string.hpp"
+#include "std_msgs/msg/bool.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp_action/rclcpp_action.hpp"
 
@@ -61,11 +71,20 @@ class MotionNode : public rclcpp::Node {
     if (!has_parameter("target_link")) {
       declare_parameter<std::string>("target_link", "tool0");
     }
+    if (!has_parameter("view_optical_frame"))
+      declare_parameter<std::string>("view_optical_frame", "camera_color_optical_frame");
+    view_tf_ = std::make_shared<tf2_ros::Buffer>(get_clock());
+    view_listener_ = std::make_shared<tf2_ros::TransformListener>(*view_tf_);
     if (!has_parameter("planning_time_s")) {
       declare_parameter<double>("planning_time_s", 5.0);
     }
     if(!has_parameter("max_real_joint_excursion_rad"))
       declare_parameter<double>("max_real_joint_excursion_rad",0.);
+    if(!has_parameter("max_joint_excursion_rad"))
+      declare_parameter<double>("max_joint_excursion_rad",3.141592653589793);
+    if(!has_parameter("joint_path_margin_rad"))declare_parameter<double>("joint_path_margin_rad",.2617993877991494);
+    if(!has_parameter("max_joint_detour_rad"))declare_parameter<double>("max_joint_detour_rad",.5235987755982988);
+    dental_motion::joint_window_limit(get_parameter("max_joint_excursion_rad").as_double());
     const double joint_limit=get_parameter("max_real_joint_excursion_rad").as_double();
     if(!std::isfinite(joint_limit) || joint_limit<0 || joint_limit>3.141592653589793)
       throw std::invalid_argument("max_real_joint_excursion_rad must be in [0, pi]; 0 disables the optional commissioning cap");
@@ -100,6 +119,13 @@ class MotionNode : public rclcpp::Node {
     planning_group_ = get_parameter("planning_group").as_string();
     target_link_ = get_parameter("target_link").as_string();
     brushing_=std::make_unique<dental_motion::BrushingMotion>(*this);
+    if(!has_parameter("enable_tool_return"))declare_parameter<bool>("enable_tool_return",false);
+    if(!has_parameter("rack_motion_speed_mps"))declare_parameter<double>("rack_motion_speed_mps",.020);
+    if(!has_parameter("rack_release_clearance_m"))declare_parameter<double>("rack_release_clearance_m",.003);
+    if(!has_parameter("rack_upper_extension_m"))declare_parameter<double>("rack_upper_extension_m",0.);
+    if(!has_parameter("rack_approach_distance_m"))declare_parameter<double>("rack_approach_distance_m",.100);
+    tool_state_sub_=create_subscription<std_msgs::msg::String>("/dental/tools/attachment_state",rclcpp::QoS(1).transient_local(),[this](std_msgs::msg::String::ConstSharedPtr m){tool_state_=m->data=="attached"?0:m->data=="detached"?1:2;});
+    rack_lock_sub_=create_subscription<std_msgs::msg::Bool>("/dental/workcell/rack_locked",rclcpp::QoS(1).transient_local(),[this](std_msgs::msg::Bool::ConstSharedPtr m){rack_locked_=m->data;});
 
     // Generic pose motion action.
     move_server_ = rclcpp_action::create_server<MoveAction>(
@@ -113,6 +139,7 @@ class MotionNode : public rclcpp::Node {
             RCLCPP_ERROR(get_logger(),"MoveToPose rejected: contact recovery required before further motion");
             return rclcpp_action::GoalResponse::REJECT;
           }
+          if(get_parameter("enable_tool_return").as_bool() && tool_state_==2)return rclcpp_action::GoalResponse::REJECT;
           if (goal->execute) {
             const auto mode = get_parameter("robot_mode").as_string();
 
@@ -135,7 +162,8 @@ class MotionNode : public rclcpp::Node {
           if (goal->target_pose.header.frame_id.empty() ||
               !valid_pose(goal->target_pose.pose) ||
               (!goal->planning_mode.empty() && goal->planning_mode != "ompl" &&
-               goal->planning_mode != "cartesian")) {
+               goal->planning_mode != "cartesian" && goal->planning_mode != "view" &&
+               !(get_parameter("enable_tool_return").as_bool() && (goal->planning_mode=="rack_insert" || goal->planning_mode=="rack_retract" || goal->planning_mode=="rack_pick_insert" || goal->planning_mode=="rack_pick_retract")))) {
             RCLCPP_WARN(
                 get_logger(),
                 "MoveToPose rejected: invalid target pose or frame");
@@ -191,6 +219,7 @@ class MotionNode : public rclcpp::Node {
             const rclcpp_action::GoalUUID &,
             std::shared_ptr<const TreatAction::Goal> goal) {
           std::string reason;
+          if(get_parameter("enable_tool_return").as_bool() && tool_state_!=0)return rclcpp_action::GoalResponse::REJECT;
           if(!brushing_->validate(*goal,reason)){RCLCPP_WARN(get_logger(),"TreatTarget rejected: %s",reason.c_str());return rclcpp_action::GoalResponse::REJECT;}
           if(busy_.exchange(true)){RCLCPP_WARN(get_logger(),"TreatTarget rejected: motion node busy");return rclcpp_action::GoalResponse::REJECT;}
           return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
@@ -206,6 +235,29 @@ class MotionNode : public rclcpp::Node {
             catch(const std::exception &e){auto result=std::make_shared<TreatAction::Result>();result->message=e.what();guard.release();handle->abort(result);}
           }).detach();
         });
+
+    recovery_group_=create_callback_group(rclcpp::CallbackGroupType::Reentrant);
+    reset_srv_=create_service<std_srvs::srv::Trigger>("/dental/motion/reset_after_stop",
+        [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,std::shared_ptr<std_srvs::srv::Trigger::Response> res){
+          if(busy_.exchange(true)){res->message="Motion action is still active; stop is not yet confirmed";return;}
+          BusyGuard guard{busy_};
+          try{
+            if(!move_group_ready_)throw std::runtime_error("Motion state monitor is not ready");
+            auto first=move_group_->getCurrentState(1.);
+            if(!first)throw std::runtime_error("No current robot state");
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            auto second=move_group_->getCurrentState(1.);
+            if(!second)throw std::runtime_error("No second robot state");
+            const auto *group=second->getJointModelGroup(planning_group_);
+            std::vector<double> a,b,v;first->copyJointGroupPositions(group,a);second->copyJointGroupPositions(group,b);
+            if(second->hasVelocities())second->copyJointGroupVelocities(group,v);
+            for(std::size_t i=0;i<a.size();++i)
+              if(!std::isfinite(a[i])||!std::isfinite(b[i])||std::abs(b[i]-a[i])>.001 ||
+                 (!v.empty() && (!std::isfinite(v[i])||std::abs(v[i])>.01)))
+                throw std::runtime_error("Robot is moving; recovery was not acknowledged");
+            res->success=brushing_->reset_recovery(res->message);
+          }catch(const std::exception &e){res->message=e.what();}
+        },rmw_qos_profile_services_default,recovery_group_);
 
     RCLCPP_INFO(
         get_logger(),
@@ -252,7 +304,9 @@ class MotionNode : public rclcpp::Node {
 
   bool set_seeded_joint_target(
       const geometry_msgs::msg::PoseStamped &target,
-      const geometry_msgs::msg::PoseStamped &continuation, std::string &reason) {
+      const geometry_msgs::msg::PoseStamped &continuation,
+      std::vector<std::vector<double>> &targets,std::string &reason,
+      const std::shared_ptr<MoveGoalHandle> &handle) {
     const auto state = move_group_->getCurrentState(2.0);
     if (!state) {
       reason = "Current robot state unavailable for IK";
@@ -261,7 +315,7 @@ class MotionNode : public rclcpp::Node {
     // Use the same snapshot for the IK seed and the planning start state.
     // Resolve workcell/tooth frames in MoveIt's scene, and require an exact,
     // collision-free IK solution before fixing the joint-space endpoint.
-    move_group_->setStartState(*state);
+    move_group_->setStartStateToCurrentState();
     using IK = moveit_msgs::srv::GetPositionIK;
     auto client = create_client<IK>("/compute_ik");
     if (!client->wait_for_service(std::chrono::seconds(2))) {
@@ -279,6 +333,17 @@ class MotionNode : public rclcpp::Node {
     const auto *group = state->getJointModelGroup(planning_group_);
     std::vector<double> start_positions;
     state->copyJointGroupPositions(group, start_positions);
+    const double window=joint_excursion_limit();
+    moveit_msgs::msg::Constraints path_constraints;
+    path_constraints.name="request_joint_window";
+    const auto &variables=group->getVariableNames();
+    for (std::size_t i=0;i<variables.size();++i) {
+      moveit_msgs::msg::JointConstraint constraint;
+      constraint.joint_name=variables[i];constraint.position=start_positions[i];
+      constraint.tolerance_above=window;constraint.tolerance_below=window;constraint.weight=1.;
+      path_constraints.joint_constraints.push_back(constraint);
+    }
+    move_group_->setPathConstraints(path_constraints);
     using Cartesian = moveit_msgs::srv::GetCartesianPath;
     const bool check_continuation = !continuation.header.frame_id.empty();
     rclcpp::Client<Cartesian>::SharedPtr cartesian;
@@ -321,21 +386,26 @@ class MotionNode : public rclcpp::Node {
     }
     std::vector<double> best_positions;
     double best_cost = std::numeric_limits<double>::infinity();
-    // Physical URDF limits and collision checks constrain IK. Nearby seeds and
-    // travel scoring express a preference without imposing an angular box.
+    // Normalise equivalent IK windings before checking the raw-angle window.
+    // Asking IK to enforce the window first can reject a valid wrapped answer.
     ik.constraints.joint_constraints.clear();
     // The fake driver's straight-elbow initial pose is singular. Small seed
     // perturbations expose nearby branches without changing the actual start.
     for (std::size_t seed_index = 0; seed_index < seeds.size(); ++seed_index) {
+      if(handle->is_canceling()){reason="IK search cancelled";return false;}
       moveit::core::RobotState seed(*state);
       seed.setJointGroupPositions(group, seeds[seed_index]);
       seed.enforceBounds(group);
       moveit::core::robotStateToRobotStateMsg(seed, ik.robot_state);
+      ik.robot_state.is_diff=true;  // Preserve the live scene's attached tool.
       auto future = client->async_send_request(request);
-      if (future.wait_for(std::chrono::seconds(3)) != std::future_status::ready) {
-        client->remove_pending_request(future);
-        reason = "MoveIt IK query timed out";
-        return false;
+      const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+      while (future.wait_for(std::chrono::milliseconds(50)) != std::future_status::ready) {
+        if(handle->is_canceling() || std::chrono::steady_clock::now()>deadline){
+          client->remove_pending_request(future);
+          reason = handle->is_canceling()?"IK search cancelled":"MoveIt IK query timed out";
+          return false;
+        }
       }
       const auto response = future.get();
       if (response->error_code.val != moveit_msgs::msg::MoveItErrorCodes::SUCCESS) {
@@ -353,7 +423,6 @@ class MotionNode : public rclcpp::Node {
       }
       std::vector<double> positions;
       candidate.copyJointGroupPositions(group, positions);
-      const auto &variables = group->getVariableNames();
       for (std::size_t i = 0; i < positions.size(); ++i) {
         const auto *joint = state->getRobotModel()->getJointOfVariable(variables[i]);
         if (joint->getType() != moveit::core::JointModel::REVOLUTE) {
@@ -371,16 +440,22 @@ class MotionNode : public rclcpp::Node {
       if (!candidate.satisfiesBounds(group)) {
         continue;
       }
+      bool in_window=true;
+      for(std::size_t i=0;i<positions.size();++i)
+        if(std::abs(positions[i]-start_positions[i])>window+1e-9)in_window=false;
+      if(!in_window){reason="IK exceeds the configured per-request joint window";continue;}
       const double cost = dental_motion::joint_travel(variables,start_positions,positions).cost();
-      if (cost < best_cost) {
+      {
         if (check_continuation) {
           auto probe = std::make_shared<Cartesian::Request>();
           probe->header = continuation.header;
           probe->group_name = planning_group_; probe->link_name = target_link_;
           probe->max_step = 0.002; probe->jump_threshold = 1.5;
           probe->avoid_collisions = true;
+          probe->path_constraints=path_constraints;
           probe->waypoints.push_back(continuation.pose);
           moveit::core::robotStateToRobotStateMsg(candidate, probe->start_state);
+          probe->start_state.is_diff=true;
           auto future = cartesian->async_send_request(probe);
           if (future.wait_for(std::chrono::seconds(3)) != std::future_status::ready) {
             cartesian->remove_pending_request(future);
@@ -395,8 +470,11 @@ class MotionNode : public rclcpp::Node {
             continue;
           }
         }
-        best_cost = cost;
-        best_positions = std::move(positions);
+        if(std::none_of(targets.begin(),targets.end(),[&](const auto &existing){
+             double difference=0.;for(std::size_t i=0;i<positions.size();++i)difference=std::max(difference,std::abs(existing[i]-positions[i]));
+             return difference<.001;
+           }))targets.push_back(positions);
+        if(cost<best_cost){best_cost=cost;best_positions=std::move(positions);}
       }
     }
     if (best_positions.empty()) {
@@ -405,6 +483,10 @@ class MotionNode : public rclcpp::Node {
       }
       return false;
     }
+    std::sort(targets.begin(),targets.end(),[&](const auto &a,const auto &b){
+      return dental_motion::joint_travel(variables,start_positions,a).cost()<dental_motion::joint_travel(variables,start_positions,b).cost();
+    });
+    if(targets.size()>3)targets.resize(3);
     if (!move_group_->setJointValueTarget(best_positions)) {
       reason = "MoveIt rejected the IK joint target";
       return false;
@@ -412,6 +494,75 @@ class MotionNode : public rclcpp::Node {
     if (check_continuation)
       RCLCPP_INFO(get_logger(), "Approach IK has a complete collision/jump-checked Cartesian continuation");
     return true;
+  }
+
+  void constrain_joint_path(const std::vector<double> &goal) {
+    const auto state=move_group_->getCurrentState(2.);
+    if(!state)throw std::runtime_error("Current state unavailable for joint path constraints");
+    const auto *group=state->getJointModelGroup(planning_group_);
+    std::vector<double> start;state->copyJointGroupPositions(group,start);
+    moveit_msgs::msg::Constraints constraints;constraints.name="short_joint_path";
+    for(std::size_t i=0;i<start.size();++i){
+      const auto interval=dental_motion::joint_path_interval(start[i],goal[i],joint_excursion_limit(),get_parameter("joint_path_margin_rad").as_double());
+      moveit_msgs::msg::JointConstraint joint;joint.joint_name=group->getVariableNames()[i];
+      joint.position=(interval.first+interval.second)/2;
+      joint.tolerance_above=joint.tolerance_below=(interval.second-interval.first)/2;joint.weight=1.;
+      constraints.joint_constraints.push_back(joint);
+    }
+    move_group_->setPathConstraints(constraints);
+  }
+
+  bool direct_joint_plan(const std::vector<double> &goal,
+      moveit::planning_interface::MoveGroupInterface::Plan &plan,std::string &reason) {
+    using Scene=moveit_msgs::srv::GetPlanningScene;
+    const auto current=move_group_->getCurrentState(2.);
+    if(!current){reason="Direct path current state unavailable";return false;}
+    auto client=create_client<Scene>("/get_planning_scene");
+    if(!client->wait_for_service(std::chrono::seconds(2))){reason="Direct path scene unavailable";return false;}
+    auto request=std::make_shared<Scene::Request>();request->components.components=0x3ff;
+    auto future=client->async_send_request(request);
+    if(future.wait_for(std::chrono::seconds(3))!=std::future_status::ready){client->remove_pending_request(future);reason="Direct path scene timeout";return false;}
+    planning_scene::PlanningScene scene(move_group_->getRobotModel());scene.setPlanningSceneMsg(future.get()->scene);
+    const auto *group=current->getJointModelGroup(planning_group_);
+    std::vector<double> start;current->copyJointGroupPositions(group,start);
+    if(start.size()!=goal.size())throw std::runtime_error("Direct path joint dimensions disagree");
+    double excursion=0.;for(std::size_t i=0;i<start.size();++i)excursion=std::max(excursion,std::abs(goal[i]-start[i]));
+    const std::size_t steps=excursion<1e-6?0:static_cast<std::size_t>(std::ceil(excursion/.002));
+    auto state=scene.getCurrentState(); // Includes the verified attached tool and ACM.
+    robot_trajectory::RobotTrajectory trajectory(move_group_->getRobotModel(),planning_group_);
+    for(std::size_t p=0;p<=steps;++p){
+      const double fraction=steps?static_cast<double>(p)/steps:0.;
+      auto positions=start;
+      for(std::size_t i=0;i<positions.size();++i)positions[i]+=fraction*(goal[i]-start[i]);
+      state.setJointGroupPositions(group,positions);state.update();
+      if(!state.satisfiesBounds(group)){
+        reason="Direct joint path violates a model joint bound";return false;
+      }
+      collision_detection::CollisionRequest collision_request;collision_request.group_name=planning_group_;
+      collision_request.contacts=true;collision_request.max_contacts=1;
+      collision_detection::CollisionResult collision;
+      scene.checkCollision(collision_request,collision,state);
+      if(collision.collision){
+        reason="Direct joint path meets an obstacle";
+        if(!collision.contacts.empty())reason+=": "+collision.contacts.begin()->first.first+" / "+collision.contacts.begin()->first.second;
+        RCLCPP_INFO(get_logger(),"%s (sample %zu/%zu)",reason.c_str(),p,steps);return false;
+      }
+      trajectory.addSuffixWayPoint(state,0.);
+    }
+    // IPTP preserves the checked joint positions, unlike geometric resampling.
+    trajectory_processing::IterativeParabolicTimeParameterization timing;
+    if(steps && !timing.computeTimeStamps(trajectory,get_parameter("velocity_scaling").as_double(),get_parameter("acceleration_scaling").as_double())){
+      reason="Direct joint path timing failed";return false;
+    }
+    moveit::core::robotStateToRobotStateMsg(trajectory.getFirstWayPoint(),plan.start_state_);
+    trajectory.getRobotTrajectoryMsg(plan.trajectory_);
+    return true;
+  }
+
+  bool valid_transit(const moveit::planning_interface::MoveGroupInterface::Plan &plan,std::string &reason) const {
+    return trajectory_within_joint_limit(plan,joint_excursion_limit(),reason) &&
+        dental_motion::transit_without_joint_loops(plan.trajectory_.joint_trajectory,reason,
+            dental_motion::full_turn/2,get_parameter("max_joint_detour_rad").as_double());
   }
 
   bool execution_ready(std::string &reason) {
@@ -593,6 +744,16 @@ class MotionNode : public rclcpp::Node {
       throw std::runtime_error("Motion speed scaling must be in (0, 1]");
     move_group_->setMaxVelocityScalingFactor(velocity);
     move_group_->setMaxAccelerationScalingFactor(acceleration);
+    // Every request gets its own start-centred window. Do not carry an OMPL
+    // constraint into a later Cartesian, rack or brushing request.
+    move_group_->clearPathConstraints();
+  }
+
+  double joint_excursion_limit() const {
+    return dental_motion::joint_window_limit(
+        get_parameter("max_joint_excursion_rad").as_double(),
+        get_parameter("robot_mode").as_string()=="real"
+            ?get_parameter("max_real_joint_excursion_rad").as_double():0.);
   }
 
   void plan_pose(const std::shared_ptr<MoveGoalHandle> goal_handle) {
@@ -645,14 +806,16 @@ class MotionNode : public rclcpp::Node {
       bool planning_success = false;
       std::string planning_error;
 
-      if (planning_mode == "cartesian") {
+      if(planning_mode=="rack_insert" || planning_mode=="rack_retract" || planning_mode=="rack_pick_insert" || planning_mode=="rack_pick_retract"){
+        planning_success=dental_motion::rack_cartesian(*this,*move_group_,target,planning_mode=="rack_insert" || planning_mode=="rack_pick_insert",planning_mode=="rack_pick_insert" || planning_mode=="rack_pick_retract",rack_locked_,plan,planning_error);
+      } else if (planning_mode == "cartesian") {
         RCLCPP_INFO(
             get_logger(), "Planning Cartesian TCP movement");
 
         planning_success = build_cartesian_plan(
             goal->target_pose, plan, planning_error);
 
-      } else if (planning_mode == "ompl") {
+      } else if (planning_mode == "ompl" || planning_mode == "view") {
         RCLCPP_INFO(
             get_logger(), "Planning OMPL movement");
 
@@ -665,26 +828,69 @@ class MotionNode : public rclcpp::Node {
             planner_id.c_str());
 
         move_group_->setStartStateToCurrentState();
-        if (set_seeded_joint_target(target, goal->cartesian_continuation, planning_error)) {
-          double best_cost=std::numeric_limits<double>::infinity();
-          for(int attempt=0;attempt<3;++attempt){
+        std::vector<std::vector<double>> targets;
+        std::vector<geometry_msgs::msg::PoseStamped> poses{target};
+        if(planning_mode=="view") {
+          if(target.header.frame_id!="base_link")
+            throw std::runtime_error("View planning requires a base_link tool pose");
+          const auto fixed=view_tf_->lookupTransform(target_link_,get_parameter("view_optical_frame").as_string(),
+              tf2::TimePointZero,tf2::durationFromSec(1.)).transform;
+          geometry_msgs::msg::Pose optical;optical.position.x=fixed.translation.x;
+          optical.position.y=fixed.translation.y;optical.position.z=fixed.translation.z;optical.orientation=fixed.rotation;
+          const auto opposite=dental_motion::opposite_view(dental_motion::rack_pose(target.pose),dental_motion::rack_pose(optical));
+          auto alternative=target;const Eigen::Quaterniond q(opposite.linear());
+          alternative.pose.position.x=opposite.translation().x();alternative.pose.position.y=opposite.translation().y();alternative.pose.position.z=opposite.translation().z();
+          alternative.pose.orientation.x=q.x();alternative.pose.orientation.y=q.y();alternative.pose.orientation.z=q.z();alternative.pose.orientation.w=q.w();
+          poses.push_back(alternative);
+        }
+        for(const auto &pose:poses) {
+          if(cancelled())return;
+          std::vector<std::vector<double>> candidates;
+          if(set_seeded_joint_target(pose,goal->cartesian_continuation,candidates,planning_error,goal_handle))
+            targets.insert(targets.end(),candidates.begin(),candidates.end());
+        }
+        if (!targets.empty()) {
+          const auto start=move_group_->getCurrentState(2.);
+          if(!start)throw std::runtime_error("Transit start state unavailable");
+          const auto *group=start->getJointModelGroup(planning_group_);
+          std::vector<double> initial;start->copyJointGroupPositions(group,initial);
+          // Compare both equivalent image headings by actual joint travel,
+          // including shoulder/elbow motion, before choosing a path to execute.
+          std::sort(targets.begin(),targets.end(),[&](const auto &a,const auto &b){
+            return dental_motion::joint_travel(group->getVariableNames(),initial,a).cost()<
+                   dental_motion::joint_travel(group->getVariableNames(),initial,b).cost();
+          });
+          if(planning_mode=="view")RCLCPP_INFO(get_logger(),"Comparing %zu collision-free IK endpoints across both camera headings",targets.size());
+          std::vector<std::vector<double>> blocked;
+          double best_cost=std::numeric_limits<double>::infinity();bool direct_selected=false;
+          // The first valid straight joint path is the cheapest direct candidate.
+          for(const auto &positions:targets){
             if(cancelled())return;
+            constrain_joint_path(positions);
             moveit::planning_interface::MoveGroupInterface::Plan candidate;
-            if(move_group_->plan(candidate)!=moveit::core::MoveItErrorCode::SUCCESS){
-              if(!planning_success)planning_error="OMPL planning failed";
-              continue;
+            if(direct_joint_plan(positions,candidate,planning_error) && valid_transit(candidate,planning_error)){
+              best_cost=dental_motion::trajectory_travel(candidate.trajectory_.joint_trajectory).cost();
+              plan=std::move(candidate);planning_success=true;direct_selected=true;break;
             }
-            std::string reason;
-            if(!trajectory_within_joint_limit(candidate,dental_motion::full_turn-1e-6,reason)){
-              if(!planning_success)planning_error="Trajectory rejected: "+reason;
-              continue;
-            }
-            const auto travel=dental_motion::trajectory_travel(candidate.trajectory_.joint_trajectory);
-            if(travel.cost()<best_cost){
-              best_cost=travel.cost();plan=std::move(candidate);planning_success=true;
-            }
-            if(best_cost<1e-8)break;
+            blocked.push_back(positions);
           }
+          // A small obstacle detour to a nearer IK endpoint can still beat a
+          // direct path to another elbow branch. Compare those options too.
+          for(const auto &positions:blocked){
+            if(dental_motion::joint_travel(group->getVariableNames(),initial,positions).cost()>=best_cost)continue;
+            constrain_joint_path(positions);
+            if(!move_group_->setJointValueTarget(positions))continue;
+            for(int attempt=0;attempt<2;++attempt){
+              if(cancelled())return;
+              moveit::planning_interface::MoveGroupInterface::Plan candidate;
+              if(move_group_->plan(candidate)!=moveit::core::MoveItErrorCode::SUCCESS)continue;
+              std::string reason;
+              if(!valid_transit(candidate,reason)){planning_error="Trajectory rejected: "+reason;continue;}
+              const auto travel=dental_motion::trajectory_travel(candidate.trajectory_.joint_trajectory);
+              if(travel.cost()<best_cost){best_cost=travel.cost();plan=std::move(candidate);planning_success=true;direct_selected=false;}
+            }
+          }
+          if(planning_success)RCLCPP_INFO(get_logger(),"Selected collision-checked %s transit",direct_selected?"direct joint":"bounded OMPL");
         }
 
       } else {
@@ -712,30 +918,8 @@ class MotionNode : public rclcpp::Node {
       const bool already_at_target=plan.trajectory_.joint_trajectory.points.size()==1;
       {
         std::string reason;
-        if(!trajectory_within_joint_limit(plan,dental_motion::full_turn-1e-6,reason))
+        if(!valid_transit(plan,reason))
           throw std::runtime_error("Trajectory rejected: "+reason);
-      }
-
-      if (get_parameter("robot_mode").as_string() == "real") {
-        std::string reason;
-
-        // Optional commissioning cap; disabled by default. Joint-model bounds,
-        // collision checks and raw full-turn rejection remain active.
-        const double limit=get_parameter("max_real_joint_excursion_rad").as_double();
-        if(!std::isfinite(limit) || limit<0 || limit>3.141592653589793)
-          throw std::runtime_error("max_real_joint_excursion_rad must be in [0, pi]; 0 disables the optional commissioning cap");
-        if (limit>0 && !trajectory_within_joint_limit(plan, limit, reason)) {
-          result->success = false;
-          result->planned = true;
-          result->executed = false;
-          result->message = "Trajectory rejected: " + reason;
-
-          RCLCPP_ERROR(
-              get_logger(), "%s", result->message.c_str());
-
-          release_motion();goal_handle->abort(result);
-          return;
-        }
       }
 
       {
@@ -845,7 +1029,7 @@ class MotionNode : public rclcpp::Node {
       return false;
     }
 
-    move_group_->setStartState(*current_state);
+    move_group_->setStartStateToCurrentState();  // Keep attached bodies in the server's scene.
     move_group_->setPoseReferenceFrame(target.header.frame_id);
 
     // The start of the Cartesian path is the current
@@ -924,6 +1108,7 @@ class MotionNode : public rclcpp::Node {
       auto request = std::make_shared<Validity::Request>();
       request->group_name = planning_group_;
       moveit::core::robotStateToRobotStateMsg(timed_trajectory.getWayPoint(i), request->robot_state);
+      request->robot_state.is_diff=true;
       auto future = validity->async_send_request(request);
       if (std::chrono::steady_clock::now() >= deadline ||
           future.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
@@ -941,14 +1126,22 @@ class MotionNode : public rclcpp::Node {
   }
 
   std::unique_ptr<dental_motion::BrushingMotion> brushing_;
+  std::atomic<int> tool_state_{2};
+  std::atomic<bool> rack_locked_{false};
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr tool_state_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr rack_lock_sub_;
   std::string planning_group_;
   std::string target_link_;
 
+  std::shared_ptr<tf2_ros::Buffer> view_tf_;
+  std::shared_ptr<tf2_ros::TransformListener> view_listener_;
   std::atomic<bool> busy_{false};
   std::atomic<bool> move_group_ready_{false};
   std::mutex active_goal_mutex_;
   std::weak_ptr<MoveGoalHandle> active_goal_;
   rclcpp::TimerBase::SharedPtr cancel_watchdog_;
+  rclcpp::CallbackGroup::SharedPtr recovery_group_;
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr reset_srv_;
 
   std::unique_ptr<
       moveit::planning_interface::MoveGroupInterface>
@@ -964,7 +1157,11 @@ class MotionNode : public rclcpp::Node {
 int main(int argc, char **argv) {
   rclcpp::init(argc, argv);
   auto node = std::make_shared<MotionNode>();
-  rclcpp::spin(node);
+  // Recovery waits for fresh joint messages in its own callback group; keep
+  // subscriptions/watchdogs running while that stationary check is in progress.
+  rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(),3);
+  executor.add_node(node);
+  executor.spin();
   rclcpp::shutdown();
   return 0;
 }

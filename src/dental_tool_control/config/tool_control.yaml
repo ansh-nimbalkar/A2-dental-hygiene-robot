@@ -14,8 +14,9 @@ tool_control:
 
     # Arm motion through the supervisor (keeps its execution permission check).
     use_motion: true              # false = servo only, the arm never moves
+    use_rack_gripper: true
+    defer_rack_hold: false        # integrated manager sets true and leaves the stored tool CLAMPED
     motion_action: "/dental/supervisor/move_to_pose"
-    motion_node: "/motion"
     motion_timeout_sec: 60.0
     approach_height_m: 0.12       # above the dock; at least 0.10 so bristles clear the seat
 
@@ -25,7 +26,7 @@ tool_control:
 
     tools:
       brush:
-        rack_channel: 1           # firmware channel 1, Teensy pin 23
+        rack_channel: 1           # firmware channel 1, Teensy pin 5
         rack_open_deg: 0          # calibrate: Rack v11 assembly step 3
         rack_hold_deg: 100         # calibrate: jaws just touch a seated shank (= firmware RACK_HOLD)
         rack_clamp_deg: 102        # HOLD + 2

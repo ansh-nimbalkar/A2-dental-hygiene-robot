@@ -21,6 +21,7 @@
   <exec_depend>dental_workcell</exec_depend>
   <exec_depend>dental_perception</exec_depend>
   <exec_depend>dental_target_manager</exec_depend>
+  <exec_depend>dental_tool_control</exec_depend>
   <exec_depend>ur_robot_driver</exec_depend>
   <exec_depend>ur_calibration</exec_depend>
   <exec_depend>ur_moveit_config</exec_depend>

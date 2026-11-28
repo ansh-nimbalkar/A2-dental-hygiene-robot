@@ -18,6 +18,7 @@ def generate_launch_description():
     cameras = Node(
         package="dental_bringup", executable="simulation_cameras.py", output="screen",
         parameters=[{
+            "jaw_localization": LaunchConfiguration("jaw_localization"),
             "scenario": LaunchConfiguration("scenario"),
             "workcell_config": LaunchConfiguration("workcell_config"),
             "tool_geometry_file": LaunchConfiguration("tool_geometry_file"),
@@ -27,8 +28,11 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument("ros_domain_id", default_value="96"),
         DeclareLaunchArgument("treatment_mode", default_value="noncontact", choices=["noncontact", "brush_rehearsal", "brush"]),
+        DeclareLaunchArgument("jaw_localization", default_value="colour_edges", choices=["colour_edges", "aruco"]),
         DeclareLaunchArgument("scenario", default_value="persistent", choices=["persistent", "clean"]),
         DeclareLaunchArgument("launch_rviz", default_value="true", choices=["true", "false"]),
+        DeclareLaunchArgument("pickup_before_cleaning", default_value="true", choices=["true", "false"]),
+        DeclareLaunchArgument("enable_tool_return", default_value="false", choices=["true", "false"]),
         DeclareLaunchArgument("allow_fake_execution", default_value="false", choices=["true", "false"]),
         DeclareLaunchArgument("perception_config", default_value=str(Path(get_package_share_directory("dental_perception")) / "config/perception.yaml")),
         DeclareLaunchArgument("workcell_config", default_value=str(description / "config/workcell.sim.yaml")),
@@ -42,7 +46,10 @@ def generate_launch_description():
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(str(share / "launch/fake_workflow.launch.py")),
             launch_arguments={
+                "jaw_localization": LaunchConfiguration("jaw_localization"),
                 "enable_perception": "true",
+                "enable_tool_return": LaunchConfiguration("enable_tool_return"),
+                "pickup_before_cleaning": LaunchConfiguration("pickup_before_cleaning"),
                 "treatment_mode": LaunchConfiguration("treatment_mode"),
                 "reliable_images": "true",
                 "perception_config": LaunchConfiguration("perception_config"),

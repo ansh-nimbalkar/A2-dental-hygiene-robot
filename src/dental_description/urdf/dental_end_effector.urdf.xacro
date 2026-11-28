@@ -31,7 +31,7 @@
     </joint>
   </xacro:macro>
 
-  <xacro:macro name="dental_end_effector" params="prefix:=dental_ee_ geometry:=${xacro.load_yaml('$(find dental_description)/config/tool_geometry.yaml')}">
+  <xacro:macro name="dental_end_effector" params="prefix:=dental_ee_ dynamic_tool:=false geometry:=${xacro.load_yaml('$(find dental_description)/config/tool_geometry.yaml')}">
     <xacro:property name="dental_geometry" value="${geometry}"/>
     <!-- One rigid link owns the rigid locked assembly collision model.
          Frame-only children do not create collisions between touching parts.
@@ -48,11 +48,14 @@
       <xacro:dental_ee_part_geometry prefix="${prefix}" part="coupler" rgba="0.75 0.65 0.35 1"/>
       <xacro:dental_ee_part_geometry prefix="${prefix}" part="shim" rgba="0.80 0.80 0.85 1"/>
       <xacro:dental_ee_part_geometry prefix="${prefix}" part="key" rgba="0.90 0.50 0.20 1"/>
-      <xacro:dental_ee_part_geometry prefix="${prefix}" part="tool" rgba="0.25 0.70 0.65 1"/>
+      <xacro:unless value="${dynamic_tool}">
+        <xacro:dental_ee_part_geometry prefix="${prefix}" part="tool" rgba="0.25 0.70 0.65 1"/>
+      </xacro:unless>
     </link>
     <!-- Separate compliant bristles from the rigid assembly for narrowly scoped
          bristle/jaw contact planning. The verified CAD/TCP transforms are unchanged. -->
     <link name="${prefix}bristles">
+      <xacro:unless value="${dynamic_tool}">
       <visual name="${prefix}bristles_visual">
         <origin xyz="${dental_geometry['brush']['tip_xyz_m'][0]} ${dental_geometry['brush']['tip_xyz_m'][1]} ${dental_geometry['brush']['tip_xyz_m'][2] + dental_geometry['brush']['extension_m']/2}"/>
         <geometry><cylinder radius="${dental_geometry['brush']['envelope_radius_m']}" length="${dental_geometry['brush']['extension_m']}"/></geometry>
@@ -62,6 +65,7 @@
         <origin xyz="${dental_geometry['brush']['tip_xyz_m'][0]} ${dental_geometry['brush']['tip_xyz_m'][1]} ${dental_geometry['brush']['tip_xyz_m'][2] + dental_geometry['brush']['extension_m']/2}"/>
         <geometry><cylinder radius="${dental_geometry['brush']['envelope_radius_m']}" length="${dental_geometry['brush']['extension_m']}"/></geometry>
       </collision>
+      </xacro:unless>
     </link>
     <joint name="${prefix}bristles_joint" type="fixed">
       <parent link="${prefix}cad_origin"/><child link="${prefix}bristles"/>
@@ -90,8 +94,8 @@
 
   <!-- Complete parent-to-CAD transform, including plate and receiver datums. -->
   <xacro:macro name="mounted_dental_end_effector"
-               params="parent prefix mount_xyz mount_rpy geometry:=${xacro.load_yaml('$(find dental_description)/config/tool_geometry.yaml')}">
-    <xacro:dental_end_effector prefix="${prefix}" geometry="${geometry}"/>
+               params="parent prefix mount_xyz mount_rpy dynamic_tool:=false geometry:=${xacro.load_yaml('$(find dental_description)/config/tool_geometry.yaml')}">
+    <xacro:dental_end_effector prefix="${prefix}" geometry="${geometry}" dynamic_tool="${dynamic_tool}"/>
     <joint name="${prefix}mount_joint" type="fixed">
       <parent link="${parent}"/>
       <child link="${prefix}cad_origin"/>

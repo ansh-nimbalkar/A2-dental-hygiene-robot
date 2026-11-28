@@ -13,15 +13,15 @@
 //   tool_id = "<tool>"  return the held tool (if any), then pick <tool>
 //   tool_id = "none"    return the held tool and leave the end effector empty
 //
-// Pick (Rack v11):  UNLOCK, rack CLAMP, OMPL to approach, straight down to dock,
-//                   LOCK, rack OPEN, straight up to approach.
+// Pick (Rack v11):  UNLOCK, rack OPEN, OMPL to approach, straight down to dock,
+//                   rack CLAMP, LOCK, rack OPEN, straight up to approach.
 // Return:           rack OPEN, OMPL to approach, straight down to dock, rack CLAMP,
 //                   UNLOCK, straight up to approach, rack HOLD.
 //
 // Motion goes through MoveToPose (default /dental/supervisor/move_to_pose, which
-// keeps the supervisor's execution permission check). The motion node reads its
-// planning_mode parameter per goal, so this node sets it to "ompl" or "cartesian"
-// before each move. Replace that with a per-goal field once MoveToPose has one.
+// keeps the supervisor's execution permission check). Planning mode is carried
+// by each MoveToPose goal. With use_motion=false, the integrated rack manager
+// opens the rack and completes insertion before requesting this clamp/lock action.
 //
 // Bench services (no arm motion):
 //   /dental/tools/lock        std_srvs/SetBool  true = LOCK, false = UNLOCK
@@ -55,6 +55,7 @@
 #include "rclcpp_action/rclcpp_action.hpp"
 #include "std_msgs/msg/string.hpp"
 #include "std_srvs/srv/set_bool.hpp"
+#include "std_srvs/srv/trigger.hpp"
 
 namespace {
 using Steady = std::chrono::steady_clock;
@@ -70,7 +71,7 @@ bool baudToSpeed(int baud, speed_t & speed) {
   }
 }
 
-constexpr int kKeyMaxDeg = 82;     // firmware MAX_DEG for channel 0 (v10 stop wall at 82.5)
+constexpr int kKeyMaxDeg = 55;     // current firmware KEY_SPAN; firmware owns KEY_REVERSED
 constexpr int kServoMaxDeg = 180;  // node-side sanity limit; firmware enforces the real one
 const char * kNoTool = "none";
 const char * kUnknownTool = "unknown";
@@ -90,15 +91,17 @@ class ToolControlNode final : public rclcpp::Node {
     baud_ = declare_parameter<int>("baud_rate", 9600);
     ack_timeout_sec_ = declare_parameter<double>("ack_timeout_sec", 3.0);
     fake_move_sec_ = declare_parameter<double>("fake_move_sec", 1.0);
+    open_on_goal_ = declare_parameter<bool>("open_serial_on_goal", false);
 
     key_channel_ = declare_parameter<int>("key_channel", 0);
     key_unlock_deg_ = declare_parameter<int>("key_unlock_deg", 0);
-    key_lock_deg_ = declare_parameter<int>("key_lock_deg", 80);
+    key_lock_deg_ = declare_parameter<int>("key_lock_deg", 55);
 
     use_motion_ = declare_parameter<bool>("use_motion", true);
+    use_rack_gripper_ = declare_parameter<bool>("use_rack_gripper", true);
+    defer_rack_hold_ = declare_parameter<bool>("defer_rack_hold", false);
     motion_action_ = declare_parameter<std::string>(
         "motion_action", "/dental/supervisor/move_to_pose");
-    motion_node_ = declare_parameter<std::string>("motion_node", "/motion");
     motion_timeout_sec_ = declare_parameter<double>("motion_timeout_sec", 60.0);
     approach_height_m_ = declare_parameter<double>("approach_height_m", 0.12);
 
@@ -118,14 +121,13 @@ class ToolControlNode final : public rclcpp::Node {
         "/dental/tools/current", rclcpp::QoS(1).reliable().transient_local());
     setCurrent(initial_tool);
 
-    if (mode_ == "real") {
+    if (mode_ == "real" && !open_on_goal_) {
       speed_t speed{};
       baudToSpeed(baud_, speed);
       openSerial(speed);
     }
 
     move_client_ = rclcpp_action::create_client<MoveAction>(this, motion_action_);
-    param_client_ = std::make_shared<rclcpp::AsyncParametersClient>(this, motion_node_);
 
     server_ = rclcpp_action::create_server<Action>(
         this, "/dental/tools/change_tool",
@@ -133,8 +135,7 @@ class ToolControlNode final : public rclcpp::Node {
           return handleGoal(*goal);
         },
         [](const std::shared_ptr<GoalHandle>) {
-          // Stopping halfway through a dock could leave a tool half held.
-          return rclcpp_action::CancelResponse::REJECT;
+          return rclcpp_action::CancelResponse::ACCEPT;
         },
         [this](const std::shared_ptr<GoalHandle> h) {
           if (worker_.joinable()) worker_.join();
@@ -155,6 +156,28 @@ class ToolControlNode final : public rclcpp::Node {
                      std::string("rack ") + (req->data ? "CLAMP" : "OPEN") + " (" + bench_tool_ + ")",
                      *res);
         });
+    rack_hold_srv_=create_service<std_srvs::srv::Trigger>("/dental/tools/rack_hold",
+        [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,std::shared_ptr<std_srvs::srv::Trigger::Response> res){
+          const auto &tool=tools_.at(bench_tool_);SetBool::Response reply;
+          benchServo(tool.rack_channel,tool.rack_hold_deg,"rack HOLD ("+bench_tool_+")",reply);
+          res->success=reply.success;res->message=reply.message;
+        });
+    assume_srv_=create_service<SetBool>("/dental/tools/assume_attached",
+        [this](const std::shared_ptr<SetBool::Request> req,std::shared_ptr<SetBool::Response> res){
+          if(motion_pending_){res->message="Previous tool motion stop has not been confirmed";return;}
+          if(!claim()){res->message="Tool controller is busy; finish/cancel the active operation first";return;}
+          // Explicit operator confirmation changes software state only. Never
+          // open USB or command either servo while adopting a manual setup.
+          setCurrent(req->data?bench_tool_:kNoTool);
+          busy_.store(false);res->success=true;
+          res->message=req->data?"Operator-confirmed attached tool":"Operator-confirmed empty end effector";
+        });
+    ready_srv_=create_service<std_srvs::srv::Trigger>("/dental/tools/serial_ready",
+        [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,std::shared_ptr<std_srvs::srv::Trigger::Response> res){
+          std::lock_guard<std::mutex> lock(serial_mutex_);res->success=mode_=="fake" || fd_>=0;
+          res->message=res->success?"Tool serial connection ready":
+              "Tool serial is not initialised. With the arm stationary and tool physically supported, call /dental/tools/lock with data:true before a clean-and-return procedure";
+        });
 
     RCLCPP_INFO(get_logger(),
                 "tool_control ready: robot_mode=%s, %zu tool(s), motion %s%s",
@@ -172,8 +195,8 @@ class ToolControlNode final : public rclcpp::Node {
   struct Tool {
     int rack_channel{1};
     int rack_open_deg{0};
-    int rack_hold_deg{82};
-    int rack_clamp_deg{84};
+    int rack_hold_deg{100};
+    int rack_clamp_deg{102};
     std::string frame{"base_link"};
     std::vector<double> dock_pose;  // tool0 pose when docked: x y z qx qy qz qw
     bool has_pose{false};
@@ -186,8 +209,8 @@ class ToolControlNode final : public rclcpp::Node {
     Tool t;
     t.rack_channel = static_cast<int>(declare_parameter<int>(p + "rack_channel", 1));
     t.rack_open_deg = static_cast<int>(declare_parameter<int>(p + "rack_open_deg", 0));
-    t.rack_hold_deg = static_cast<int>(declare_parameter<int>(p + "rack_hold_deg", 82));
-    t.rack_clamp_deg = static_cast<int>(declare_parameter<int>(p + "rack_clamp_deg", 84));
+    t.rack_hold_deg = static_cast<int>(declare_parameter<int>(p + "rack_hold_deg", 100));
+    t.rack_clamp_deg = static_cast<int>(declare_parameter<int>(p + "rack_clamp_deg", 102));
     t.frame = declare_parameter<std::string>(p + "frame", "base_link");
     t.dock_pose = declare_parameter<std::vector<double>>(p + "dock_pose", std::vector<double>{});
     tools_[id] = t;
@@ -209,7 +232,7 @@ class ToolControlNode final : public rclcpp::Node {
     }
     if (!inRange(key_unlock_deg_, 0, kKeyMaxDeg) || !inRange(key_lock_deg_, 0, kKeyMaxDeg) ||
         key_unlock_deg_ == key_lock_deg_) {
-      errors.push_back("key_unlock_deg / key_lock_deg must differ and lie in 0..82");
+      errors.push_back("key_unlock_deg / key_lock_deg must differ and lie in 0..55");
     }
     if (!std::isfinite(motion_timeout_sec_) || motion_timeout_sec_ <= 0.0) {
       errors.push_back("motion_timeout_sec must be positive");
@@ -256,7 +279,7 @@ class ToolControlNode final : public rclcpp::Node {
       throw std::invalid_argument(msg);
     }
     for (const auto & [id, t] : tools_) {
-      if (!t.has_pose) {
+      if (use_motion_ && !t.has_pose) {
         RCLCPP_WARN(get_logger(), "Tool '%s' has no dock_pose: ChangeTool for it is rejected "
                     "while use_motion is true (bench services still work)", id.c_str());
       }
@@ -291,6 +314,7 @@ class ToolControlNode final : public rclcpp::Node {
   }
 
   rclcpp_action::GoalResponse checkGoal(const Action::Goal & goal) {
+    if(motion_pending_)return rclcpp_action::GoalResponse::REJECT;
     const auto & id = goal.tool_id;
     if (id != kNoTool && !tools_.count(id)) {
       RCLCPP_WARN(get_logger(), "Reject ChangeTool: unknown tool '%s'", id.c_str());
@@ -298,10 +322,10 @@ class ToolControlNode final : public rclcpp::Node {
     }
     if (current_tool_ == kUnknownTool) {
       RCLCPP_ERROR(get_logger(), "Reject ChangeTool: tool state unknown after a failed change. "
-                   "Fix the cell by hand and restart with initial_tool set");
+                   "Restore the physical tool state, then select a matching explicit RunCycle procedure");
       return rclcpp_action::GoalResponse::REJECT;
     }
-    if (mode_ == "real" && fd_ < 0) {
+    if (mode_ == "real" && fd_ < 0 && !open_on_goal_) {
       RCLCPP_ERROR(get_logger(), "Reject ChangeTool: serial port %s is not open", port_.c_str());
       return rclcpp_action::GoalResponse::REJECT;
     }
@@ -327,17 +351,21 @@ class ToolControlNode final : public rclcpp::Node {
     auto result = std::make_shared<Action::Result>();
     result->success = success;
     result->message = msg;
-    if (success) {
+    busy_.store(false);
+    if(h->is_canceling()) {
+      result->success=false;result->message="Tool operation cancelled; verify physical tool state before another operation";
+      h->canceled(result);
+    } else if (success) {
       RCLCPP_INFO(get_logger(), "[TOOL] SUCCESS: %s", msg.c_str());
       h->succeed(result);
     } else {
       RCLCPP_ERROR(get_logger(), "[TOOL] FAILED: %s", msg.c_str());
       h->abort(result);
     }
-    busy_.store(false);
   }
 
   void execute(const std::shared_ptr<GoalHandle> h) {
+    active_tool_=h;
     const std::string target = h->get_goal()->tool_id;
     if (target == current_tool_) {
       finish(h, true, "Already holding '" + target + "'");
@@ -369,62 +397,48 @@ class ToolControlNode final : public rclcpp::Node {
   bool pickTool(const std::shared_ptr<GoalHandle> & h, const std::string & id, std::string & error) {
     const auto & t = tools_.at(id);
     return step(h, "PICK " + id + ": key UNLOCK", [&] {return servo(key_channel_, key_unlock_deg_, error);}) &&
-           step(h, "PICK " + id + ": rack CLAMP", [&] {return servo(t.rack_channel, t.rack_clamp_deg, error);}) &&
+           (!use_motion_ || step(h, "PICK " + id + ": rack OPEN", [&] {return rackServo(t, t.rack_open_deg, error);})) &&
            step(h, "PICK " + id + ": move to approach", [&] {return move(t, approach_height_m_, "ompl", error);}) &&
            step(h, "PICK " + id + ": descend to dock", [&] {return move(t, 0.0, "cartesian", error);}) &&
+           step(h, "PICK " + id + ": rack CLAMP", [&] {return rackServo(t, t.rack_clamp_deg, error);}) &&
            step(h, "PICK " + id + ": key LOCK", [&] {return servo(key_channel_, key_lock_deg_, error);}) &&
-           step(h, "PICK " + id + ": rack OPEN", [&] {return servo(t.rack_channel, t.rack_open_deg, error);}) &&
+           step(h, "PICK " + id + ": rack OPEN", [&] {return rackServo(t, t.rack_open_deg, error);}) &&
            step(h, "PICK " + id + ": rise to approach", [&] {return move(t, approach_height_m_, "cartesian", error);});
   }
 
   bool returnTool(const std::shared_ptr<GoalHandle> & h, const std::string & id, std::string & error) {
     const auto & t = tools_.at(id);
-    return step(h, "RETURN " + id + ": rack OPEN", [&] {return servo(t.rack_channel, t.rack_open_deg, error);}) &&
+    return step(h, "RETURN " + id + ": rack OPEN", [&] {return rackServo(t, t.rack_open_deg, error);}) &&
            step(h, "RETURN " + id + ": move to approach", [&] {return move(t, approach_height_m_, "ompl", error);}) &&
            step(h, "RETURN " + id + ": descend to dock", [&] {return move(t, 0.0, "cartesian", error);}) &&
-           step(h, "RETURN " + id + ": rack CLAMP", [&] {return servo(t.rack_channel, t.rack_clamp_deg, error);}) &&
+           step(h, "RETURN " + id + ": rack CLAMP", [&] {return rackServo(t, t.rack_clamp_deg, error);}) &&
            step(h, "RETURN " + id + ": key UNLOCK", [&] {return servo(key_channel_, key_unlock_deg_, error);}) &&
            step(h, "RETURN " + id + ": rise to approach", [&] {return move(t, approach_height_m_, "cartesian", error);}) &&
-           step(h, "RETURN " + id + ": rack HOLD", [&] {return servo(t.rack_channel, t.rack_hold_deg, error);});
+           step(h, "RETURN " + id + (defer_rack_hold_ ? ": rack HOLD deferred to motion owner" : ": rack HOLD"),
+                [&] {return defer_rack_hold_ || rackServo(t, t.rack_hold_deg, error);});
   }
 
   template <typename F>
   bool step(const std::shared_ptr<GoalHandle> & h, const std::string & name, F && fn) {
-    if (stopping_.load()) return false;
+    if (stopping_.load() || h->is_canceling()) return false;
     phase(h, name);
-    return fn();
+    // The firmware command already sent must finish/ACK; cancellation prevents
+    // subsequent commands. There is no mid-servo stop in its current protocol.
+    return fn() && !h->is_canceling();
   }
 
   // ---------- motion ----------
 
-  bool setPlanningMode(const std::string & mode, std::string & error) {
-    if (!param_client_->wait_for_service(std::chrono::seconds(2))) {
-      error = "parameter service of " + motion_node_ + " unavailable";
-      return false;
-    }
-    auto future = param_client_->set_parameters({rclcpp::Parameter("planning_mode", mode)});
-    if (future.wait_for(std::chrono::seconds(3)) != std::future_status::ready) {
-      error = "timed out setting planning_mode on " + motion_node_;
-      return false;
-    }
-    const auto results = future.get();
-    if (results.empty() || !results.front().successful) {
-      error = "motion node refused planning_mode=" + mode;
-      return false;
-    }
-    return true;
-  }
-
   // Moves tool0 to the dock pose raised by `height` metres along the frame's +Z.
   bool move(const Tool & t, double height, const std::string & mode, std::string & error) {
     if (!use_motion_) return true;
-    if (!setPlanningMode(mode, error)) return false;
     if (!move_client_->wait_for_action_server(std::chrono::seconds(2))) {
       error = motion_action_ + " unavailable";
       return false;
     }
     MoveAction::Goal goal;
     goal.execute = true;
+    goal.planning_mode = mode;
     goal.target_pose.header.frame_id = t.frame;
     // Stamp left at zero so the motion node uses the latest transform.
     goal.target_pose.pose.position.x = t.dock_pose[0];
@@ -435,8 +449,17 @@ class ToolControlNode final : public rclcpp::Node {
     goal.target_pose.pose.orientation.z = t.dock_pose[5];
     goal.target_pose.pose.orientation.w = t.dock_pose[6];
 
-    auto handle_future = move_client_->async_send_goal(goal);
+    auto owner=active_tool_.lock();motion_pending_=true;
+    auto abandoned=std::make_shared<std::atomic<bool>>(false);
+    rclcpp_action::Client<MoveAction>::SendGoalOptions options;
+    options.goal_response_callback=[this,owner,abandoned](MoveGoalHandle::SharedPtr accepted){
+      if(!accepted){motion_pending_=false;return;}
+      if(stopping_ || *abandoned || (owner && (owner->is_canceling() || !owner->is_active())))move_client_->async_cancel_goal(accepted);
+    };
+    options.result_callback=[this](const MoveGoalHandle::WrappedResult &){motion_pending_=false;};
+    auto handle_future = move_client_->async_send_goal(goal,options);
     if (handle_future.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+      *abandoned=true;
       error = "no response to the motion goal";
       return false;
     }
@@ -448,7 +471,13 @@ class ToolControlNode final : public rclcpp::Node {
     auto result_future = move_client_->async_get_result(handle);
     const auto deadline = Steady::now() + std::chrono::duration<double>(motion_timeout_sec_);
     while (result_future.wait_for(std::chrono::milliseconds(100)) != std::future_status::ready) {
+      if(owner && owner->is_canceling()){
+        move_client_->async_cancel_goal(handle);
+        while(!stopping_ && result_future.wait_for(std::chrono::milliseconds(50))!=std::future_status::ready){}
+        error="Tool motion cancelled";return false;
+      }
       if (stopping_.load() || Steady::now() > deadline) {
+        move_client_->async_cancel_goal(handle);
         error = stopping_.load() ? "node shutting down" : "motion timed out";
         return false;
       }
@@ -464,6 +493,10 @@ class ToolControlNode final : public rclcpp::Node {
 
   // ---------- servos ----------
 
+  bool rackServo(const Tool &tool,int angle,std::string &error) {
+    return !use_rack_gripper_ || servo(tool.rack_channel,angle,error);
+  }
+
   bool servo(int ch, int angle, std::string & error) {
     if (mode_ == "fake") {
       const auto deadline = Steady::now() + std::chrono::duration<double>(fake_move_sec_);
@@ -477,13 +510,22 @@ class ToolControlNode final : public rclcpp::Node {
       return true;
     }
     std::lock_guard<std::mutex> lock(serial_mutex_);
+    if(fd_<0 && open_on_goal_) {
+      speed_t speed{};baudToSpeed(baud_,speed);openSerial(speed);
+    }
+    if(fd_<0){error="serial port "+port_+" is not open";return false;}
     return sendAndWaitAck(ch, angle, error);
   }
 
   void benchServo(int ch, int angle, const std::string & what, SetBool::Response & res) {
-    if (mode_ == "real" && fd_ < 0) {
+    // Opening USB may reset the key to UNLOCK. Initialise with the tool
+    // physically supported through the key service, before opening the rack.
+    if (mode_ == "real" && fd_ < 0 && (ch!=key_channel_ || !open_on_goal_)) {
       res.success = false;
       res.message = "serial port " + port_ + " is not open";
+      if(open_on_goal_ && ch!=key_channel_)
+        res.message += "; USB initialisation is deferred. With the tool physically supported, "
+                       "call /dental/tools/lock before using rack services (true=LOCK for an attached tool)";
       return;
     }
     if (!claim()) {
@@ -576,10 +618,12 @@ class ToolControlNode final : public rclcpp::Node {
   double fake_move_sec_{1.0};
   int key_channel_{0};
   int key_unlock_deg_{0};
-  int key_lock_deg_{80};
+  int key_lock_deg_{55};
+  bool open_on_goal_{false};
   bool use_motion_{true};
+  bool use_rack_gripper_{true};
+  bool defer_rack_hold_{false};
   std::string motion_action_;
-  std::string motion_node_;
   double motion_timeout_sec_{60.0};
   double approach_height_m_{0.12};
   std::vector<std::string> tool_ids_;
@@ -591,14 +635,18 @@ class ToolControlNode final : public rclcpp::Node {
   std::mutex serial_mutex_;
   std::atomic<bool> busy_{false};
   std::atomic<bool> stopping_{false};
+  std::atomic<bool> motion_pending_{false};
+  std::weak_ptr<GoalHandle> active_tool_;
   std::thread worker_;
 
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr current_pub_;
   rclcpp_action::Server<Action>::SharedPtr server_;
   rclcpp_action::Client<MoveAction>::SharedPtr move_client_;
-  std::shared_ptr<rclcpp::AsyncParametersClient> param_client_;
   rclcpp::Service<SetBool>::SharedPtr lock_srv_;
   rclcpp::Service<SetBool>::SharedPtr rack_srv_;
+  rclcpp::Service<SetBool>::SharedPtr assume_srv_;
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr rack_hold_srv_;
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr ready_srv_;
 };
 
 int main(int argc, char ** argv) {

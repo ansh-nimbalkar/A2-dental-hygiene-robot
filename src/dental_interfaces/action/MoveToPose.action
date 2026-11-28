@@ -10,6 +10,8 @@ geometry_msgs/PoseStamped target_pose
 bool execute
 
 # Empty preserves the node default. Near-surface moves may request cartesian.
+# Internal view transits compare two equivalent downward camera headings.
+# Docking, cleaning and the taught overview keep their exact orientation.
 string planning_mode
 
 # Optional OMPL approach preflight: require a complete collision/jump-checked

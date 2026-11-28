@@ -5,10 +5,18 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace dental_motion {
 constexpr double full_turn = 2.0 * 3.141592653589793;
+
+inline double joint_window_limit(double window, double commissioning = 0.) {
+  if (!std::isfinite(window) || window <= 0. || window >= full_turn ||
+      !std::isfinite(commissioning) || commissioning < 0. || commissioning > full_turn/2)
+    throw std::invalid_argument("Joint window must be in (0, 2*pi); commissioning cap in [0, pi]");
+  return commissioning > 0. ? std::min(window, commissioning) : window;
+}
 
 // Choose a winding before planning; never rewrite a completed trajectory.
 inline double nearest_revolute_position(double goal, double start,
@@ -30,6 +38,17 @@ struct JointTravel {
   // Penalise wrist travel twice, while retaining a whole-arm motion penalty.
   double cost() const { return total + wrist; }
 };
+
+// OMPL may take a long route even when the endpoint has the nearest winding.
+// Constrain each joint near the interval between its actual start and goal.
+inline std::pair<double,double> joint_path_interval(double start,double goal,double window,double margin) {
+  joint_window_limit(window);
+  if(!std::isfinite(start) || !std::isfinite(goal) || !std::isfinite(margin) || margin<0 || margin>full_turn/8 ||
+     std::abs(goal-start)>window+1e-9)
+    throw std::invalid_argument("Invalid joint path interval or goal outside joint window");
+  return {std::max(start-window,std::min(start,goal)-margin),
+          std::min(start+window,std::max(start,goal)+margin)};
+}
 inline JointTravel joint_travel(const std::vector<std::string> &names,
     const std::vector<double> &from, const std::vector<double> &to) {
   if (names.size()!=from.size() || from.size()!=to.size())
@@ -52,6 +71,40 @@ JointTravel trajectory_travel(const Trajectory &trajectory) {
     result.total+=step.total; result.wrist+=step.wrist;
   }
   return result;
+}
+
+// Bound complete raw travel to a half turn, and excess travel over the endpoint
+// distance to 30 degrees by default. Intentional repeated brushing strokes are
+// checked separately and are not subject to these transit-only travel bounds.
+template <typename Trajectory>
+bool transit_without_joint_loops(const Trajectory &trajectory, std::string &reason,
+    double max_travel=full_turn/2,double max_detour=full_turn/12) {
+  if(!std::isfinite(max_travel) || max_travel<=0 || max_travel>full_turn/2 ||
+     !std::isfinite(max_detour) || max_detour<0 || max_detour>full_turn/4)
+    throw std::invalid_argument("Transit travel must be <= pi; detour must be <= pi/2");
+  if(trajectory.points.empty()){reason="Empty transit";return false;}
+  std::vector<double> travel(trajectory.joint_names.size(),0.);
+  for (std::size_t p=0;p<trajectory.points.size();++p) {
+    const auto &point=trajectory.points[p].positions;
+    if (point.size()!=travel.size()) { reason="Invalid transit joint dimensions";return false; }
+    for (std::size_t j=0;j<travel.size();++j) {
+      if (!std::isfinite(point[j])) { reason="Non-finite transit joint position";return false; }
+      if (p) travel[j]+=std::abs(point[j]-trajectory.points[p-1].positions[j]);
+      if (travel[j]>max_travel+1e-6) {
+        reason="Excessive cumulative transit joint travel: "+trajectory.joint_names[j]+
+            " (travel "+std::to_string(travel[j]*180./(full_turn/2))+" degrees)";
+        return false;
+      }
+    }
+  }
+  for(std::size_t j=0;j<travel.size();++j){
+    const double direct=std::abs(trajectory.points.back().positions[j]-trajectory.points.front().positions[j]);
+    if(travel[j]-direct>max_detour+1e-6){
+      reason="Unnecessary joint detour: "+trajectory.joint_names[j]+" (extra "+
+          std::to_string((travel[j]-direct)*180./(full_turn/2))+" degrees)";return false;
+    }
+  }
+  return true;
 }
 
 template <typename Plan>

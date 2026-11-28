@@ -30,10 +30,11 @@ Eigen::Isometry3d eigen_transform(const geometry_msgs::msg::Transform &t) {
 } // namespace
 BrushingMotion::BrushingMotion(rclcpp::Node &node) : node_(node) {
   setting<bool>("allow_real_contact_execution", false);
-  setting<double>("brushing.stroke_amplitude_m", .002);
+  setting<double>("brushing.surface_offset_m", .004);
+  setting<double>("brushing.stroke_amplitude_m", .0025);
   setting<int>("brushing.cycles", 10);
-  setting<double>("brushing.speed_mps", .030);
-  setting<double>("brushing.stroke_acceleration_scaling", .30);
+  setting<double>("brushing.speed_mps", .035);
+  setting<double>("brushing.stroke_acceleration_scaling", .35);
   setting<double>("brushing.approach_speed_mps", .003);
   setting<double>("brushing.maximum_force_n", 0.);
   const auto topic = setting<std::string>(
@@ -82,8 +83,8 @@ BrushingMotion::BrushingMotion(rclcpp::Node &node) : node_(node) {
 bool BrushingMotion::validate(const Action::Goal &g,
                               std::string &reason) const {
   if (recovery_required_) {
-    reason = "Contact recovery required: clear the brush and restart before "
-             "requesting motion";
+    reason = "Contact recovery required: clear the brush and call "
+             "/dental/supervisor/reset_after_stop before requesting motion";
     return false;
   }
   const auto &p = g.target.finding.position;
@@ -120,15 +121,20 @@ bool BrushingMotion::validate(const Action::Goal &g,
       return false;
     }
     if (real && !g.noncontact_rehearsal &&
-        (!node_.get_parameter("allow_real_contact_execution").as_bool() ||
-         !std::isfinite(
-             node_.get_parameter("brushing.maximum_force_n").as_double()) ||
-         node_.get_parameter("brushing.maximum_force_n").as_double() <= 0)) {
-      reason = "Real contact requires explicit permission and a tested "
-               "positive contact-force cutoff";
+        !node_.get_parameter("allow_real_contact_execution").as_bool()) {
+      reason = "Real contact requires explicit contact-execution permission";
       return false;
     }
   }
+  return true;
+}
+bool BrushingMotion::reset_recovery(std::string &reason) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if(!active_.expired()){reason="Brushing action is still active";return false;}
+  // Called only after the motion owner verifies two stationary joint states.
+  // Clearing readings forces the next contact pass to obtain a new baseline.
+  executing_=false;recovery_required_=false;fault_.clear();readings_.clear();limit_=0.;
+  reason="Stationary motion and operator-confirmed brush clearance acknowledged";
   return true;
 }
 void BrushingMotion::phase(const std::shared_ptr<Handle> &h,
@@ -172,7 +178,7 @@ void BrushingMotion::arm_force_guard() {
     fault_.clear();
   }
   if (requested == 0)
-    return; // Simulation only; real validate() requires a tested cutoff.
+    return; // Position-controlled brushing: no wrench baseline or force guard.
   const double not_before = node_.now().seconds() + .2;
   const double deadline = steady_seconds() + 3.;
   while (rclcpp::ok() && steady_seconds() < deadline) {
@@ -262,6 +268,10 @@ void BrushingMotion::run(
     if (!validate(*goal, reason))
       throw std::runtime_error(reason);
     const bool rehearsal = goal->noncontact_rehearsal;
+    const double surface_offset=node_.get_parameter("brushing.surface_offset_m").as_double();
+    if(!std::isfinite(surface_offset) || surface_offset<0 || surface_offset>.01)
+      throw std::runtime_error("brushing.surface_offset_m must be 0-10 mm outwards from the tooth");
+    const double stroke_height=rehearsal?.01:surface_offset;
     phase(handle, rehearsal ? "PLANNING_NONCONTACT_REHEARSAL"
                             : "PLANNING_BRUSH_STROKE");
     auto current = group.getCurrentState(2.);
@@ -291,7 +301,7 @@ void BrushingMotion::run(
     const auto points =
         brush_points(base * Eigen::Vector3d(p.x, p.y, p.z),
                      base.linear() * Eigen::Vector3d(n.x, n.y, n.z), tooth,
-                     initial_tip, stroke, rehearsal ? .01 : 0.);
+                     initial_tip, stroke, stroke_height);
     using Scene = moveit_msgs::srv::GetPlanningScene;
     auto client = node_.create_client<Scene>("/get_planning_scene");
     if (!client->wait_for_service(std::chrono::seconds(2)))
@@ -306,10 +316,18 @@ void BrushingMotion::run(
         !scene.getWorld()->hasObject("jaw_model"))
       throw std::runtime_error(
           "Brushing requires the complete jaw/workcell scene");
+    // CurrentStateMonitor supplies joints only. Keep scene-owned attached tools
+    // in the states checked by the Cartesian interpolator.
+    auto with_attachments=std::make_shared<moveit::core::RobotState>(scene.getCurrentState());
+    std::vector<double> measured_positions;
+    current->copyJointGroupPositions(joints,measured_positions);
+    with_attachments->setJointGroupPositions(joints,measured_positions);
+    with_attachments->update();current=with_attachments;
     // Local planning snapshot only: never weaken the live planning scene.
     if (!rehearsal)
-      scene.getAllowedCollisionMatrixNonConst().setEntry("dental_ee_bristles",
-                                                         "jaw_model", true);
+      scene.getAllowedCollisionMatrixNonConst().setEntry(
+          node_.has_parameter("enable_tool_return") && node_.get_parameter("enable_tool_return").as_bool()
+            ? "dental_tool_bristles" : "dental_ee_bristles", "jaw_model", true);
     if (!current->satisfiesBounds(joints) ||
         scene.isStateColliding(*current, group.getName()))
       throw std::runtime_error(
@@ -443,20 +461,21 @@ void BrushingMotion::run(
         node_.get_parameter("max_real_joint_excursion_rad").as_double();
     if (!std::isfinite(cap) || cap < 0 || cap > 3.141592653589793)
       throw std::runtime_error("Invalid commissioning joint cap");
-    if (!trajectory_within_joint_limit(plan, full_turn - 1e-6, reason) ||
-        (node_.get_parameter("robot_mode").as_string() == "real" && cap > 0 &&
-         !trajectory_within_joint_limit(plan, cap, reason)))
+    const double window=joint_window_limit(
+        node_.get_parameter("max_joint_excursion_rad").as_double(),
+        node_.get_parameter("robot_mode").as_string()=="real"?cap:0.);
+    if (!trajectory_within_joint_limit(plan, window, reason))
       throw std::runtime_error("Brush trajectory rejected: " + reason);
     RCLCPP_INFO(
         node_.get_logger(),
         "%s path: %zu waypoints, %.2f s, stroke %.1f mm/s, approach/retract "
-        "%.1f mm/s",
+        "%.1f mm/s, stroke plane +%.1f mm",
         rehearsal ? "Non-contact rehearsal (+10 mm)" : "Brush",
         plan.trajectory_.joint_trajectory.points.size(),
         rclcpp::Duration(
             plan.trajectory_.joint_trajectory.points.back().time_from_start)
             .seconds(),
-        stroke.speed * 1000., approach_speed * 1000.);
+        stroke.speed * 1000., approach_speed * 1000.,stroke_height*1000.);
     result->planned = true;
     display_path(points, base, rehearsal);
     moveit_msgs::msg::DisplayTrajectory preview;
@@ -468,8 +487,11 @@ void BrushingMotion::run(
       if (!execution_ready(reason) || !validate(*goal, reason))
         throw std::runtime_error("Contact preflight rejected: " + reason);
       if (!rehearsal) {
-        phase(handle, "ZERO_LOAD_WRENCH_BASELINE");
+        if(node_.get_parameter("brushing.maximum_force_n").as_double()>0)
+          phase(handle, "ZERO_LOAD_WRENCH_BASELINE");
         arm_force_guard();
+        if(node_.get_parameter("brushing.maximum_force_n").as_double()==0)
+          RCLCPP_INFO(node_.get_logger(),"Position-controlled brushing at +%.1f mm from the tooth; wrench monitoring disabled",stroke_height*1000.);
       }
       if (!fault().empty())
         throw std::runtime_error(fault());
@@ -486,7 +508,7 @@ void BrushingMotion::run(
         throw std::runtime_error("Brushing execution stopped or failed");
       if (handle->is_canceling())
         throw std::runtime_error(
-            "Brushing cancelled; verify the brush is clear before restarting");
+            "Brushing cancelled; clear the brush before acknowledging /dental/supervisor/reset_after_stop");
       result->executed = true;
     }
     if (handle->is_canceling())

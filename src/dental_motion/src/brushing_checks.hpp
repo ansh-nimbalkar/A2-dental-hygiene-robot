@@ -9,15 +9,15 @@
 
 namespace dental_motion {
 struct BrushStroke {
-  double amplitude = .002;
+  double amplitude = .0025;
   int64_t cycles = 10;
-  double speed = .030;
+  double speed = .035;
   void validate() const {
-    if (!std::isfinite(amplitude) || amplitude < .00025 || amplitude > .002 ||
+    if (!std::isfinite(amplitude) || amplitude < .00025 || amplitude > .0025 ||
         cycles < 1 || cycles > 10 || !std::isfinite(speed) || speed < .0005 ||
-        speed > .03)
-      throw std::runtime_error("Invalid brushing stroke: amplitude 0.25-2 mm, "
-                               "cycles 1-10, speed 0.5-30 mm/s");
+        speed > .035)
+      throw std::runtime_error("Invalid brushing stroke: amplitude 0.25-2.5 mm, "
+                               "cycles 1-10, speed 0.5-35 mm/s");
   }
 };
 inline std::vector<Eigen::Vector3d>
@@ -26,9 +26,8 @@ brush_points(const Eigen::Vector3d &point, const Eigen::Vector3d &normal,
              const Eigen::Isometry3d &initial_tip, const BrushStroke &stroke,
              double standoff = 0.) {
   stroke.validate();
-  if (!std::isfinite(standoff) ||
-      (standoff != 0 && (standoff < .01 || standoff > .03)))
-    throw std::runtime_error("Rehearsal standoff must be 10-30 mm");
+  if (!std::isfinite(standoff) || standoff < 0 || standoff > .03)
+    throw std::runtime_error("Brush surface offset must be 0-30 mm");
   if (!tooth.matrix().allFinite() || !initial_tip.matrix().allFinite() ||
       !point.allFinite() || !normal.allFinite() ||
       std::abs(normal.norm() - 1.) > .01)
@@ -48,7 +47,7 @@ brush_points(const Eigen::Vector3d &point, const Eigen::Vector3d &normal,
         "Start brushing from the aligned 5-30 mm non-contact hover");
   if (standoff > 0 && gap < standoff - .00025)
     throw std::runtime_error(
-        "Rehearsal must start at or above its non-contact standoff");
+        "Brushing must start at or above its stroke plane");
   const Eigen::Vector3d surface = point + standoff * n;
   Eigen::Vector3d tangent = tooth.linear().col(0);
   tangent -= n * tangent.dot(n);
@@ -67,8 +66,7 @@ brush_points(const Eigen::Vector3d &point, const Eigen::Vector3d &normal,
   if (hi - lo < .0005)
     throw std::runtime_error(
         "Insufficient crown area for a bounded brush stroke");
-  // Every contact point stays in the measured surface plane: zero intentional
-  // compression.
+  // Stroke plane is offset outwards from the tooth; never command inward compression.
   std::vector<Eigen::Vector3d> points{surface};
   for (int64_t i = 0; i < stroke.cycles; ++i) {
     points.push_back(surface + lo * tangent);

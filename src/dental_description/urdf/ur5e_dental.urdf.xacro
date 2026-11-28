@@ -3,7 +3,9 @@
   <xacro:arg name="name" default="ur5e"/>
   <xacro:arg name="ur_type" default="ur5e"/>
   <xacro:arg name="use_fake_hardware" default="true"/>
+  <xacro:arg name="detachable_tool" default="false"/>
   <xacro:arg name="tool_geometry_file" default="$(find dental_description)/config/tool_geometry.yaml"/>
+  <xacro:arg name="wrist_assembly_file" default="$(find dental_description)/config/wrist_assembly.yaml"/>
   <xacro:property name="dental_geometry" value="${xacro.load_yaml('$(arg tool_geometry_file)')}"/>
   <xacro:arg name="mount_parent" default="${dental_geometry['mount']['parent']}"/>
   <xacro:arg name="mount_xyz" default="${' '.join([str(v) for v in dental_geometry['mount']['xyz_m']])}"/>
@@ -11,18 +13,15 @@
 
   <xacro:include filename="$(find ur_description)/urdf/ur.urdf.xacro"/>
   <xacro:include filename="dental_end_effector.urdf.xacro"/>
+  <xacro:include filename="wrist_camera.urdf.xacro"/>
 
   <!-- The supplied transform includes all adapters between the named UR frame
        and the EE_v7 CAD origin. It is not the brush TCP transform. -->
   <xacro:mounted_dental_end_effector
       parent="$(arg mount_parent)" prefix="dental_ee_"
-      mount_xyz="$(arg mount_xyz)" mount_rpy="$(arg mount_rpy)" geometry="${dental_geometry}"/>
+      mount_xyz="$(arg mount_xyz)" mount_rpy="$(arg mount_rpy)" geometry="${dental_geometry}" dynamic_tool="$(arg detachable_tool)"/>
 
-  <!-- The RealSense driver owns the camera_link -> optical-frame transforms. -->
-  <link name="${dental_geometry['wrist_camera']['frame']}"/>
-  <joint name="dental_wrist_camera_joint" type="fixed">
-    <parent link="tool0"/><child link="${dental_geometry['wrist_camera']['frame']}"/>
-    <origin xyz="${' '.join([str(v) for v in dental_geometry['wrist_camera']['xyz_m']])}"
-            rpy="${' '.join([str(v) for v in dental_geometry['wrist_camera']['rpy_rad']])}"/>
-  </joint>
+  <!-- The RealSense driver still owns camera_link -> optical-frame transforms. -->
+  <xacro:dental_wrist_camera geometry="${dental_geometry}"
+      assembly="${xacro.load_yaml('$(arg wrist_assembly_file)')}"/>
 </robot>
