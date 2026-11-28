@@ -140,6 +140,43 @@ class RackReturnTest(unittest.TestCase):
         self.assertEqual(events,['Key UNLOCK','servo brush','attach'])
         self.assertEqual(m.state,'attached');self.assertFalse(m.locked)
     @patch('dental_tool_control.rack_manager.time.sleep')
+    def test_pickup_opens_before_insertion_and_requests_lock_only_after_seating(self,_):
+        m,h,moves=self.setup_manager();m.state='detached';m.coarse=None;m.parked=m.seat.copy()
+        m.use_rack_gripper=True;m.key=Mock();m.rack_servo=Mock();events=[]
+        m.bench=lambda client,data,label:events.append((label,data))
+        original=m.move
+        def move(t,kind='ompl'):
+            original(t,kind);events.append(kind)
+        m.move=move
+        m.servo.send_goal_async=Mock(side_effect=lambda goal:events.append('servo '+goal.tool_id) or S(accepted=True,get_result_async=lambda:completed(S(result=S(success=True)))))
+        self.assertTrue(m.pickup(h).success)
+        self.assertEqual(events,['view','ompl',('Key UNLOCK',False),('Rack OPEN',False),
+                                 'rack_pick_insert','servo brush','rack_pick_retract'])
+        m.model.assert_called_once_with(True)
+    @patch('dental_tool_control.rack_manager.time.sleep')
+    def test_pickup_open_failure_never_inserts_or_locks(self,_):
+        m,h,moves=self.setup_manager();m.state='detached';m.coarse=None;m.parked=m.seat.copy()
+        m.use_rack_gripper=True;m.key=Mock();m.rack_servo=Mock()
+        def bench(client,data,label):
+            if label=='Rack OPEN':raise RuntimeError('Rack OPEN ACK failed')
+        m.bench=bench;m.servo.send_goal_async=Mock()
+        self.assertFalse(m.pickup(h).success)
+        self.assertEqual(moves,['view','ompl']);m.servo.send_goal_async.assert_not_called()
+        m.model.assert_not_called();self.assertEqual(m.state,'unknown')
+    @patch('dental_tool_control.rack_manager.time.sleep')
+    def test_pickup_cancel_after_insertion_never_requests_clamp_lock_or_lift(self,_):
+        m,h,moves=self.setup_manager();m.state='detached';m.coarse=None;m.parked=m.seat.copy()
+        m.use_rack_gripper=True;m.key=Mock();m.rack_servo=Mock();m.bench=Mock()
+        original=m.move
+        def move(t,kind='ompl'):
+            original(t,kind)
+            if kind=='rack_pick_insert':m.cancel_requested=True
+        m.move=move;m.servo.send_goal_async=Mock()
+        self.assertFalse(m.pickup(h).success)
+        self.assertEqual(moves,['view','ompl','rack_pick_insert']);m.servo.send_goal_async.assert_not_called()
+        self.assertEqual([call.args[1] for call in m.bench.call_args_list],[False,False])
+        m.model.assert_not_called();h.canceled.assert_called_once()
+    @patch('dental_tool_control.rack_manager.time.sleep')
     def test_pickup_bad_ack_never_attaches_or_lifts(self,_):
         m,h,moves=self.setup_manager(servo_success=False);m.state='detached';m.coarse=None;m.parked=m.seat.copy();m.parked[2,3]+=.003
         m.bench=Mock();m.key=Mock()
@@ -148,9 +185,10 @@ class RackReturnTest(unittest.TestCase):
     @patch('dental_tool_control.rack_manager.time.sleep')
     def test_pickup_insertion_fault_never_locks(self,_):
         m,h,moves=self.setup_manager(fault='rack_pick_insert');m.state='detached';m.coarse=None;m.parked=m.seat.copy();m.parked[2,3]+=.003
-        m.bench=Mock();m.key=Mock();m.servo.send_goal_async=Mock()
+        m.use_rack_gripper=True;m.rack_servo=Mock();m.bench=Mock();m.key=Mock();m.servo.send_goal_async=Mock()
         self.assertFalse(m.pickup(h).success)
         m.servo.send_goal_async.assert_not_called();m.model.assert_not_called();self.assertEqual(m.state,'unknown')
+        self.assertEqual([call.args[1] for call in m.bench.call_args_list],[False,False])
     def test_pickup_requires_parked_tool_and_coarse_target(self):
         m,h,moves=self.setup_manager();m.busy=False;m.coarse=None;m.pose_mode='yolo';m.state='detached'
         self.assertEqual(m.pick_goal(S(tool_id='brush')),GoalResponse.REJECT)

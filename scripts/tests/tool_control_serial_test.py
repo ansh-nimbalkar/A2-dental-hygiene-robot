@@ -13,10 +13,10 @@ from unittest.mock import patch
 os.environ.update(ROS_DOMAIN_ID='95',ROS_LOCALHOST_ONLY='1')
 os.environ.setdefault('ROS_LOG_DIR','/tmp/dental-serial-regression-ros')
 import rclpy
-from rclpy.action import ActionClient
+from rclpy.action import ActionClient,ActionServer
 from rclpy.qos import QoSProfile,DurabilityPolicy
 from ament_index_python.packages import get_package_prefix
-from dental_interfaces.action import ChangeTool
+from dental_interfaces.action import ChangeTool,MoveToPose
 from std_msgs.msg import String
 from std_srvs.srv import SetBool,Trigger
 from action_msgs.msg import GoalStatus
@@ -60,10 +60,12 @@ def main():
     log=Path(tempfile.mkdtemp(prefix='dental-serial-'))/'node.log'
     executable=Path(get_package_prefix('dental_tool_control'))/'lib/dental_tool_control/tool_control_node'
     stream=log.open('w')
-    def launch(initial):
+    def launch(initial,use_motion=False):
         return subprocess.Popen([str(executable),'--ros-args','-p','robot_mode:=real','-p','serial_port:='+port,
-            '-p','open_serial_on_goal:=true','-p','use_motion:=false','-p','initial_tool:='+initial,
-            '-p','use_rack_gripper:=true','-p','defer_rack_hold:=true','-p','ack_timeout_sec:=1.0'],stdout=stream,stderr=subprocess.STDOUT)
+            '-p','open_serial_on_goal:=true','-p','use_motion:='+str(use_motion).lower(),'-p','initial_tool:='+initial,
+            '-p','use_rack_gripper:=true','-p','defer_rack_hold:=true','-p','ack_timeout_sec:=1.0']+
+            (['-p','tools.brush.dock_pose:=[0.0,0.0,0.0,0.0,0.0,0.0,1.0]'] if use_motion else []),
+            stdout=stream,stderr=subprocess.STDOUT)
     process=launch('none')
     def wait(future,timeout=10):
         deadline=time.monotonic()+timeout
@@ -136,7 +138,47 @@ def main():
         handle=wait(action.send_goal_async(ChangeTool.Goal(tool_id='none')));assert handle.accepted
         for command in [b'S 1 0\n',b'S 1 102\n',b'S 0 0\n']:expect(command)
         assert wait(handle.get_result_async()).result.success
-        print('PASS: Teensy/model preflight, serial readiness, metadata-only manual/recovery states, both servo channels, repeat pickup/return, no HOLD, wrong ACK rejection, cancellation after in-flight ACK with no next step, and attached-start USB initialisation. Private PTY only.')
+        # Exercise the actual C++ motion/servo boundary using a private mock
+        # action server. No UR driver is started, and serial remains this PTY.
+        process.terminate();process.wait(timeout=8)
+        deadline=time.monotonic()+8
+        while (key.service_is_ready() or rack.service_is_ready()) and time.monotonic()<deadline:time.sleep(.03)
+        assert not key.service_is_ready() and not rack.service_is_ready()
+        insertion_entered=threading.Event();allow_insertion=threading.Event();motions=[]
+        reject_insertion=False
+        def mock_motion(handle):
+            motions.append(handle.request.planning_mode)
+            result=MoveToPose.Result();result.planned=True
+            if len(motions)==2:
+                insertion_entered.set()
+                assert allow_insertion.wait(8),'Timed out waiting for the private insertion test'
+                if reject_insertion:
+                    result.message='Injected insertion failure';handle.abort();return result
+            result.success=True;result.executed=True;handle.succeed();return result
+        motion_server=ActionServer(node,MoveToPose,'/dental/supervisor/move_to_pose',mock_motion)
+        process=launch('none',use_motion=True)
+        assert action.wait_for_server(timeout_sec=10) and assume.wait_for_service(timeout_sec=5)
+        for outcome in ['success','insertion_failure','clamp_failure']:
+            assert wait(assume.call_async(SetBool.Request(data=False))).success
+            reject_insertion=outcome=='insertion_failure'
+            motions.clear();insertion_entered.clear();allow_insertion.clear()
+            handle=wait(action.send_goal_async(ChangeTool.Goal(tool_id='brush')));assert handle.accepted
+            expect(b'S 0 0\n');expect(b'S 1 0\n')
+            assert insertion_entered.wait(5),'Insertion did not start'
+            assert motions==['ompl','cartesian'],motions
+            assert not select.select([master],[],[],.2)[0],'Rack CLAMP/key LOCK must wait for insertion completion'
+            allow_insertion.set()
+            if outcome=='success':
+                for command in [b'S 1 102\n',b'S 0 55\n',b'S 1 0\n']:expect(command)
+                assert wait(handle.get_result_async()).result.success
+                assert motions==['ompl','cartesian','cartesian'],motions
+            else:
+                if outcome=='clamp_failure':expect(b'S 1 102\n',b'OK 1 0\n')
+                assert not wait(handle.get_result_async()).result.success
+                assert motions==['ompl','cartesian'],motions
+            assert not select.select([master],[],[],.2)[0],'Failed insert/clamp must not lock, open or lift'
+        motion_server.destroy()
+        print('PASS: Teensy/model preflight, serial readiness, repeat pickup/return, no HOLD, wrong ACK rejection, cancellation, attached-start USB initialisation, and rack OPEN -> completed insertion -> CLAMP -> key LOCK. Insert/clamp faults stop before lock/lift. Private PTY/mock motion only.')
     finally:
         process.terminate();process.wait(timeout=8);stream.close()
         stop.set();thread.join();node.destroy_node();rclpy.shutdown();os.close(master);os.close(slave)

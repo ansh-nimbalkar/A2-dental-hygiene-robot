@@ -5,7 +5,7 @@ starts with an **empty arm and a tool parked/clamped in the rack**:
 
 1. Overview → fresh keyed-edge jaw acquisition and coarse colour rack acquisition.
 2. Hold the accepted jaw pose → survey above the rack → fresh colour/depth verification.
-3. Fixed-orientation axial empty insertion → key LOCK → rack OPEN → lift.
+3. Empty key UNLOCK → rack OPEN → fixed-orientation axial empty insertion → rack CLAMP → key LOCK → rack OPEN → lift.
 4. Proceed directly to jaw inspection and the existing cleaning/reinspection loop.
 5. Fresh rack survey/fine localisation → axial insertion → rack CLAMP → key UNLOCK.
 6. Withdraw empty and return home (the existing overview). Leave the rack CLAMPED.
@@ -320,8 +320,9 @@ pickup and return share the same support plane as the jaw.
   Require `success: true` and verify the key is locked before removing support
   or starting arm motion. This opens USB and commands LOCK without opening the
   rack. An `initial_tool=brush` software state alone does not open the port.
-- Pickup unlocks the empty key and clamps the stored tool before insertion. The
-  existing tool-control action locks the key before opening the rack. Return
+- Pickup unlocks the empty key and opens the rack for compliant insertion. After
+  full insertion succeeds, the existing tool-control action clamps the rack,
+  locks the key, then opens the rack for withdrawal. Return
   opens the rack before insertion, then clamps before key unlock. No HOLD command
   follows withdrawal: it stays CLAMPED until the next pickup. The new automatic
   pickup requires the rack gripper. The legacy single-servo return-only mode is
@@ -942,7 +943,7 @@ With the rack visible and arm empty:
 
 ```bash
 ros2 service call /dental/workcell/acquire_rack_coarse std_srvs/srv/Trigger '{}'
-# MOVES: survey/fine, empty insertion, key LOCK, rack OPEN, attached lift.
+# MOVES: survey/fine, rack OPEN, empty insertion, rack CLAMP, key LOCK, rack OPEN, attached lift.
 ros2 action send_goal /dental/tools/pick_tool \
   dental_interfaces/action/ChangeTool '{tool_id: "brush"}' --feedback
 ros2 topic echo /dental/tools/attachment_state --once
@@ -1103,7 +1104,7 @@ on the same running nodes. It cannot verify physical clearance for the operator.
 If cancellation interrupted a tool exchange, support and manually restore a known
 physical tool state before selecting the matching procedure.
 
-### Repeat after an operator changes the jaw
+### Continuous cycles with a three-second overview pause
 
 Repeat mode is off by default. After updating/restarting the supervisor once,
 enable it with `repeat_cycles:=true` on the existing real/fake workflow launch,
@@ -1118,22 +1119,19 @@ ros2 action send_goal /dental/supervisor/run_cycle \
 
 The action stays active across cycles. At overview, with the tool deposited and
 the jaw unlocked for live localisation, feedback reports `CYCLE_COMPLETE_N` and
-`WAITING_FOR_JAW_REMOVAL`. Cover/remove the jaw's keyed outline for at least
-three seconds of fresh camera observations; wait for `WAITING_FOR_CHANGED_JAW`.
-Reposition it by at least 10 mm **or** rotate it by at least 5 degrees, adjust the
-blemish and secure it again. A stable, fresh workcell pose starts a three-second
-`RESTART_IN_3S` countdown. Further movement/loss resets that countdown. The same
-pickup, inspection, treatment, tool return and overview sequence then repeats.
+`WAITING_AT_OVERVIEW`. The arm stays still for three seconds, then reports
+`STARTING_CYCLE_N` and repeats the full pickup, cleaning, return and overview
+sequence. No jaw/rack movement, visibility-loss event or operator confirmation
+is required. The pause uses wall time and does not depend on camera updates.
 
-Camera/TF outages, invalid geometry, brief occlusion, an unchanged jaw and stale
-poses do not trigger a restart. Comparison uses the previous overview acquisition,
-avoiding apparent changes caused by switching between overview and close views.
-No motion/servo requests are issued while waiting. Pose visibility is not human
-detection: keep hands clear before the countdown ends. Secure fixtures for each
-active cycle. Real execution/calibration/contact permissions remain required.
+Every new cycle still reacquires both fixtures normally; freshness, geometry,
+collision and tool-state checks remain active. No motion/servo requests are
+issued during the pause. The robot restarts automatically after three seconds:
+pause/cancel before reaching into the workspace, and secure fixtures for active
+cycles. Real execution/calibration/contact permissions remain required.
 
 Normal unresolved blemishes after the attempt limit still deposit the tool and
-wait for the next operator change. An active-cycle motion, inspection or tool
+repeat after the overview pause. An active-cycle motion, inspection or tool
 fault stops the action; it is not retried forever. Automatic repeats verify the
 tool remains parked/detached instead of adopting an assumed tool state again.
 `treated_count` remains a per-cycle pass count; the completion phase identifies
@@ -1146,18 +1144,33 @@ To finish the current cycle, return to overview and end the repeating action:
 ros2 param set /supervisor repeat_cycles false
 ```
 
-While already waiting, that command ends the action immediately without motion.
+During the overview pause, that command ends the action without motion.
 Ctrl+C in the accepted send-goal terminal, or the existing cancel service above,
 cancels immediately using the established stop/recovery behaviour. Enabling
-repeat again requires a new explicit RunCycle goal. Thresholds are
-`repeat_loss_s` (minimum 3), `repeat_translation_m`, `repeat_rotation_rad`, and
-`repeat_countdown_s`, read on entry to each waiting period. Changing treatment
-mode while armed stops repeat; send a new goal for the new treatment mode.
+repeat again requires a new explicit RunCycle goal. Changing treatment mode
+while armed stops repeat; send a new goal for the new treatment mode.
+
+### Brush heading follows the individual tooth
+
+`/supervisor` parameter `align_brush_to_tooth` defaults to `false`, preserving
+the verified jaw-wide heading. Opt in while idle with
+`ros2 param set /supervisor align_brush_to_tooth true` for brushing/rehearsal.
+At the approach waypoint, brush-tip X is made parallel to the
+target tooth frame's X axis (the existing side-to-side stroke axis), projected
+onto the measured surface plane. Bristles continue to face the crown. Of the
+two parallel headings, the nearer full rotation is chosen from the current
+brush pose, avoiding an unnecessary half-turn. Heading remains fixed throughout
+the Cartesian descent, stroke and retraction; no twisting is added at contact.
+The TCP, 4 mm stroke offset, speed/range, perception and rack docking orientation
+are unchanged. Set `align_brush_to_tooth=false` to retain the earlier jaw-wide
+heading. Non-contact-only treatment retains its existing heading.
 
 Offline checks (isolated fake hardware only):
 
 ```bash
-build/dental_supervisor/cycle_rearm_test
+build/dental_supervisor/tooth_orientation_test
 /usr/bin/python3 scripts/tests/perception_workflow.py \
   --moveit --tool-return --repeat-cycles --domain-id 97
+/usr/bin/python3 scripts/tests/perception_workflow.py \
+  --moveit --brushing --position-only --domain-id 96
 ```

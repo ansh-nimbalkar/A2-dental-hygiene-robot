@@ -330,7 +330,7 @@ def main():
     parser.add_argument("--domain-id",type=int,default=96,help="Isolated test domain (default 96); must contain no other nodes")
     parser.add_argument("--tool-return", action="store_true", help="Full persistent-blemish cycle then R11 deposit/release on fake hardware")
     parser.add_argument("--procedures",action="store_true",help="Switch all three operator-prepared procedures without restarting fake hardware")
-    parser.add_argument("--repeat-cycles",action="store_true",help="Verify overview waiting, human jaw-change handshake, repeat and cancellation on fake hardware")
+    parser.add_argument("--repeat-cycles",action="store_true",help="Verify the fixed three-second overview pause, automatic repeat and cancellation on fake hardware")
     parser.add_argument("--cancel-cycle",action="store_true",help="SIGINT the send_goal client during real fake-controller motion")
     parser.add_argument("--brushing", action="store_true",help="Contact strokes and synthetic force-stop checks on fake UR hardware")
     parser.add_argument("--position-only", action="store_true",help="Focused --brushing check with no wrench stream and one successful cleaning pass")
@@ -471,64 +471,56 @@ def main():
                 def tcp():
                     t=node.buffer.lookup_transform('base_link','tool0',Time()).transform.translation
                     return np.array([t.x,t.y,t.z])
-                # Graceful stop while waiting retains a normal single-cycle result.
+                # Graceful stop interrupts the overview pause without movement.
                 node.scenario='clean'
                 first=wait(cycle.send_goal_async(RunCycle.Goal(execute=True,procedure='dock_clean_undock'),feedback_callback=observe_phase))
                 assert first.accepted
                 completed=first.get_result_async()
-                eventually(lambda:seen('CYCLE_COMPLETE_1') and seen('WAITING_FOR_JAW_REMOVAL'),seconds=240)
-                fixed=tcp();time.sleep(1.)
+                eventually(lambda:seen('CYCLE_COMPLETE_1') and seen('WAITING_AT_OVERVIEW'),seconds=240)
+                fixed=tcp();time.sleep(.4)
                 assert not completed.done() and np.linalg.norm(tcp()-fixed)<.001
                 repeat_enabled(False)
                 result=wait(completed,5).result
                 assert result.success and 'after 1 completed cycles' in result.message,result
-                print('PASS: repeat mode parks the tool and holds overview; disabling repeat ends the waiting action without motion',flush=True)
-                # A normal unresolved outcome also waits; it is not a motion fault.
+                assert not seen('STARTING_CYCLE_2')
+                print('PASS: repeat mode parks the tool; disabling repeat interrupts the overview pause without motion',flush=True)
+                # A normal unresolved outcome also repeats. Neither fixture
+                # moves or disappears; no human-change handshake is needed.
                 repeat_enabled(True);node.scenario='persistent';phases.clear()
-                active=wait(cycle.send_goal_async(RunCycle.Goal(execute=True,procedure='dock_clean_undock'),feedback_callback=observe_phase))
+                previous_jaw=node.jaw.copy()
+                def repeat_feedback(message):
+                    observe_phase(message)
+                    if message.feedback.phase=='STARTING_CYCLE_2':node.scenario='clean'
+                active=wait(cycle.send_goal_async(RunCycle.Goal(execute=True,procedure='dock_clean_undock'),feedback_callback=repeat_feedback))
                 assert active.accepted
                 completed=active.get_result_async()
-                eventually(lambda:seen('CYCLE_COMPLETE_1') and seen('WAITING_FOR_JAW_REMOVAL'),seconds=300)
+                eventually(lambda:seen('CYCLE_COMPLETE_1') and seen('WAITING_AT_OVERVIEW'),seconds=300)
                 assert any(p=='CYCLE_COMPLETE_1' and n==3 for p,_,n in phases),phases
-                fixed=tcp();time.sleep(1.)
+                fixed=tcp();time.sleep(.4)
                 assert not seen('STARTING_CYCLE_2') and not completed.done()
                 # Busy ownership spans the waiting interval.
                 manual=ActionClient(node.monitor,MoveToPose,'/dental/supervisor/move_to_pose')
                 request=MoveToPose.Goal();request.target_pose.header.frame_id='base_link';request.target_pose.pose.orientation.w=1.
                 assert not wait(manual.send_goal_async(request)).accepted
-                node.send_rgb=node.send_depth=False;time.sleep(3.5)
-                node.send_rgb=node.send_depth=True
-                eventually(lambda:node.stable and phases[-1][0]=='WAITING_FOR_JAW_REMOVAL',seconds=15)
-                assert not seen('STARTING_CYCLE_2')
-                node.send_markers=False;time.sleep(1.8);node.send_markers=True
-                eventually(lambda:node.stable and phases[-1][0]=='WAITING_FOR_JAW_REMOVAL',seconds=15)
-                assert not seen('STARTING_CYCLE_2') and np.linalg.norm(tcp()-fixed)<.001
-                print('PASS: camera outage, brief occlusion and an unchanged jaw do not restart or move the arm',flush=True)
-                # A deliberate >=3 s removal arms reinspection, but same-pose
-                # replacement is insufficient. Human then changes pose and stain.
-                node.send_markers=False
-                eventually(lambda:phases[-1][0]=='WAITING_FOR_CHANGED_JAW',seconds=12)
-                node.send_markers=True
-                eventually(lambda:node.stable,seconds=15);time.sleep(1.)
-                assert not seen('STARTING_CYCLE_2')
-                node.jaw=node.jaw@matrix([.025,0.,0.],[0,0,np.sin(.12/2),np.cos(.12/2)])
-                node.scenario='clean'
-                eventually(lambda:seen('RESTART_IN_3S'),seconds=20)
-                eventually(lambda:seen('STARTING_CYCLE_2'),seconds=15)
-                countdown=next(t for p,t,_ in phases if p=='RESTART_IN_3S')
+                assert np.linalg.norm(tcp()-fixed)<.001
+                eventually(lambda:seen('STARTING_CYCLE_2'),seconds=8)
+                pause_started=next(t for p,t,_ in phases if p=='WAITING_AT_OVERVIEW')
                 restart=next(t for p,t,_ in phases if p=='STARTING_CYCLE_2')
-                assert restart-countdown>=2.8,(countdown,restart)
-                eventually(lambda:seen('CYCLE_COMPLETE_2') and phases[-1][0]=='WAITING_FOR_JAW_REMOVAL',seconds=240)
+                assert 2.8<=restart-pause_started<6.,(pause_started,restart)
+                np.testing.assert_allclose(node.jaw,previous_jaw)
+                eventually(lambda:seen('CYCLE_COMPLETE_2') and phases[-1][0]=='WAITING_AT_OVERVIEW',seconds=240)
                 assert sum(p=='LOCKING_TOOL' for p,_,_ in phases)==2
                 assert sum(p=='RELEASING_TOOL' for p,_,_ in phases)==2
                 assert sum(p=='PREPARING_TOOL_STATE' for p,_,_ in phases)==1,'Automatic repeats must verify parked state, not adopt it again'
                 assert states[-1]=='detached' and not completed.done()
                 cancelled=wait(active.cancel_goal_async());assert cancelled.goals_canceling
                 response=wait(completed,5);assert response.status==GoalStatus.STATUS_CANCELED,response
+                fixed=tcp();time.sleep(.4)
+                assert not seen('STARTING_CYCLE_3') and np.linalg.norm(tcp()-fixed)<.001
                 repeat_enabled(False)
                 check=wait(cycle.send_goal_async(RunCycle.Goal(execute=False)));assert check.accepted
                 assert wait(check.get_result_async(),90).result.success
-                print('PASS: >=3 s genuine jaw loss + changed stable pose + countdown repeats the complete cycle; cancellation at overview releases ownership',flush=True)
+                print('PASS: unchanged fixtures repeat after a three-second stationary overview pause; unresolved stains park/repeat; cancellation releases ownership',flush=True)
                 phases.clear()
                 single=wait(cycle.send_goal_async(RunCycle.Goal(execute=True,procedure='dock_clean_undock'),feedback_callback=observe_phase))
                 assert single.accepted
@@ -879,14 +871,25 @@ def main():
         original_acm=wait(scene_client.call_async(acm_request)).scene.allowed_collision_matrix
         def position_brushing_cycle():
             setting('brushing.maximum_force_n',0.)
+            # Alignment is opt-in. Verify it explicitly without changing the
+            # default used by the rest of the regression or real workflow.
+            supervisor_parameters=node.monitor.create_client(SetParameters,'/supervisor/set_parameters')
+            assert supervisor_parameters.wait_for_service(timeout_sec=5)
+            def alignment(value):
+                reply=wait(supervisor_parameters.call_async(SetParameters.Request(parameters=[Parameter('align_brush_to_tooth',value=value).to_parameter_msg()])))
+                assert reply.results[0].successful,reply
+            alignment(True)
             node.force_timer.cancel()
             node.scenario='persistent'
             paths_before=len(node.brush_paths)
-            position_phases=[]
+            position_phases=[];tip_headings=[]
             position_sub=node.monitor.create_subscription(TreatTarget.Impl.FeedbackMessage,
                 '/dental/motion/treat_target/_action/feedback',
                 lambda m:position_phases.append(m.feedback.phase),10,callback_group=node.monitor_group)
             def clear_stain_after_brushing(message):
+                if message.feedback.phase in ('BRUSHING_tooth_05','RETRACTING'):
+                    q=node.buffer.lookup_transform('base_link','dental_brush_tip',Time()).transform.rotation
+                    tip_headings.append(matrix([0,0,0],[q.x,q.y,q.z,q.w])[:3,:3])
                 if message.feedback.phase=='RETRACTING' and message.feedback.treated_count==1:
                     node.scenario='clean'
             time.sleep(.4)
@@ -903,8 +906,15 @@ def main():
                 height=config['motion']['ros__parameters']['brushing.surface_offset_m']
                 assert np.max(abs(local[:-1,2]-height))<.0001,local
                 assert .004<np.ptp(local[:-1,0])<=.0051,local
-            finally:node.monitor.destroy_subscription(position_sub)
-            print('PASS: position-controlled contact completes the same stroke without a wrench stream or baseline',flush=True)
+                assert len(tip_headings)==2,tip_headings
+                for rotation in tip_headings:
+                    assert abs(rotation[:,0]@tooth[:3,0])>.9999,'Brush X must be parallel to the individual tooth'
+                    assert rotation[:,2]@(-tooth[:3,2])>.9999,'Bristles must face the crown'
+                np.testing.assert_allclose(tip_headings[0],tip_headings[1],atol=.001)
+            finally:
+                node.monitor.destroy_subscription(position_sub)
+                alignment(False)
+            print('PASS: tooth-aligned position-controlled brushing preserves stroke height/range and holds orientation without a wrench baseline',flush=True)
 
         if args.position_only:
             position_brushing_cycle()

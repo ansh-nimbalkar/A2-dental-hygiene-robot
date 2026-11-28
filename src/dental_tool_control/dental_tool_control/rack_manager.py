@@ -331,8 +331,10 @@ class RackManager(Node):
             # is supported. Initialise the key before using the rack service.
             self.phase(h,'PREPARING_PICKUP');dispatched=True
             self.bench(self.key,False,'Key UNLOCK')
-            if self.use_rack_gripper:self.bench(self.rack_servo,True,'Rack CLAMP')
+            if self.use_rack_gripper:self.bench(self.rack_servo,False,'Rack OPEN')
             self.phase(h,'INSERTING_EMPTY');self.move(seated@np.linalg.inv(tool_from_cad),'rack_pick_insert')
+            # The servo action clamps only now, after successful full insertion,
+            # immediately before key LOCK; it then opens the rack for withdrawal.
             self.phase(h,'LOCKING_TOOL');self.select_servo('brush')
             self.model(True);self.releasing=False
             self.phase(h,'WITHDRAWING_TOOL');self.move(above@np.linalg.inv(tool_from_cad),'rack_pick_retract')
@@ -493,7 +495,7 @@ class RackManager(Node):
             self.phase(h,'RELEASING_TOOL');dispatched=True;self.select_servo('none')
             self.model(False);self.releasing=False
             self.phase(h,'WITHDRAWING_EMPTY');self.move(above@np.linalg.inv(tool_from_cad),'rack_retract')
-            # Rack stays CLAMPED until the next pickup's key LOCK succeeds.
+            # Rack stays CLAMPED while parked; the next pickup opens it before insertion.
             self.locked=False;result.success=True;result.message='Tool released, stored in rack and empty end effector withdrawn'
         except Exception as e:
             # An acknowledged command is not a physical release sensor. Ambiguous

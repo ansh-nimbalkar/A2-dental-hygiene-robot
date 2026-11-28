@@ -277,7 +277,7 @@ def generate_launch_description():
         DeclareLaunchArgument("acceleration_scaling", default_value="", description="Transit acceleration fraction: fake 0.20, real 0.10"),
         DeclareLaunchArgument("treatment_mode", default_value="noncontact", choices=["noncontact", "brush_rehearsal", "brush"]),
         DeclareLaunchArgument("repeat_cycles", default_value="false", choices=["true", "false"],
-                              description="After full pickup/clean/return, wait for >=3 s jaw loss and a changed stable pose before repeating"),
+                              description="After full pickup/clean/return, pause at overview for 3 seconds and repeat"),
         DeclareLaunchArgument("brushing_config", default_value=str(Path(get_package_share_directory("dental_motion")) / "config/brushing.yaml")),
         DeclareLaunchArgument("allow_real_contact_execution", default_value="false", choices=["true", "false"]),
         DeclareLaunchArgument("tool_geometry_file", default_value=str(Path(get_package_share_directory("dental_description")) / "config/tool_geometry.yaml")),

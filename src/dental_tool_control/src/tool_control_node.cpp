@@ -13,14 +13,15 @@
 //   tool_id = "<tool>"  return the held tool (if any), then pick <tool>
 //   tool_id = "none"    return the held tool and leave the end effector empty
 //
-// Pick (Rack v11):  UNLOCK, rack CLAMP, OMPL to approach, straight down to dock,
-//                   LOCK, rack OPEN, straight up to approach.
+// Pick (Rack v11):  UNLOCK, rack OPEN, OMPL to approach, straight down to dock,
+//                   rack CLAMP, LOCK, rack OPEN, straight up to approach.
 // Return:           rack OPEN, OMPL to approach, straight down to dock, rack CLAMP,
 //                   UNLOCK, straight up to approach, rack HOLD.
 //
 // Motion goes through MoveToPose (default /dental/supervisor/move_to_pose, which
 // keeps the supervisor's execution permission check). Planning mode is carried
-// by each MoveToPose goal. The integrated rack manager uses use_motion=false.
+// by each MoveToPose goal. With use_motion=false, the integrated rack manager
+// opens the rack and completes insertion before requesting this clamp/lock action.
 //
 // Bench services (no arm motion):
 //   /dental/tools/lock        std_srvs/SetBool  true = LOCK, false = UNLOCK
@@ -396,9 +397,10 @@ class ToolControlNode final : public rclcpp::Node {
   bool pickTool(const std::shared_ptr<GoalHandle> & h, const std::string & id, std::string & error) {
     const auto & t = tools_.at(id);
     return step(h, "PICK " + id + ": key UNLOCK", [&] {return servo(key_channel_, key_unlock_deg_, error);}) &&
-           step(h, "PICK " + id + ": rack CLAMP", [&] {return rackServo(t, t.rack_clamp_deg, error);}) &&
+           (!use_motion_ || step(h, "PICK " + id + ": rack OPEN", [&] {return rackServo(t, t.rack_open_deg, error);})) &&
            step(h, "PICK " + id + ": move to approach", [&] {return move(t, approach_height_m_, "ompl", error);}) &&
            step(h, "PICK " + id + ": descend to dock", [&] {return move(t, 0.0, "cartesian", error);}) &&
+           step(h, "PICK " + id + ": rack CLAMP", [&] {return rackServo(t, t.rack_clamp_deg, error);}) &&
            step(h, "PICK " + id + ": key LOCK", [&] {return servo(key_channel_, key_lock_deg_, error);}) &&
            step(h, "PICK " + id + ": rack OPEN", [&] {return rackServo(t, t.rack_open_deg, error);}) &&
            step(h, "PICK " + id + ": rise to approach", [&] {return move(t, approach_height_m_, "cartesian", error);});
