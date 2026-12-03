@@ -335,10 +335,10 @@ The tool exchange uses two servo mechanisms driven by one Teensy 4.1. The **wris
 | *Mounted coupler and wiring on the UR5e wrist.* | *Rack v11 with funnel seat, green perimeter tape and orange L orientation key.* | *Jaw v12 on its base plate with orange perimeter tape and green corner key.* |
 
 <p align="center">
-  <img src="docs/images/physical_workcell.jpeg" alt="Physical UR5e workcell with wrist-mounted end-effector, motorised rack and printed dental jaw" width="480">
+  <img src="docs/images/full_implementation_hardware.jpeg" alt="Physical UR5e workcell with the custom end-effector holding the brush above the motorised tool rack and taped dental jaw" width="640">
 </p>
 
-*Figure: Laboratory hardware showing the UR5e, custom end-effector, tool rack and dental jaw together. This photograph documents the physical assembly at an earlier fixture stage; the current edge-aligned tape configuration is shown in the photographs above and in [Computer Vision](#computer-vision-dental_perception--dental_target_manager).*
+*Figure: Full hardware implementation in the laboratory workcell. The UR5e carries the custom end-effector with the brush attached, above the motorised tool rack and the dental jaw in their edge-taped configuration used for [Computer Vision](#computer-vision-dental_perception--dental_target_manager) localisation.*
 
 #### Engineering Drawings
 
@@ -464,7 +464,7 @@ Complete these steps with the arm powered on and the teach pendant in **manual m
 | :--- | :--- | :--- | :--- |
 | Key servo signal | Teensy pin 3 | I/O box data D1 → wrist data D1 → servo signal | D1 passes internally through the UR5e arm |
 | Key servo power | Wrist 3-pin 5 V and 0 V | Key servo red and black | Wrist 12 V is left unconnected |
-| Rack servo signal | Teensy PWM pin (see `PINS[]` in firmware) | Rack servo signal | Runs across the table, not through the arm |
+| Rack servo signal | Teensy pin 5 | Rack servo signal | Runs across the table, not through the arm |
 | Rack servo power | I/O box power out 5 V; data input 0 GND | Rack servo red and black | Fit a 470 to 1000 µF capacitor across red and black |
 | Common ground | Teensy GND | I/O box power out 0 V | Shared reference for both PWM signals |
 | PC link | Teensy USB | PC | Serial at 9600 baud; also powers the Teensy |
