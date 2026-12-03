@@ -347,7 +347,7 @@ Each drawing set is an A3 PDF with a general arrangement sheet (orthographic and
 | End-Effector Assembly | Tool Rack Station |
 | :---: | :---: |
 | [<img src="docs/drawings/EE_sheet1_preview.png" alt="End-effector assembly drawing, sheet 1" width="420">](docs/drawings/MTRN4231_EE_drawings.pdf) | [<img src="docs/drawings/Rack_sheet1_preview.png" alt="Tool rack station drawing, sheet 1" width="420">](docs/drawings/MTRN4231_Rack_drawings.pdf) |
-| **DWG No.** MTRN4231-EE-001 / 002 · **Rev** D · A3, 2 sheets | **DWG No.** MTRN4231-RK-001 / 002 · **Rev** B · A3, 2 sheets |
+| MTRN4231-EE-001 - A3, 2 sheets | MTRN4231-RK-001 - A3, 2 sheets |
 | 📄 [**Open drawing set (PDF)**](docs/drawings/MTRN4231_EE_drawings.pdf) | 📄 [**Open drawing set (PDF)**](docs/drawings/MTRN4231_Rack_drawings.pdf) |
 
 | Key Dimension | End-Effector | Tool Rack |
