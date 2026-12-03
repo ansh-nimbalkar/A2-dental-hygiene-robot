@@ -667,4 +667,31 @@ A2-dental-hygiene-robot/
 
 The [`src/`](src/) directory contains the nine ROS 2 packages responsible for perception, target selection, supervision, motion planning, tool control, workcell modelling, robot description, interfaces and system launch. The [`calibration/`](calibration/) directory stores robot-specific calibration and workcell configuration files. The [`docs/`](docs/) directory contains CAD models, engineering diagrams and operating procedures. The [`firmware/`](firmware/) directory contains the microcontroller code for servo operation. The [`scripts/`](scripts/) directory provides setup, CAD processing and regression-testing utilities, while [`runs/`](runs/) contains recorded pose-prediction outputs. The root `README.md` describes the system and provides instructions for reproducing its operation.
 
-## References and Acknowledgements
+## 11. References and Acknowledgements
+
+### 11.1 External Libraries and Technical Resources
+
+- [ROS 2 Humble](https://docs.ros.org/en/humble/) — Robot communication, custom interfaces, actions, services and TF2 transformations.
+- [MoveIt 2](https://moveit.picknik.ai/humble/) — Collision-aware motion planning and Cartesian trajectory generation.
+- [Universal Robots ROS 2 Driver](https://github.com/UniversalRobots/Universal_Robots_ROS2_Driver) — UR5e robot control and hardware integration.
+- [Intel RealSense ROS](https://github.com/realsenseai/realsense-ros) — RGB-D camera integration and depth image acquisition.
+- [OpenCV](https://docs.opencv.org/4.x/) — Colour segmentation, fixture localisation and tooth blemish detection.
+- [OMPL](https://ompl.kavrakilab.org/) — RRTConnect motion planning.
+- [RViz2](https://github.com/ros2/rviz) — Robot, coordinate frame and workcell visualisation.
+- [NumPy](https://numpy.org/) — Numerical calculations and data processing.
+- [PyYAML](https://pyyaml.org/) — Configuration and calibration file processing.
+- [Teensyduino](https://www.pjrc.com/teensy/td_download.html) — Servo control and microcontroller serial communication.
+- [Gmsh](https://gmsh.info/) — CAD geometry and mesh processing.
+- [Mermaid](https://mermaid.js.org/) — System architecture and workflow diagrams.
+
+### 11.2 Prior Codebases and Calibration Resources
+
+- [UR5e Camera Calibration](https://github.com/phantom16361/ur5e-camera-calib) — Reference for wrist-mounted camera calibration and tool geometry.
+- [MoveIt 2 Source Repository](https://github.com/moveit/moveit2) — Existing launch configuration resources credited to PickNik, Inc. and Denis Stogl, with original copyright and licence notices retained.
+- [RealSense ROS Repository](https://github.com/realsenseai/realsense-ros) — Camera description and geometry resources.
+
+### 11.3 Acknowledgements
+
+The team would like to acknowledge the UNSW MTRN4231 teaching team, demonstrators and laboratory staff for providing technical resources, laboratory facilities and support throughout the development of this project.
+
+We also acknowledge the open-source robotics community and the developers and maintainers of the libraries and technical resources used in this project.
