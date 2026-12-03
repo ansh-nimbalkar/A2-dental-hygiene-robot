@@ -18,7 +18,7 @@ First, the system detects the pose of the jaw model, picks up the brush from its
 
 ## System Demonstration
 
-[![Demo Video](https://img.shields.io/badge/▶_Watch_Demo_Video-Google_Drive-4285F4?style=for-the-badge&logo=googledrive&logoColor=white)](https://drive.google.com/file/d/1Hx7WuVAROBA7CWRqgn1Lx4c8GP4Y_ylD/view?usp=drive_link)
+[![Demo Video](https://img.shields.io/badge/▶_Watch_Demo_Video-Google_Drive-4285F4?style=for-the-badge&logo=googledrive&logoColor=white)](https://drive.google.com/file/d/1M4ayrhbpzl0i348gjYW8aTB7iRmWhlsJ/view?usp=sharing)
 
 Watch the full autonomous cycle that includes closed-loop visual re-inspection and live RViz2 trajectory, visualisation from the link above.
 
