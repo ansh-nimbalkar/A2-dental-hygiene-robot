@@ -151,6 +151,7 @@ def _setup(context):
                               "table_height_m": str(support_z),
                               "jaw_localization": LaunchConfiguration("jaw_localization"),
                               "rack_config": LaunchConfiguration("rack_config"),
+                              "depth_verification": LaunchConfiguration("depth_verification"),
                               "ros_domain_id": LaunchConfiguration("ros_domain_id")}.items(),
         )]
     workcell = Node(
@@ -267,6 +268,7 @@ def tool_nodes(context, enabled, fake, workcell_path, geometry_file, support_z):
              parameters=[{"rack_pose_mode": pose_mode, "rack_config": LaunchConfiguration("rack_config"),
                           "use_rack_gripper": ParameterValue(LaunchConfiguration("use_rack_gripper"), value_type=bool),
                           "rack_model": LaunchConfiguration("rack_model"),
+                          "depth_verification": ParameterValue(LaunchConfiguration("depth_verification"), value_type=bool),
                           "table_height_m": support_z}]),
     ]
 
@@ -282,6 +284,8 @@ def generate_launch_description():
         DeclareLaunchArgument("allow_real_contact_execution", default_value="false", choices=["true", "false"]),
         DeclareLaunchArgument("tool_geometry_file", default_value=str(Path(get_package_share_directory("dental_description")) / "config/tool_geometry.yaml")),
         DeclareLaunchArgument("enable_perception", default_value="false", choices=["true", "false"]),
+        DeclareLaunchArgument("depth_verification", default_value="true", choices=["true", "false"],
+                              description="False uses RGB/CAD localisation and inspection without depth rejection; RGB exposure-time TF remains required"),
         DeclareLaunchArgument("enable_tool_return", default_value="false", choices=["true", "false"],
                               description="Localise R11 rack, pick up brush, clean and return tool; starts tool control"),
         DeclareLaunchArgument("pickup_before_cleaning", default_value="true", choices=["true", "false"],

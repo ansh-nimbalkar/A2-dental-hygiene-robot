@@ -90,6 +90,7 @@ public:
     settings_.depth_tolerance_m = setting<double>("depth_tolerance_m", .004);
     settings_.black_threshold = setting<double>("black_threshold", 70.);
     use_depth_reference_=setting<bool>("use_jaw_base_depth_reference",true);
+    setting<bool>("depth_verification",true);
     jaw_frame_=setting<std::string>("jaw_frame","dental_model");
     const auto cloud_stride=setting<int64_t>("depth_cloud_stride",1);
     if(cloud_stride<1 || cloud_stride>16)throw std::runtime_error("depth_cloud_stride must be 1-16");
@@ -284,7 +285,8 @@ private:
     std::vector<dp::Transform> base_from_scene;
   };
   RgbdFrame latest_rgbd(bool require_tf=false,int64_t rgb_after=0,int64_t depth_after=0,
-                       const std::vector<std::string> &scene_frames={},std::string *waiting=nullptr) {
+                       const std::vector<std::string> &scene_frames={},std::string *waiting=nullptr,
+                       bool require_depth=true) {
     std::deque<Image::ConstSharedPtr> colours,depths;
     Info::ConstSharedPtr info;
     {
@@ -310,16 +312,16 @@ private:
       }catch(const tf2::TransformException &e){tf_error=e.what();return false;}
     };
     const auto choice=dp::select_rgbd(rgb_exposures,depth_exposures,camera_info,
-        now().nanoseconds(),rgb_after,depth_after,ready,reason);
+        now().nanoseconds(),rgb_after,depth_after,ready,reason,require_depth);
     if(!choice){
       if(waiting)*waiting=reason+(tf_error.empty()?"":": "+tf_error);
       return {};
     }
-    RgbdFrame result{colours[choice->rgb],depths[choice->depth],info};
+    RgbdFrame result{colours[choice->rgb],choice->depth?depths[*choice->depth]:nullptr,info};
     if(require_tf){
       const auto &colour=poses.at(stamp(result.rgb->header));
       result.base_from_rgb=colour.camera;result.base_from_scene=colour.scene;
-      result.base_from_depth=poses.at(stamp(result.depth->header)).camera;
+      result.base_from_depth=result.depth?poses.at(stamp(result.depth->header)).camera:result.base_from_rgb;
     }
     return result;
   }
@@ -366,7 +368,8 @@ private:
   }
   void localise_jaw() {
     publish_depth_cloud();
-    const auto frame=latest_rgbd(true);
+    const bool verify_depth=get_parameter("depth_verification").as_bool();
+    const auto frame=latest_rgbd(true,0,0,{},nullptr,verify_depth);
     Image::ConstSharedPtr image=frame.rgb;
     geometry_msgs::msg::PoseStamped accepted;
     {
@@ -381,7 +384,7 @@ private:
           auto held=cv_bridge::toCvShare(image,"bgr8")->image.clone();
           const double age=(now().nanoseconds()-stamp(image->header))/1e9;
           dp::draw_hud(held,fresh(image->header)?"JAW POSE HELD | CYCLE":"CAMERA STALE | POSE HELD",
-              cv::format("Localisation paused | frame age %.2f s\nFresh RGB-D is required for each inspection.",age),
+              cv::format("Localisation paused | frame age %.2f s\nFresh %s is required for each inspection.",age,verify_depth?"RGB-D":"RGB/TF"),
               fresh(image->header)?cv::Scalar(245,190,80):cv::Scalar(30,185,255));
           localisation_overlay_pub_->publish(*cv_bridge::CvImage(image->header,"bgr8",held).toImageMsg());
         }catch(const std::exception &e){RCLCPP_DEBUG(get_logger(),"Cycle overlay: %s",e.what());}
@@ -395,9 +398,10 @@ private:
     status.header.stamp=image ? image->header.stamp : static_cast<builtin_interfaces::msg::Time>(now());
     status.state=status.INVALID;status.edge_localisation=tape_;
     try {
-      if (!image) throw std::runtime_error("Waiting for wrist RGB-D images");
+      if (!image) throw std::runtime_error("Waiting for wrist RGB images");
       overlay=cv_bridge::toCvShare(image,"bgr8")->image.clone();
-      if (!frame.rgb || !frame.depth || !frame.info) {
+      if (!frame.rgb || (verify_depth && !frame.depth) || !frame.info) {
+        if(!verify_depth)throw std::runtime_error("Waiting for fresh RGB/CameraInfo and RGB exposure-time robot TF (depth verification OFF)");
         std::lock_guard<std::mutex> lock(mutex_);
         const double rgb_age=rgb_.empty() ? -1. : (now().nanoseconds()-stamp(rgb_.back()->header))/1e9;
         const double depth_age=depth_.empty() ? -1. : (now().nanoseconds()-stamp(depth_.back()->header))/1e9;
@@ -407,9 +411,9 @@ private:
             rgb_age,depth_age,skew,info_ ? "present" : "missing"));
       }
       last_localisation_image_=stamp(image->header);
-      if (image->header.frame_id.empty() || frame.depth->header.frame_id!=image->header.frame_id ||
+      if (image->header.frame_id.empty() || (frame.depth && frame.depth->header.frame_id!=image->header.frame_id) ||
           frame.info->header.frame_id!=image->header.frame_id ||
-          frame.depth->width!=image->width || frame.depth->height!=image->height)
+          (frame.depth && (frame.depth->width!=image->width || frame.depth->height!=image->height)))
         throw std::runtime_error("Localisation requires depth registered to the colour optical frame");
       const auto model=camera(frame.info,image->width,image->height);
       // The configured pixel tolerance refers to the original D435 intrinsics.
@@ -417,20 +421,20 @@ private:
       const double reprojection_limit=max_reprojection_*
           std::min(model.k(0,0),model.k(1,1))/reprojection_reference_focal_;
       const auto base_from_camera=frame.base_from_rgb;
-      const auto depth=metric_depth(frame.depth);
+      const auto depth=frame.depth?metric_depth(frame.depth):cv::Mat();
       dp::JawEstimate estimate;
       try {
         if (tape_) estimate=dp::localise_jaw_edges(cv_bridge::toCvShare(image,"bgr8")->image,depth,
-            model,base_from_camera,table_height_,colours_,overlay);
+            model,base_from_camera,table_height_,colours_,overlay,verify_depth);
         else estimate=dp::localise(cv_bridge::toCvShare(image,"bgr8")->image,model,layout_,
           marker_size_,minimum_markers_,reprojection_limit,&overlay,jaw_yaw_offset_,
-          &base_from_camera,table_height_,&depth,jaw_depth_tolerance_);
+          &base_from_camera,table_height_,verify_depth?&depth:nullptr,jaw_depth_tolerance_);
       } catch (const dp::MarkersNotVisible &e) {
         // Partial visibility is not permission to ignore a visible jaw displacement.
         if (!tape_ && e.visible>0 && accepted.header.frame_id==base_) {
           const auto partial=dp::localise(cv_bridge::toCvShare(image,"bgr8")->image,model,layout_,
               marker_size_,1,reprojection_limit,&overlay,jaw_yaw_offset_,
-              &base_from_camera,table_height_,&depth,jaw_depth_tolerance_);
+              &base_from_camera,table_height_,verify_depth?&depth:nullptr,jaw_depth_tolerance_);
           const auto measured=base_from_camera*partial.camera_from_jaw;
           tf2::Transform previous;tf2::fromMsg(accepted.pose,previous);
           tf2::Matrix3x3 rotation(measured.rotation(0,0),measured.rotation(0,1),measured.rotation(0,2),
@@ -467,7 +471,8 @@ private:
       jaw_pub_->publish(message);
       status.state=status.TRACKING;status.marker_count=estimate.markers;
       status.inspection_ready=estimate.inspection_ready;
-      status.detail=estimate.inspection_ready?"Inspection geometry/depth validated":"Overview geometry acquired; close depth validation required";
+      status.detail=!verify_depth?"RGB/CAD localisation; depth verification OFF":
+          (estimate.inspection_ready?"Inspection geometry/depth validated":"Overview geometry acquired; close depth validation required");
       tracking_pub_->publish(status);
       const double delta=std::hypot(std::hypot(p.position.x-accepted.pose.position.x,
           p.position.y-accepted.pose.position.y),p.position.z-accepted.pose.position.z);
@@ -485,7 +490,7 @@ private:
 
       }
       const bool settled=scene_stable_ && accepted.header.frame_id==base_ && delta<.003 && angle<.02;
-      dp::draw_hud(overlay,settled ? (estimate.inspection_ready?"JAW INSPECTION | VALIDATED":"JAW OVERVIEW | ACQUIRED") : "JAW LOCALISATION | SETTLING",
+      dp::draw_hud(overlay,!verify_depth?"JAW RGB/CAD | DEPTH OFF":(settled ? (estimate.inspection_ready?"JAW INSPECTION | VALIDATED":"JAW OVERVIEW | ACQUIRED") : "JAW LOCALISATION | SETTLING"),
           tape_ ? cv::format("Edges %d/4 | fit %.2f mm | depth %d patches, bias %+.1f mm\nbase_link: X %.3f Y %.3f Z %.3f m",
               estimate.markers,estimate.geometry_error_m*1000,estimate.depth_support_markers,estimate.depth_bias_m*1000,
               p.position.x,p.position.y,p.position.z) :
@@ -521,6 +526,11 @@ private:
     cv::Mat diagnostic_overlay;
     std_msgs::msg::Header diagnostic_header;
     try {
+      // Snapshot this option for the whole action, including frame selection.
+      auto inspection_settings=settings_;
+      inspection_settings.depth_verification=get_parameter("depth_verification").as_bool();
+      const bool verify_depth=inspection_settings.depth_verification;
+      const bool use_reference=verify_depth && use_depth_reference_;
       uint64_t inspection_epoch;
       {
         std::lock_guard<std::mutex> result_lock(findings_mutex_);
@@ -532,7 +542,7 @@ private:
         throw std::runtime_error(
             "Live inspection requires verified jaw layout or allow_assumed_marker_layout");
       auto feedback = std::make_shared<Inspect::Feedback>();
-      feedback->phase = "WAITING_FOR_FRESH_RGBD";
+      feedback->phase = verify_depth?"WAITING_FOR_FRESH_RGBD":"WAITING_FOR_FRESH_RGB";
       handle->publish_feedback(feedback);
       const int64_t not_before = now().nanoseconds() + 200000000;
       std::vector<RgbdFrame> samples;
@@ -541,32 +551,32 @@ private:
         if(handle->get_goal()->region_id.empty() || id==handle->get_goal()->region_id)requested_teeth.push_back(id);
       if(requested_teeth.empty())throw std::runtime_error("No teeth match the requested region");
       auto scene_frames=requested_teeth;
-      if(use_depth_reference_)scene_frames.push_back(jaw_frame_);
+      if(use_reference)scene_frames.push_back(jaw_frame_);
       std::string waiting="Waiting for fresh synchronised RGB-D/CameraInfo";
       const auto deadline = std::chrono::steady_clock::now() + 6s;
       int64_t last_rgb=not_before-1,last_depth=not_before-1;
       while (rclcpp::ok() && std::chrono::steady_clock::now()<deadline &&
              !handle->is_canceling() && samples.size()<3) {
-        auto next=latest_rgbd(true,last_rgb,last_depth,scene_frames,&waiting);
+        auto next=latest_rgbd(true,last_rgb,last_depth,scene_frames,&waiting,verify_depth);
         if(!next.rgb){
           const std::string phase=waiting.rfind("Waiting for exposure-time TF",0)==0?
-              "WAITING_FOR_EXPOSURE_TIME_TF":"WAITING_FOR_FRESH_RGBD";
+              "WAITING_FOR_EXPOSURE_TIME_TF":(verify_depth?"WAITING_FOR_FRESH_RGBD":"WAITING_FOR_FRESH_RGB");
           if(feedback->phase!=phase){feedback->phase=phase;handle->publish_feedback(feedback);}
           std::unique_lock<std::mutex> lock(mutex_);
           cv_.wait_for(lock,50ms);continue;
         }
-        if(next.rgb->header.frame_id.empty() || next.depth->header.frame_id!=next.rgb->header.frame_id ||
+        if(next.rgb->header.frame_id.empty() || (next.depth && next.depth->header.frame_id!=next.rgb->header.frame_id) ||
            next.info->header.frame_id!=next.rgb->header.frame_id)
           throw std::runtime_error("Depth/CameraInfo must be registered to the colour optical frame");
         camera(next.info,next.rgb->width,next.rgb->height);
-        last_rgb=stamp(next.rgb->header);last_depth=stamp(next.depth->header);
+        last_rgb=stamp(next.rgb->header);if(next.depth)last_depth=stamp(next.depth->header);
         samples.push_back(next);
       }
       if(handle->is_canceling())throw std::runtime_error("Inspection cancelled");
       if(samples.size()!=3)
-        throw std::runtime_error("No three fresh synchronised RGB-D/CameraInfo frames received: "+
+        throw std::runtime_error(std::string(verify_depth?"No three fresh synchronised RGB-D/CameraInfo frames received: ":"No three fresh RGB/CameraInfo frames received: ")+
             std::to_string(samples.size())+"/3 exposure-time TF pairs; "+waiting);
-      feedback->phase="VALIDATING_STATIONARY_RGBD_BATCH";handle->publish_feedback(feedback);
+      feedback->phase=verify_depth?"VALIDATING_STATIONARY_RGBD_BATCH":"VALIDATING_STATIONARY_RGB_BATCH";handle->publish_feedback(feedback);
       const auto &reference=samples[1];
       const auto rgb=reference.rgb,depth=reference.depth;const auto info=reference.info;
       const auto model=camera(info,rgb->width,rgb->height);
@@ -585,9 +595,10 @@ private:
             throw std::runtime_error("Camera moved during inspection batch; settle before retrying");
         }
         colour_frames.push_back(cv_bridge::toCvShare(sample.rgb,"bgr8")->image.clone());
-        depth_frames.push_back(metric_depth(sample.depth));
+        if(verify_depth)depth_frames.push_back(metric_depth(sample.depth));
       }
-      const auto fused=dp::median_rgbd(colour_frames,depth_frames,settings_.depth_tolerance_m);
+      const auto fused=verify_depth?dp::median_rgbd(colour_frames,depth_frames,settings_.depth_tolerance_m):
+          std::make_pair(dp::median_rgb(colour_frames),cv::Mat());
       const auto &bgr=fused.first;const auto &depth_m=fused.second;
       if(!fresh(rgb->header))throw std::runtime_error("Fused RGB-D batch is stale");
       std::vector<dp::Tooth> teeth;
@@ -600,9 +611,9 @@ private:
       diagnostic_header = rgb->header;
       diagnostic_overlay = bgr.clone();
       dp::Transform camera_from_jaw;
-      if(use_depth_reference_)camera_from_jaw=reference_pose.inverse()*reference.base_from_scene.back();
-      auto measured = dp::inspect(bgr, depth_m, model, teeth, settings_, &diagnostic_overlay,
-          use_depth_reference_?&camera_from_jaw:nullptr);
+      if(use_reference)camera_from_jaw=reference_pose.inverse()*reference.base_from_scene.back();
+      auto measured = dp::inspect(bgr, depth_m, model, teeth, inspection_settings, &diagnostic_overlay,
+          use_reference?&camera_from_jaw:nullptr);
       if (!scene_stable_)
         throw std::runtime_error("Jaw tracking changed during inspection; findings discarded");
       const auto &base_from_camera = reference_pose;
@@ -647,9 +658,9 @@ private:
         label.text=finding.tooth_id+cv::format(" %.0f%%",finding.confidence*100.);
         markers.markers.push_back(label);
       }
-      dp::draw_hud(measured.overlay,id?"INSPECTION | STAIN FOUND":"INSPECTION | CLEAN",
-          cv::format("Teeth %zu | stains %u | 3-frame RGB-D | depth tol %.1f mm\nBase %+.1f mm (%d/4) | crowns %+.1f mm (%d) | depth targets %d | RGB clean %d | lag %.2f s",
-              teeth.size(),id,settings_.depth_tolerance_m*1000.,measured.depth_reference_bias_m*1000.,
+      dp::draw_hud(measured.overlay,!verify_depth?(id?"RGB/CAD | DEPTH OFF | STAIN FOUND":"RGB/CAD | DEPTH OFF | CLEAN"):(id?"INSPECTION | STAIN FOUND":"INSPECTION | CLEAN"),
+          cv::format("Teeth %zu | stains %u | 3-frame %s | depth tol %.1f mm\nBase %+.1f mm (%d/4) | crowns %+.1f mm (%d) | depth targets %d | RGB teeth %d | lag %.2f s",
+              teeth.size(),id,verify_depth?"RGB-D":"RGB/CAD",settings_.depth_tolerance_m*1000.,measured.depth_reference_bias_m*1000.,
               measured.depth_reference_patches,
               (measured.crown_depth_reference_teeth?measured.crown_depth_reference_bias_m:measured.depth_reference_bias_m)*1000.,
               measured.crown_depth_reference_teeth,measured.target_depth_teeth,measured.rgb_only_teeth,(now().nanoseconds()-stamp(rgb->header))/1e9),

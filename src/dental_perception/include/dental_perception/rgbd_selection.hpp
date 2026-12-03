@@ -15,7 +15,7 @@ struct Exposure {
   std::string frame;
   uint32_t width, height;
 };
-struct RgbdChoice { std::size_t rgb, depth; };
+struct RgbdChoice { std::size_t rgb; std::optional<std::size_t> depth; };
 
 // Shared C++ selection policy for localisation, inspection and cloud preview.
 // Callback must be nonblocking and check the EXACT exposure, never time zero.
@@ -25,8 +25,8 @@ inline std::optional<RgbdChoice> select_rgbd(
     const std::optional<Exposure> &info, int64_t now_ns,
     int64_t rgb_after, int64_t depth_after,
     const std::function<bool(const Exposure &)> &ready,
-    std::string &reason) {
-  reason="Waiting for fresh synchronised RGB-D/CameraInfo";
+    std::string &reason, bool require_depth=true) {
+  reason=require_depth?"Waiting for fresh synchronised RGB-D/CameraInfo":"Waiting for fresh RGB/CameraInfo";
   if(!info){reason="Waiting for CameraInfo";return std::nullopt;}
   auto fresh=[&](const Exposure &frame,int64_t after){
     const auto age=now_ns-frame.stamp_ns;
@@ -37,6 +37,14 @@ inline std::optional<RgbdChoice> select_rgbd(
   bool waiting_tf=false;
   for(auto i:colours){
     const auto &colour=rgb[i];if(!fresh(colour,rgb_after))continue;
+    if(!require_depth){
+      if(colour.frame.empty() || colour.frame!=info->frame || !colour.width || !colour.height ||
+         colour.width!=info->width || colour.height!=info->height){
+        reason="RGB/CameraInfo registration or resolution mismatch";continue;
+      }
+      if(ready && !ready(colour)){reason="Waiting for exposure-time TF";continue;}
+      return RgbdChoice{i,std::nullopt};
+    }
     std::vector<std::size_t> matches;
     for(std::size_t j=0;j<depth.size();++j){
       const auto &surface=depth[j];if(!fresh(surface,depth_after))continue;

@@ -86,6 +86,24 @@ TEST_F(InspectionTest, CleanNeedsValidSurfaceDepth) {
   depth.setTo(0);
   EXPECT_THROW(dp::inspect(rgb, depth, camera, teeth), std::runtime_error);
 }
+TEST_F(InspectionTest, RgbCadModeIgnoresMissingContradictoryAndUnstableDepth) {
+  dp::Settings settings;settings.depth_verification=false;
+  cv::rectangle(rgb,{158,118},{162,122},cv::Scalar(10,10,10),-1);
+  for(const auto &surface:{cv::Mat(),cv::Mat(depth.size(),CV_32F,cv::Scalar(.6)),depth}){
+    const auto found=dp::inspect(rgb,surface,camera,teeth,settings,nullptr,&jaw);
+    ASSERT_EQ(found.findings.size(),1u);EXPECT_EQ(found.findings[0].tooth_id,"tooth_01");
+    EXPECT_NEAR(found.findings[0].point[2],.3,1e-9);
+    EXPECT_EQ(found.target_depth_teeth,0);
+  }
+}
+TEST_F(InspectionTest, RgbCadModeRetainsRgbAmbiguityAndFieldOfViewChecks) {
+  dp::Settings settings;settings.depth_verification=false;
+  EXPECT_TRUE(dp::inspect(rgb,{},camera,teeth,settings).findings.empty());
+  cv::rectangle(rgb,{156,116},{160,124},cv::Scalar(100,100,100),-1);
+  EXPECT_THROW(dp::inspect(rgb,{},camera,teeth,settings),std::runtime_error);
+  teeth[0].camera_from_tooth.translation[0]=1.;
+  EXPECT_THROW(dp::inspect(rgb,{},camera,teeth,settings),std::runtime_error);
+}
 TEST_F(InspectionTest, BlackSpotHasMeasuredPositionNormalAndTooth) {
   cv::rectangle(rgb, {158, 118}, {162, 122}, cv::Scalar(10, 10, 10), -1);
   auto result = dp::inspect(rgb, depth, camera, teeth);

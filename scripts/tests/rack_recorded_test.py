@@ -27,13 +27,14 @@ from dental_perception.rack_node import RackPerception,overlay_message
 from dental_perception.rack_geometry import quaternion
 
 
-def replay(path,net,occupancy,output,extension=0.,method='yolo',expect_fine=True):
+def replay(path,net,occupancy,output,extension=0.,method='yolo',expect_fine=True,depth_verification=True):
     with np.load(path) as saved:
         data={key:saved[key] for key in ['image','depth','k','d','base']}
     bgr,depth=data['image'],data['depth']
     assert bgr.shape[:2]==depth.shape and bgr.dtype==np.uint8
     node=RackPerception.__new__(RackPerception)
     node.mode=method;node.side=640;node.net=net;node.bridge=CvBridge()
+    node.get_parameter=lambda _:S(value=depth_verification)
     node.table_z=0.;node.clearance=.003;node.attachment='detached' if occupancy=='parked' else 'attached'
     node.extension=extension
     node.search_centre=None;node.detector_rotation=0;node.last=0;node.warned=0

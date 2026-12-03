@@ -329,6 +329,7 @@ def main():
     parser.add_argument("--moveit", action="store_true")
     parser.add_argument("--domain-id",type=int,default=96,help="Isolated test domain (default 96); must contain no other nodes")
     parser.add_argument("--tool-return", action="store_true", help="Full persistent-blemish cycle then R11 deposit/release on fake hardware")
+    parser.add_argument("--rgb-only",action="store_true",help="Verify full tool-return workflow with depth verification disabled and no depth stream")
     parser.add_argument("--procedures",action="store_true",help="Switch all three operator-prepared procedures without restarting fake hardware")
     parser.add_argument("--repeat-cycles",action="store_true",help="Verify the fixed three-second overview pause, automatic repeat and cancellation on fake hardware")
     parser.add_argument("--cancel-cycle",action="store_true",help="SIGINT the send_goal client during real fake-controller motion")
@@ -344,6 +345,7 @@ def main():
     if args.tool_return and (not args.moveit or args.execution_disabled):
         parser.error("--tool-return requires --moveit with fake execution")
     if args.procedures and not args.tool_return:parser.error('--procedures requires --tool-return')
+    if args.rgb_only and not args.tool_return:parser.error('--rgb-only requires --tool-return')
     if args.repeat_cycles and not args.tool_return:parser.error('--repeat-cycles requires --tool-return')
     if args.cancel_cycle and (not args.moveit or args.execution_disabled):parser.error('--cancel-cycle requires executing fake MoveIt')
     if args.execution_disabled and not args.moveit:
@@ -388,6 +390,7 @@ def main():
         rclpy.shutdown()
         raise RuntimeError(f"Domain {args.domain_id} already contains nodes; no test started: {other_nodes}")
     node = Fixture(args.moveit)
+    if args.rgb_only:node.send_depth=False
     all_markers=node.markers[:]
     if not args.moveit:node.markers=all_markers[:2]
     executor = MultiThreadedExecutor(num_threads=6)
@@ -415,6 +418,7 @@ def main():
                 options=["treatment_mode:=brush","brushing_config:="+str(config_path)]
             if args.rehearsal:options=["treatment_mode:=brush_rehearsal"]
             if args.tool_return:options += ["enable_tool_return:=true"]
+            if args.rgb_only:options += ["depth_verification:=false"]
             if args.repeat_cycles:options += ["repeat_cycles:=true"]
             if args.fixture_mat:
                 profile=yaml.safe_load((DESCRIPTION/"config/workcell.sim.yaml").read_text())

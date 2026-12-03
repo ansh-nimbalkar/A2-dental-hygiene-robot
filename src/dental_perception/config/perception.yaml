@@ -7,6 +7,7 @@
 # Encoded marker faces sit 3 mm above the table on the black mounting disks.
 perception:
   ros__parameters:
+    depth_verification: true  # False: RGB/CAD mode; camera/TF, geometry and motion checks stay active.
     jaw_tape_layout_verified: false  # Set after checking edge projections and crown alignment on this setup.
     marker_layout_verified: false
     allow_assumed_marker_layout: true

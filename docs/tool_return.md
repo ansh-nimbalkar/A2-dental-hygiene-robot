@@ -1150,6 +1150,50 @@ cancels immediately using the established stop/recovery behaviour. Enabling
 repeat again requires a new explicit RunCycle goal. Changing treatment mode
 while armed stops repeat; send a new goal for the new treatment mode.
 
+### Optional RGB/CAD mode without depth rejection
+
+`depth_verification` defaults to `true`, preserving the tested depth checks.
+For the coloured-edge workflow, add `depth_verification:=false` to the existing
+`dental_bringup` real/fake workflow launch (or the `dental_demo_launch` shortcut).
+This forwards the same option to jaw/teeth and rack perception. Restart updated
+nodes once with the tool parked before using the new option.
+
+While idle, the installed nodes can also switch without relaunching:
+
+```bash
+ros2 param set /perception depth_verification false
+ros2 param set /rack_perception depth_verification false
+```
+
+Set both back to `true` to restore validation. Inspection snapshots its mode at
+action start, so change modes before sending a cycle. In RGB/CAD mode:
+
+- Jaw and tooth inspection need fresh RGB/CameraInfo and RGB image-time robot
+  transforms, not a depth stream, depth timestamp or RGB/depth synchronisation.
+- Keyed jaw edges, white base support, table height, stability and close-view
+  geometry still apply; depth no longer gates inspection readiness.
+- RGB stains intersect the existing tooth CAD planes. Missing, inconsistent or
+  contradictory base/crown/stain depth cannot reject the inspection or move TCPs.
+- Rack coloured-edge poses retain colour/CAD geometry, orientation and stability
+  checks; depth cannot veto an accepted fit. Legacy YOLO remains depth-dependent.
+- The original depth stream/cloud remains available for RViz when present.
+  Overlays identify `DEPTH OFF`; no depth is fabricated or filled.
+
+Camera/robot calibration, fixed support heights, crown boundaries, collision and
+joint checks, docking heights, brush offsets and cancellation are unchanged.
+This mode trusts calibrated RGB/CAD geometry instead of independently checking
+its height with depth. A genuine **RGB exposure-time TF** failure still prevents
+localisation: it is not a depth error, and using the latest transform while the
+wrist moves would misplace the fixtures. Existing selection of an earlier fresh
+image with an available exact TF remains active.
+
+Offline full-cycle check with no published depth images:
+
+```bash
+/usr/bin/python3 scripts/tests/perception_workflow.py \
+  --moveit --tool-return --brushing --rgb-only --domain-id 97
+```
+
 ### Brush heading follows the individual tooth
 
 `/supervisor` parameter `align_brush_to_tooth` defaults to `false`, preserving

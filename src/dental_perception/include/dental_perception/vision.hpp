@@ -55,7 +55,7 @@ cv::Mat tape_colour_mask(const cv::Mat &image, const cv::Scalar &low,
 // observed edges; independent depth determines close-view inspection readiness.
 JawEstimate localise_jaw_edges(const cv::Mat &image, const cv::Mat &depth, const Camera &camera,
                                const Transform &base_from_camera, double support_height_m,
-                               const TapeColours &colours, cv::Mat &overlay);
+                               const TapeColours &colours, cv::Mat &overlay, bool depth_verification=true);
 struct Tooth {
   std::string id;
   Transform camera_from_tooth;
@@ -84,12 +84,14 @@ struct Settings {
   int minimum_depth_pixels = 6;
   int minimum_blob_pixels = 3;
   double black_threshold = 70;
+  bool depth_verification = true;
 };
 // Three distinct, registered observations. Invalid depth requires a valid majority;
 // persistent surface bias is deliberately preserved for the existing depth gate.
 std::pair<cv::Mat,cv::Mat> median_rgbd(const std::vector<cv::Mat> &rgb,
                                       const std::vector<cv::Mat> &depth,
                                       double maximum_spread_m=.004);
+cv::Mat median_rgb(const std::vector<cv::Mat> &rgb);
 // Diagnostic geometry and its original colour-image pixels. Never modifies depth.
 std::vector<cv::Point3f> depth_cloud_points(const cv::Mat &depth_m,
                                           const Camera &camera,int stride=1,

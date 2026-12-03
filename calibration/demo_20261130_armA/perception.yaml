@@ -1,0 +1,64 @@
+perception:
+  ros__parameters:
+    depth_verification: true
+    jaw_tape_layout_verified: true
+    marker_layout_verified: false
+    allow_assumed_marker_layout: true
+    marker_size_m: 0.056
+    marker_ids:
+    - 0
+    - 1
+    - 2
+    - 3
+    marker_positions_m:
+    - 0.0465
+    - 0.06835
+    - 0.003
+    - 0.0465
+    - -0.06835
+    - 0.003
+    - -0.0465
+    - 0.06835
+    - 0.003
+    - -0.0465
+    - -0.06835
+    - 0.003
+    marker_yaws_rad:
+    - 3.141592653589793
+    - 3.141592653589793
+    - 3.141592653589793
+    - 3.141592653589793
+    jaw_yaw_offset_rad: 3.141592653589793
+    constrain_jaw_to_table: true
+    jaw_table_height_m: 0.0
+    minimum_markers: 3
+    maximum_reprojection_px: 4.0
+    reprojection_reference_focal_px: 607.65
+    jaw_depth_tolerance_m: 0.01
+    rgb_topic: /camera/camera/color/image_raw
+    depth_topic: /camera/camera/aligned_depth_to_color/image_raw
+    camera_info_topic: /camera/camera/color/camera_info
+    crown_margin_m: 0.0004
+    depth_tolerance_m: 0.004
+    black_threshold: 70.0
+supervisor:
+  ros__parameters:
+    inspection_height_m: 0.35
+    inspection_settle_s: 1.0
+    approach_distance_m: 0.06
+    noncontact_gap_m: 0.01
+    maximum_attempts: 3
+    align_brush_to_tooth: false
+    wrist_optical_frame: camera_color_optical_frame
+    overview_position_m:
+    - 0.523924
+    - 0.236293
+    - 0.571897
+    overview_orientation_xyzw:
+    - -0.707492028
+    - 0.70672129
+    - 5.2917e-05
+    - 0.000214681
+    overview_mount_frame: camera_link
+    overview_mount_azimuth_rad: 0.228345
+    overview_settle_s: 1.0

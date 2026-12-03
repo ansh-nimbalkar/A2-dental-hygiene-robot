@@ -74,6 +74,7 @@ class RackPerception(Node):
         super().__init__('rack_perception');cv2.setNumThreads(1)
         self.sensor_group=ReentrantCallbackGroup()
         self.mode=self.declare_parameter('rack_pose_mode','colour_edges').value
+        self.declare_parameter('depth_verification',True)
         self.model=self.declare_parameter('rack_model','').value
         self.table_z=self.declare_parameter('table_height_m',0.).value
         self.side=self.declare_parameter('input_size',640).value
@@ -156,6 +157,7 @@ class RackPerception(Node):
         image=None;coarse_valid=False;expected_overview=False;observed_edges=None
         started=time.monotonic()
         colour_mode=self.mode=='colour_edges'
+        verify_depth=not colour_mode or bool(self.get_parameter('depth_verification').value)
         try:
             if self.mode=='yolo' and self.net is None:raise ValueError('Set rack_model to the trained five-keypoint YOLOv8 ONNX file')
             colour,depth,tf=ready_rgbd(self.rgb,self.depth,self.info,self.buf,self.get_clock().now().nanoseconds,self.last,require_depth=not colour_mode)
@@ -167,7 +169,7 @@ class RackPerception(Node):
             base=from_transform(tf.transform)
             if self.info.width!=w or self.info.height!=h:raise ValueError('Rack RGB and CameraInfo resolutions must match')
             metric=None
-            if depth is not None and depth.encoding in ('16UC1','32FC1'):
+            if verify_depth and depth is not None and depth.encoding in ('16UC1','32FC1'):
                 metric=self.bridge.imgmsg_to_cv2(depth).astype(np.float32)
                 if depth.encoding=='16UC1':metric*=.001
                 if metric.shape!=image.shape[:2]:metric=None
@@ -185,8 +187,9 @@ class RackPerception(Node):
                 # vetoes fine acquisition while allowing a better survey view.
                 self.publish_pose(self.coarse_pub,landmark_pose,colour,.02);coarse_valid=True
                 self.draw_geometry(image,landmark_pose,pixels,scores,k,d,base,self.attachment=='detached',colour=(60,210,255),observed_edges=observed_edges)
-                depth_status=verify_colour_depth(metric,pixels,k,d,base,self.table_z+self.cad[0,2],
+                depth_status=(verify_colour_depth(metric,pixels,k,d,base,self.table_z+self.cad[0,2],
                     self.edge_settings['strip_width_m'],sample_label='edges')
+                    if verify_depth else 'DEPTH OFF | RGB/CAD')
             elif seed is None:
                 # One inference per fresh frame. Search camera headings on a
                 # miss, then retain the successful heading for stable tracking.

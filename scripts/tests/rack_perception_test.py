@@ -16,6 +16,19 @@ from dental_perception.rack_node import RackPerception,overlay_message,ready_rgb
 
 
 class RackOverlayTest(unittest.TestCase):
+    def test_disabled_depth_verification_accepts_contradiction_without_changing_colour_pose(self):
+        import tempfile
+        from rack_edges_test import RackEdgesTest
+        from rack_recorded_test import replay
+        fixture=RackEdgesTest();fixture.setUp()
+        image=fixture.render()
+        with tempfile.TemporaryDirectory(prefix='dental-rgb-rack-') as directory:
+            path=Path(directory)/'rgb_rack.npz'
+            np.savez_compressed(path,image=image,depth=np.full(image.shape[:2],.9,np.float32),
+                                k=fixture.k,d=fixture.d,base=fixture.base)
+            report=replay(path,None,'empty',Path(directory),extension=.0056,method='colour_edges',depth_verification=False)
+        self.assertTrue(report['fine']);self.assertTrue(report['blank_rgb_rejected']);self.assertTrue(report['stale_rejected'])
+        self.assertLess(np.linalg.norm(np.array(report['position_m'])-fixture.pose[:3,3]),.002)
     def test_colour_production_callback_without_a_yolo_model(self):
         import tempfile
         from rack_edges_test import RackEdgesTest
@@ -89,6 +102,17 @@ class RackTimingTest(unittest.TestCase):
         buffer.lookup_transform.side_effect=ValueError('future extrapolation')
         with self.assertRaisesRegex(ValueError,'exposure-time robot TF'):
             ready_rgbd([frame],[frame],frame,buffer,11_000_000_000,0)
+        with self.assertRaisesRegex(ValueError,'exposure-time robot TF'):
+            ready_rgbd([frame],[],frame,buffer,11_000_000_000,0,require_depth=False)
+    def test_rgb_only_uses_earlier_fresh_exact_tf_instead_of_future_or_latest(self):
+        frames=[self.frame(x) for x in [10_800_000_000,10_900_000_000]];buffer=Mock()
+        def lookup(parent,child,time):
+            self.assertNotEqual(time.nanoseconds,0)
+            if time.nanoseconds>10_800_000_000:raise ValueError('future extrapolation')
+            return 'captured RGB transform'
+        buffer.lookup_transform.side_effect=lookup
+        rgb,depth,tf=ready_rgbd(frames,[],frames[0],buffer,11_000_000_000,0,require_depth=False)
+        self.assertIs(rgb,frames[0]);self.assertIsNone(depth);self.assertEqual(tf,'captured RGB transform')
     def test_old_rgb_or_repeated_exposure_cannot_be_reused(self):
         frame=self.frame(10_000_000_000);buffer=Mock()
         for now,after in [(11_000_000_000,0),(10_100_000_000,10_000_000_000)]:

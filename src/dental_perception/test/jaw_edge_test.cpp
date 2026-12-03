@@ -75,6 +75,17 @@ TEST_F(JawEdgesTest, CloseDepthBiasIsDiagnosticAndDoesNotFloatJaw) {
   const auto e=solve();EXPECT_TRUE(e.inspection_ready);EXPECT_GE(e.depth_support_markers,3);
   EXPECT_NEAR(e.depth_bias_m,.006,.0001);
 }
+TEST_F(JawEdgesTest, RgbCadModeNeedsNoDepthButRetainsMeasuredColourGeometry) {
+  base.translation[2]=.40;render();
+  const auto result=dp::localise_jaw_edges(image,{},cam,base,0.,{},overlay,false);
+  EXPECT_TRUE(result.inspection_ready);EXPECT_EQ(result.depth_support_markers,0);
+  EXPECT_LT(cv::norm((base*result.camera_from_jaw).translation-jaw.translation),.002);
+  depth.setTo(.8);
+  const auto contradictory=dp::localise_jaw_edges(image,depth,cam,base,0.,{},overlay,false);
+  EXPECT_TRUE(contradictory.inspection_ready);
+  render(.7,-1,false);
+  EXPECT_THROW(dp::localise_jaw_edges(image,{},cam,base,0.,{},overlay,false),dp::MarkersNotVisible);
+}
 TEST_F(JawEdgesTest, OneBadReferenceDoesNotBlockCloseValidation) {
   base.translation[2]=.40;render();
   const auto p=(base.inverse()*jaw).point({-.075,0,.005});

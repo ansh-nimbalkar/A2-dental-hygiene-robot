@@ -19,6 +19,7 @@ def _setup(context):
         parameters.append({k: v for k, v in rack["colour_features"].items() if "_hsv_" in k})
     parameters.append({"jaw_localization": method, "robot_mode": LaunchConfiguration("robot_mode").perform(context),
                        "reliable_images": ParameterValue(LaunchConfiguration("reliable_images"), value_type=bool),
+                       "depth_verification": ParameterValue(LaunchConfiguration("depth_verification"), value_type=bool),
                        "jaw_table_height_m": float(LaunchConfiguration("table_height_m").perform(context))})
     return [
         Node(package="dental_perception", executable="perception_node", output="screen", parameters=parameters),
@@ -32,6 +33,7 @@ def generate_launch_description():
         DeclareLaunchArgument("jaw_localization", default_value="colour_edges", choices=["colour_edges", "aruco"]),
         DeclareLaunchArgument("rack_config", default_value=str(Path(get_package_share_directory("dental_description"))/"config/rack.yaml")),
         DeclareLaunchArgument("robot_mode", default_value="real", choices=["real", "fake"]),
+        DeclareLaunchArgument("depth_verification", default_value="true", choices=["true", "false"]),
         DeclareLaunchArgument("launch_target_manager", default_value="true", choices=["true", "false"],
                               description="False restarts perception against an existing target manager"),
         DeclareLaunchArgument("reliable_images", default_value="false", choices=["true", "false"],

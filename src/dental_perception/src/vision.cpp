@@ -63,6 +63,16 @@ bool distributed_surface(const std::vector<SurfaceSample> &samples,double half) 
          cv::pointPolygonTest(hull,{0,0},true)>=-.0001;
 }
 } // namespace
+cv::Mat median_rgb(const std::vector<cv::Mat> &rgb) {
+  if(rgb.size()!=3 || rgb[0].empty())throw std::runtime_error("RGB fusion requires three observations");
+  for(const auto &image:rgb)
+    if(image.type()!=CV_8UC3 || image.size()!=rgb[0].size())
+      throw std::runtime_error("RGB fusion image sizes/types disagree");
+  cv::Mat image,upper;
+  cv::min(rgb[0],rgb[1],image);cv::max(rgb[0],rgb[1],upper);
+  cv::min(upper,rgb[2],upper);cv::max(image,upper,image);
+  return image;
+}
 std::pair<cv::Mat,cv::Mat> median_rgbd(const std::vector<cv::Mat> &rgb,
                                       const std::vector<cv::Mat> &depth,double maximum_spread_m) {
   if(rgb.size()!=3 || depth.size()!=3 || rgb[0].empty() ||
@@ -74,9 +84,7 @@ std::pair<cv::Mat,cv::Mat> median_rgbd(const std::vector<cv::Mat> &rgb,
       throw std::runtime_error("RGB-D fusion image sizes/types disagree");
   // OpenCV min/max use vectorised image operations; keep the per-pixel depth
   // majority check scalar without repeated Mat::at or per-channel access.
-  cv::Mat image,upper,surface(rgb[0].size(),CV_32FC1,cv::Scalar(0));
-  cv::min(rgb[0],rgb[1],image);cv::max(rgb[0],rgb[1],upper);
-  cv::min(upper,rgb[2],upper);cv::max(image,upper,image);
+  cv::Mat image=median_rgb(rgb),surface(rgb[0].size(),CV_32FC1,cv::Scalar(0));
   for(int y=0;y<image.rows;++y){
     const auto *a=depth[0].ptr<float>(y),*b=depth[1].ptr<float>(y),*c=depth[2].ptr<float>(y);
     auto *out=surface.ptr<float>(y);
@@ -342,8 +350,8 @@ Inspection inspect(const cv::Mat &bgr, const cv::Mat &depth,
                    const Settings &s, cv::Mat *diagnostic_overlay,
                    const Transform *camera_from_jaw) {
   camera.validate();
-  if (bgr.type() != CV_8UC3 || depth.type() != CV_32FC1 ||
-      bgr.size() != depth.size() || bgr.cols != camera.width ||
+  if (bgr.type() != CV_8UC3 || (s.depth_verification &&
+      (depth.type() != CV_32FC1 || bgr.size() != depth.size())) || bgr.cols != camera.width ||
       bgr.rows != camera.height || teeth.empty())
     throw std::runtime_error(
         "RGB/depth/intrinsics are not registered or no teeth requested");
@@ -409,7 +417,7 @@ Inspection inspect(const cv::Mat &bgr, const cv::Mat &depth,
   }
   if (diagnostic_overlay)
     *diagnostic_overlay = result.overlay;
-  if(camera_from_jaw){
+  if(camera_from_jaw && s.depth_verification){
     // Independent flat regions verified against the v12 CAD: base top Z=5 mm.
     // Estimate a shared normal-depth datum, never an arbitrary tooth correction.
     // Raw cloud and TF remain unchanged so hand-eye errors stay visible in RViz.
@@ -473,7 +481,7 @@ Inspection inspect(const cv::Mat &bgr, const cv::Mat &depth,
   // Cache only observed bright-pixel measurements. No depth hole filling,
   // per-tooth pose adjustment or camera calibration correction is performed.
   std::vector<CrownDepth> crown_depth(teeth.size());
-  for(std::size_t i=0;i<teeth.size();++i){
+  if(s.depth_verification)for(std::size_t i=0;i<teeth.size();++i){
     const auto &t=teeth[i].camera_from_tooth;const auto inv=t.inverse();
     const auto normal=t.rotation*cv::Vec3d(0,0,1);
     const auto bounds=cv::boundingRect(crown_polygons[i]);
@@ -486,7 +494,7 @@ Inspection inspect(const cv::Mat &bgr, const cv::Mat &depth,
     }
   }
   double surface_reference=result.depth_reference_bias_m;
-  if(camera_from_jaw && teeth.size()>=3){
+  if(s.depth_verification && camera_from_jaw && teeth.size()>=3){
     // Thin raised crowns can have a different stereo bias from the wide base.
     // A majority of separated, independently measured crowns may establish one
     // shared datum. Its bounded difference from the base must still distinguish
@@ -575,14 +583,18 @@ Inspection inspect(const cv::Mat &bgr, const cv::Mat &depth,
                                  "; gray region has no reliable black core");
       stains.push_back(c);
     }
-    if(camera_from_jaw && stains.empty()){
+    if((camera_from_jaw || !s.depth_verification) && stains.empty()){
       ++result.rgb_only_teeth;
       continue;
     }
-    double tooth_reference=surface_reference;
-    std::vector<double> residuals, valid_offsets;
+    if(!s.depth_verification)++result.rgb_only_teeth;
+    double tooth_reference=surface_reference,offset=0.;
+    int reference_pixels=0;
+    std::vector<double> residuals;
+    if(s.depth_verification){
+    std::vector<double> valid_offsets;
     std::vector<SurfaceSample> support;
-    const auto &measured=crown_depth[i];const int reference_pixels=measured.bright_pixels;
+    const auto &measured=crown_depth[i];reference_pixels=measured.bright_pixels;
     // Differential stereo bias need not be identical on every crown. Choose
     // the closer independently established datum using this tooth's median,
     // without fitting a new datum or displacing the CAD target.
@@ -634,7 +646,7 @@ Inspection inspect(const cv::Mat &bgr, const cv::Mat &depth,
                                    surface_reference*1000.,result.crown_depth_reference_teeth,
                                    camera_from_jaw?"enabled":"disabled"));
     }
-    const double offset = median(residuals);
+    offset = median(residuals);
     std::vector<double> deviation;
     for (double v : residuals)
       deviation.push_back(std::abs(v - offset));
@@ -649,6 +661,7 @@ Inspection inspect(const cv::Mat &bgr, const cv::Mat &depth,
     // Blue dots are actual accepted bright-pixel depth, not interpolated cloud.
     for(std::size_t j=0;j<support.size();j+=std::max<std::size_t>(1,support.size()/32))
       cv::circle(result.overlay,support[j].pixel,1,cv::Scalar(255,200,40),-1);
+    }
     // Hysteresis: grow a gray stain body only when it contains several truly
     // black pixels. A fragmented core must not disappear into a clean result.
     for (int c : stains) {
@@ -663,18 +676,20 @@ Inspection inspect(const cv::Mat &bgr, const cv::Mat &depth,
       // Referenced depth validates their presence; it must not jitter a brush
       // target above/below that surface. Legacy unreferenced inspection still
       // uses its measured plane.
-      const double distance = (n.dot(t.translation) + (camera_from_jaw?0.:offset)) / denominator;
+      const double distance = (n.dot(t.translation) + (camera_from_jaw || !s.depth_verification?0.:offset)) / denominator;
       const cv::Vec3d point = direction * distance;
       auto local = inv.point(point);
       if (distance <= 0 || std::abs(local[0]) > s.crown_half_size_m ||
           std::abs(local[1]) > s.crown_half_size_m)
         throw std::runtime_error(
             "Blemish does not intersect its tooth surface");
+      if(s.depth_verification){
       const double z = depth.at<float>(cvRound(pixel.y), cvRound(pixel.x));
       if (std::isfinite(z) && z > 0 &&
           std::abs(n.dot(direction*z-t.translation)-tooth_reference-offset) > s.depth_tolerance_m+depth_boundary_epsilon_m)
         throw std::runtime_error(
             "Blemish depth contradicts the measured tooth plane");
+      }
       const double mean = cv::mean(gray_region, component)[0];
       const double confidence =
           std::clamp(.70 + .20 * (white - mean) / white +

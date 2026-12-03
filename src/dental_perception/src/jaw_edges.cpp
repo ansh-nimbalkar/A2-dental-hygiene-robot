@@ -94,7 +94,7 @@ bool key_supported(const cv::Mat &mask,const Transform &pose,double z,const Came
 // Flat reference patches stay clear of the perimeter and crowns. A coherent
 // common stereo bias is reported, never applied to the grounded TF or depth.
 void validate_depth(JawEstimate &estimate,const cv::Mat &image,const cv::Mat &depth,
-                    const Camera &cam,const Transform &base,const Transform &pose) {
+                    const Camera &cam,const Transform &base,const Transform &pose,bool depth_verification) {
   const bool close=base.translation[2]-pose.translation[2]<=.50;
   const std::vector<cv::Point2d> references{{-.075,0},{.075,0},{-.030,-.014},{.030,-.014}};
   std::vector<cv::Point2d> world_refs;for(const auto &p:references)world_refs.push_back(world(pose,p));
@@ -108,7 +108,8 @@ void validate_depth(JawEstimate &estimate,const cv::Mat &image,const cv::Mat &de
     for(int y=roi.y;y<roi.br().y;++y)for(int x=roi.x;x<roi.br().x;++x) {
       const auto c=lab.at<cv::Vec3b>(y,x);
       if(c[0]<65 || c[2]>134 || std::hypot(c[1]-128,c[2]-128)>48)continue;
-      ++plastic;const double z=depth.at<float>(y,x);
+      ++plastic;if(!depth_verification)continue;
+      const double z=depth.at<float>(y,x);
       if(std::isfinite(z)&&z>.1&&z<2.){selected.emplace_back(x,y);ranges.push_back(z);}
     }
     if(plastic>=.6*roi.area())++white;
@@ -122,6 +123,7 @@ void validate_depth(JawEstimate &estimate,const cv::Mat &image,const cv::Mat &de
     if(quantile(residuals)<(close?.003:.006))offsets.push_back(mid);
   }
   if(white<3)throw std::runtime_error("Jaw edges: insufficient white base support inside outline");
+  if(!depth_verification){estimate.inspection_ready=close;return;}
   std::vector<double> best;
   for(double centre:offsets) {
     std::vector<double> group;for(double value:offsets)if(std::abs(value-centre)<=(close?.004:.010)+1e-6)group.push_back(value);
@@ -161,9 +163,9 @@ cv::Mat tape_colour_mask(const cv::Mat &image,const cv::Scalar &low,
 
 JawEstimate localise_jaw_edges(const cv::Mat &image,const cv::Mat &depth,const Camera &cam,
                                const Transform &base,double support_z,const TapeColours &colours,
-                               cv::Mat &overlay) {
+                               cv::Mat &overlay,bool depth_verification) {
   cam.validate();overlay=image.clone();
-  if(image.type()!=CV_8UC3 || depth.type()!=CV_32FC1 || image.size()!=depth.size() ||
+  if(image.type()!=CV_8UC3 || (depth_verification && (depth.type()!=CV_32FC1 || image.size()!=depth.size())) ||
       image.size()!=cv::Size(cam.width,cam.height) || !std::isfinite(support_z) || base.translation[2]<=support_z+.1)
     throw std::runtime_error("Jaw edges require aligned RGB-D and calibrated support/camera");
   auto orange=tape_colour_mask(image,colours.orange_low,colours.orange_high,false);
@@ -242,7 +244,7 @@ JawEstimate localise_jaw_edges(const cv::Mat &image,const cv::Mat &depth,const C
   JawEstimate estimate;estimate.camera_from_jaw=base.inverse()*fit.pose;
   estimate.reprojection_px=fit.rms*std::min(cam.k(0,0),cam.k(1,1))/estimate.camera_from_jaw.translation[2];
   estimate.markers=fit.count;estimate.geometry_error_m=fit.rms;
-  validate_depth(estimate,image,depth,cam,base,fit.pose);
+  validate_depth(estimate,image,depth,cam,base,fit.pose,depth_verification);
   std::vector<cv::Point2d> measured;for(const auto &p:fit.points)measured.push_back(p.world);
   for(const auto &p:project(measured,support_z+top,cam,base))cv::circle(overlay,p,2,{0,255,80},-1);
   std::vector<cv::Point2d> outline;

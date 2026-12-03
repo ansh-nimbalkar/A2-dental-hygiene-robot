@@ -71,3 +71,21 @@ TEST(RgbdSelection, LatchedFactoryCameraInfoCanKeepItsOriginalTimestamp) {
   auto rgb=frame(10900000000),info=frame(0);std::string reason;
   EXPECT_TRUE(dp::select_rgbd({rgb},{rgb},info,now,0,0,{},reason));
 }
+TEST(RgbdSelection, RgbOnlyIgnoresMissingBadAndDelayedDepthAndItsTf) {
+  const auto rgb=frame(10900000000);auto depth=frame(10920000000);depth.frame="bad_depth";
+  std::string reason;std::vector<int64_t> looked_up;
+  auto ready=[&](const auto &e){looked_up.push_back(e.stamp_ns);return e.stamp_ns==rgb.stamp_ns;};
+  for(const auto &depths:{std::vector<dp::Exposure>{},std::vector<dp::Exposure>{depth}}){
+    auto choice=dp::select_rgbd({rgb},depths,rgb,now,0,0,ready,reason,false);
+    ASSERT_TRUE(choice);EXPECT_FALSE(choice->depth);EXPECT_EQ(choice->rgb,0u);
+  }
+  for(auto time:looked_up)EXPECT_EQ(time,rgb.stamp_ns);
+}
+TEST(RgbdSelection, RgbOnlyStillRequiresFreshRegisteredRgbAndExposureTf) {
+  auto rgb=frame(10900000000);std::string reason;
+  EXPECT_FALSE(dp::select_rgbd({rgb},{},rgb,now,0,0,[](const auto&){return false;},reason,false));
+  EXPECT_EQ(reason,"Waiting for exposure-time TF");
+  auto wrong=rgb;wrong.width=320;
+  EXPECT_FALSE(dp::select_rgbd({rgb},{},wrong,now,0,0,{},reason,false));
+  EXPECT_FALSE(dp::select_rgbd({rgb},{},rgb,now+1000000000,0,0,{},reason,false));
+}
