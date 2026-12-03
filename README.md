@@ -402,6 +402,6 @@ A2-dental-hygiene-robot/
 The [`src/`](src/) directory contains the nine ROS 2 packages responsible for perception, target selection, supervision, motion planning, tool control, workcell modelling, robot description, interfaces and system launch. The [`calibration/`](calibration/) directory stores robot-specific calibration and workcell configuration files. The [`docs/`](docs/) directory contains CAD models, engineering diagrams and operating procedures. The [`firmware/`](firmware/) directory contains the microcontroller code for servo operation. The [`scripts/`](scripts/) directory provides setup, CAD processing and regression-testing utilities, while [`runs/`](runs/) contains recorded pose-prediction outputs. The root `README.md` describes the system and provides instructions for reproducing its operation.
 
 
-
+## References and Acknowledgements
 
 
