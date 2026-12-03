@@ -121,9 +121,21 @@ flowchart LR
     %% MoveIt action servers and the non-ROS servo connection.
     MOT <==>|"/move_action<br/>/execute_trajectory"| MOVEIT
     TOOL <-->|"USB serial: 9600 baud"| TEENSY
+
+    classDef sense fill:#E0F2FE,stroke:#0369A1,stroke-width:2px,color:#0C4A6E
+    classDef plan fill:#EDE9FE,stroke:#6D28D9,stroke-width:2px,color:#3B0764
+    classDef act fill:#FFEDD5,stroke:#C2410C,stroke-width:2px,color:#7C2D12
+    classDef ext fill:#F8FAFC,stroke:#64748B,stroke-width:1.5px,stroke-dasharray:5 3,color:#1E293B
+    class PERC,RACKP,WC sense
+    class SUP,TGT,RACKM plan
+    class MOT,TOOL act
+    class CAM,OP,MOVEIT,TEENSY ext
+    style VISION fill:#0369A10D,stroke:#0369A1,stroke-dasharray:6 4
+    style COORD fill:#6D28D90D,stroke:#6D28D9,stroke-dasharray:6 4
+    style EXEC fill:#C2410C0D,stroke:#C2410C,stroke-dasharray:6 4
 ```
 
-Solid: topics. Thick: actions. Dotted: services.
+Solid: topics. Thick: actions. Dotted: services. Colour: blue perception, violet coordination, orange motion and actuation, grey dashed external.
 
 ### 2.2 Package-Level Architecture
 
@@ -160,13 +172,25 @@ flowchart TD
     SUP <-->|"Pick / return tool"| TOOL
     SUP <-->|"MoveToPose<br/>TreatTarget"| MOT
     TOOL -->|"Rack approach<br/>& insertion moves"| MOT
+
+    classDef sense fill:#E0F2FE,stroke:#0369A1,stroke-width:2px,color:#0C4A6E
+    classDef plan fill:#EDE9FE,stroke:#6D28D9,stroke-width:2px,color:#3B0764
+    classDef act fill:#FFEDD5,stroke:#C2410C,stroke-width:2px,color:#7C2D12
+    classDef ext fill:#F8FAFC,stroke:#64748B,stroke-width:1.5px,stroke-dasharray:5 3,color:#1E293B
+    classDef shared fill:#F1F5F9,stroke:#475569,stroke-width:1.5px,color:#1E293B
+    class PERC,WC sense
+    class SUP,TGT plan
+    class MOT,TOOL act
+    class BRINGUP,IFACES,DESC shared
+    style SHARED fill:#4755690D,stroke:#475569,stroke-dasharray:6 4
+    style RUNTIME fill:#64748B08,stroke:#64748B,stroke-dasharray:6 4
 ```
 
 `dental_perception` holds both perception nodes; `dental_tool_control` holds rack sequencing and servo control. Real and fake launches share `workflow.launch.py`.
 
 ### 2.3 Closed-Loop Behaviour State Machine
 
-Executed `dock_clean_undock` cycle.
+Executed `dock_clean_undock` cycle. Colour: blue sensing, violet decisions, orange arm and servo motion, green success, red unresolved or stopped.
 
 ```mermaid
 %%{init: {"themeVariables": {"fontSize": "20px"}}}%%
@@ -256,6 +280,17 @@ stateDiagram-v2
     ACTIVE --> STOPPED : Fault or cancellation in any phase
     RESULT --> IDLE
     STOPPED --> IDLE
+
+    classDef sense fill:#E0F2FE,stroke:#0369A1,stroke-width:2px,color:#0C4A6E
+    classDef plan fill:#EDE9FE,stroke:#6D28D9,stroke-width:2px,color:#3B0764
+    classDef act fill:#FFEDD5,stroke:#C2410C,stroke-width:2px,color:#7C2D12
+    classDef ok fill:#DCFCE7,stroke:#15803D,stroke-width:2px,color:#14532D
+    classDef fault fill:#FFE4E6,stroke:#BE123C,stroke-width:2px,color:#881337
+    class OVERVIEW,LOCALISE,INSPECTION_POSE,INSPECT,CONFIRM,PICK_SURVEY,RETURN_SURVEY,PAUSE,PARK sense
+    class IDLE,VALIDATE,SELECT plan
+    class PICK_PREP,PICK_INSERT,PICK_LOCK,PICK_LIFT,TREAT,RETRACT,RETURN_PREP,RETURN_INSERT,RETURN_UNLOCK,RETURN_LIFT act
+    class CLEAN,RESULT ok
+    class UNRESOLVED,STOPPED fault
 ```
 
 | Rule | Default |
