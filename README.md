@@ -402,6 +402,37 @@ A2-dental-hygiene-robot/
 The [`src/`](src/) directory contains the nine ROS 2 packages responsible for perception, target selection, supervision, motion planning, tool control, workcell modelling, robot description, interfaces and system launch. The [`calibration/`](calibration/) directory stores robot-specific calibration and workcell configuration files. The [`docs/`](docs/) directory contains CAD models, engineering diagrams and operating procedures. The [`firmware/`](firmware/) directory contains the microcontroller code for servo operation. The [`scripts/`](scripts/) directory provides setup, CAD processing and regression-testing utilities, while [`runs/`](runs/) contains recorded pose-prediction outputs. The root `README.md` describes the system and provides instructions for reproducing its operation.
 
 
-## References and Acknowledgements
+## 11. References and Acknowledgements
+
+### 11.1 External Libraries and Technical Resources
+
+| Resource | Application in the Project |
+| :--- | :--- |
+| [ROS 2 Humble](https://docs.ros.org/en/humble/) | Node communication, custom messages, services, actions and TF2 transformations. |
+| [MoveIt 2](https://moveit.picknik.ai/humble/) | Collision-aware motion planning, Cartesian trajectories and planning scene management. |
+| [Universal Robots ROS 2 Driver](https://github.com/UniversalRobots/Universal_Robots_ROS2_Driver) | UR5e control, calibration and hardware integration. |
+| [RealSense ROS](https://github.com/realsenseai/realsense-ros) | D435 RGB-D camera integration and registered depth images. |
+| [OpenCV](https://docs.opencv.org/4.x/) | Colour segmentation, edge detection, fixture localisation and tooth blemish inspection. |
+| [OMPL](https://ompl.kavrakilab.org/) | RRTConnect motion planning through MoveIt 2. |
+| [RViz2](https://github.com/ros2/rviz) | Robot visualisation, coordinate frames and planning scenes. |
+| [NumPy](https://numpy.org/) and [PyYAML](https://pyyaml.org/) | Numerical processing and configuration management. |
+| [Teensyduino](https://www.pjrc.com/teensy/td_download.html) | Microcontroller firmware, servo actuation and serial communication. |
+| [Gmsh](https://gmsh.info/) | CAD mesh processing and wrist-assembly geometry export. |
+| [Mermaid](https://mermaid.js.org/) | System architecture and state-machine diagrams. |
+
+### 11.2 Prior Codebases and Calibration Resources
+
+- [UR5e Camera Calibration Reference](https://github.com/phantom16361/ur5e-camera-calib/blob/main/reference/REFERENCE.md) — Existing wrist-camera calibration reference reused in the project's tool geometry configuration.
+
+- [PickNik / MoveIt 2](https://github.com/moveit/moveit2) — MoveIt launch code credited to PickNik, Inc. (2021), originally authored by Denis Stogl, with the original copyright and licence notice retained.
+
+- [RealSense Robot Description](https://github.com/realsenseai/realsense-ros/tree/ros2-master/realsense2_description) — Official D435 geometry referenced for wrist-camera modelling and collision representation.
+
+### 11.3 Acknowledgements
+
+The team would like to acknowledge the UNSW MTRN4231 teaching team and laboratory staff for the course resources and laboratory facilities that supported the development of this project.
+
+We also acknowledge the open-source robotics community and the maintainers of the libraries and technical resources listed above.
+
 
 
