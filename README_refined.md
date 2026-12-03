@@ -318,7 +318,9 @@ With `depth_verification:=true`, aligned depth checks jaw-base/crown and rack-ed
 
 ---
 
-### Custom End-Effector & Motorised Tool Rack - D
+### Custom End-Effector & Motorised Tool Rack
+
+The tool exchange uses two servo mechanisms driven by one Teensy 4.1. The **wrist-mounted end-effector** slides onto the UR5e quick-release dovetail and turns a key through a hex coupler to lock or release the brush tool. The **motorised tool rack** holds the parked brush in a funnel seat and grips its shank with two rack-and-pinion slider jaws, so the arm can lock or unlock the key against a fixed tool.
 
 | Custom End-Effector | Tool Rack and Dental Jaw |
 | :---: | :---: |
@@ -329,14 +331,40 @@ With `depth_verification:=true`, aligned depth checks jaw-base/crown and rack-ed
 
 | Wrist-mounted end-effector | Motorised tool rack | Printed dental jaw |
 | :---: | :---: | :---: |
-| <img src="docs/images/physical_end_effector_detail.jpeg" alt="Actual wrist-mounted end-effector and electrical connections" width="280"> | <img src="docs/images/physical_tool_rack.jpeg" alt="Actual printed motorised rack with black circular insert" width="280"> | <img src="docs/images/physical_dental_jaw.jpeg" alt="Actual printed dental jaw with coloured reference patches" width="280"> |
-| *Detail cropped from the laboratory workcell photograph, showing the mounted coupler and wiring.* | *Physical rack with the circular tool holder and coloured orientation references.* | *Standardised printed dental specimen with coloured reference patches from the fixture development stage.* |
+| <img src="docs/images/physical_end_effector_detail.jpeg" alt="Wrist-mounted end-effector and electrical connections" width="280"> | <img src="docs/tool_rack_updated1.jpeg" alt="Tool rack with green perimeter tape and orange L orientation key" width="280"> | <img src="docs/jaw_model_updated.jpeg" alt="Printed dental jaw with orange perimeter tape and green corner key" width="240"> |
+| *Mounted coupler and wiring on the UR5e wrist.* | *Rack v11 with funnel seat, green perimeter tape and orange L orientation key.* | *Jaw v12 on its base plate with orange perimeter tape and green corner key.* |
 
 <p align="center">
   <img src="docs/images/physical_workcell.jpeg" alt="Physical UR5e workcell with wrist-mounted end-effector, motorised rack and printed dental jaw" width="480">
 </p>
 
-*Figure: Actual laboratory hardware showing the UR5e, custom end-effector, tool rack and dental jaw together. The photographs document the physical assembly; they do not independently establish tool-exchange success or cleaning performance. The later edge-aligned tape configuration is shown in Section 4.1.*
+*Figure: Laboratory hardware showing the UR5e, custom end-effector, tool rack and dental jaw together. This photograph documents the physical assembly at an earlier fixture stage; the current edge-aligned tape configuration is shown in the photographs above and in [Computer Vision](#computer-vision-dental_perception--dental_target_manager).*
+
+#### Engineering Drawings
+
+Each drawing set is an A3 PDF with a general arrangement sheet (orthographic and isometric views, key dimensions and datums) and an exploded sheet (assembly sequence and bill of materials). Select a preview to open the full drawing.
+
+| End-Effector Assembly | Tool Rack Station |
+| :---: | :---: |
+| [<img src="docs/drawings/EE_sheet1_preview.png" alt="End-effector assembly drawing, sheet 1" width="420">](docs/drawings/MTRN4231_EE_drawings.pdf) | [<img src="docs/drawings/Rack_sheet1_preview.png" alt="Tool rack station drawing, sheet 1" width="420">](docs/drawings/MTRN4231_Rack_drawings.pdf) |
+| **DWG No.** MTRN4231-EE-001 / 002 · **Rev** D · A3, 2 sheets | **DWG No.** MTRN4231-RK-001 / 002 · **Rev** B · A3, 2 sheets |
+| 📄 [**Open drawing set (PDF)**](docs/drawings/MTRN4231_EE_drawings.pdf) | 📄 [**Open drawing set (PDF)**](docs/drawings/MTRN4231_Rack_drawings.pdf) |
+
+| Key Dimension | End-Effector | Tool Rack |
+| :--- | :--- | :--- |
+| Overall envelope | Ø87 mm body, 170.8 mm tall from datum A (flange face) | 140 × 140 mm footprint |
+| Tool interface | Tool axis offset 9.85 mm from dovetail centre; key locks tool lugs at 95° | Ø49 mm bore with Ø82 mm entry flare; tool seat 105.6 mm above bench |
+| Functional reference | Brush TCP approx. 172 mm below datum A | Jaws grip the shank 60 to 69.6 mm above bench; 5.6 mm spacer clip |
+| Material and fixing | PETG/PLA prints; M3 screws into printed pilot holes, no nuts | PETG/PLA prints; M3 screws; housing clamped to bench |
+
+#### Control and Integration
+
+| Channel | Mechanism | Servo | Commanded Positions |
+| :--- | :--- | :--- | :--- |
+| 0 | End-effector key | SF3218MG, 270° | `UNLOCK = 0°`, `LOCK = 55°` |
+| 1 | Rack slider jaws | SF3218MG, 270° | `OPEN = 0°`, `HOLD = 100°`, `CLAMP = 102°` |
+
+`tool_control_node` sends `S <channel> <angle>` over USB serial at 9600 baud, and the Teensy firmware (`firmware/end_effector/servo_controller.ino`) replies `OK <channel> <angle>` after the servo settles, or `ERR <reason>` for an unknown, malformed or out-of-range command. Angle limits are enforced in firmware, and only one servo moves at a time because both share the I/O box 5 V supply. `rack_manager` sequences each exchange: hold the arm above the rack, open the jaws, descend, clamp the shank, turn the key, open the jaws and lift. The attached tool is then added to the MoveIt planning scene so later motions account for it.
 
 ### System Visualisation (RViz2 & MoveIt 2)
 
@@ -414,6 +442,35 @@ colcon build --symlink-install --packages-up-to dental_bringup --parallel-worker
 source scripts/source_ros.sh
 ```
 
+### Physical Setup
+
+Complete these steps with the arm powered on and the teach pendant in **manual mode**, before Fresh-Arm Setup.
+
+1. **Connect the UR5e over Ethernet.** Plug the orange Ethernet cable from the UR5e control box into the PC. Give the PC's wired interface a static address on the robot's `192.168.0.x` subnet, then confirm the link with `ping 192.168.0.100`. On the pendant, create a program containing only the **External Control** URCap, with its host IP set to the PC's address. It is played after the workflow launches (see [Real UR5e](#real-ur5e)).
+2. **Mount the camera and end-effector.** Fit the Intel RealSense D435 to the wrist using the course camera mount (`docs/cam_mount.step`). Slide the end-effector lid dovetail into the UR5e quick-release until it seats against datum A, then plug the wrist 3-pin power and 8-pin data connectors into the end-effector leads. Connect the D435 to the PC with a USB 3 cable routed along the arm with enough slack for full wrist rotation.
+3. **Flash and connect the Teensy 4.1.** Upload `firmware/end_effector/servo_controller.ino` with the Arduino IDE and Teensyduino. Connect the Teensy to the PC by USB; it appears as `/dev/ttyACM*`, and your user needs serial access (`sudo usermod -aG dialout $USER`, then log out and back in). The launch file selects the connected Teensy automatically. To check it by hand, send `S 0 0` in a 9600 baud serial monitor and expect `OK 0 0`.
+4. **Wire the servos.** Follow [Wiring and Hardware Connections](#wiring-and-hardware-connections) below. Check the rack servo power polarity with a multimeter before applying power.
+5. **Place the tool rack.** Set the rack on the tabletop within the overview camera's view and clamp the lower housing to the bench. Keep the green perimeter tape and orange L key unobstructed. Park the brush in the funnel seat; the firmware starts the rack jaws in `CLAMP`, so the parked tool stays held until pickup.
+6. **Place the dental jaw.** Set the jaw base plate flat on the table, clear of the rack and inside the configured table bounds. Any position and yaw within the camera's view is accepted, because the orange outline and green corner key are localised at the start of every cycle.
+7. **Check the scene before launch.** Make sure the arm has a clear path between overview, rack and jaw, that no tape edges are peeling or shadowed, and that lighting is even across both fixtures.
+
+### Wiring and Hardware Connections
+
+<p align="center">
+  <img src="docs/wiring/wiring_pin_level_v2.png" alt="Pin-level wiring of the Teensy 4.1, lab I/O box, UR5e wrist connectors and both servos" width="720">
+</p>
+
+| Connection | From | To | Notes |
+| :--- | :--- | :--- | :--- |
+| Key servo signal | Teensy pin 3 | I/O box data D1 → wrist data D1 → servo signal | D1 passes internally through the UR5e arm |
+| Key servo power | Wrist 3-pin 5 V and 0 V | Key servo red and black | Wrist 12 V is left unconnected |
+| Rack servo signal | Teensy PWM pin (see `PINS[]` in firmware) | Rack servo signal | Runs across the table, not through the arm |
+| Rack servo power | I/O box power out 5 V; data input 0 GND | Rack servo red and black | Fit a 470 to 1000 µF capacitor across red and black |
+| Common ground | Teensy GND | I/O box power out 0 V | Shared reference for both PWM signals |
+| PC link | Teensy USB | PC | Serial at 9600 baud; also powers the Teensy |
+
+Both servos draw from the I/O box 5 V rail, so they are never commanded at the same time. If the Teensy resets or a servo twitches during a move, the 5 V supply is browning out; check the rail's current capacity (the clamped rack servo draws holding current).
+
 ### Fresh-Arm Setup
 
 For every real-robot setup, run from the repository root in the terminal that will launch the workflow. Set the connected controller IP and select the station's geometry/perception profile:
@@ -438,10 +495,6 @@ Wait for `Calibration correction done`, then use this terminal for the real laun
 | `workcell.yaml` | Matching table/boundary geometry in `base_link`, with `profile: real` and `calibrated: true`. |
 | `tool_geometry.yaml` | Matching mount, brush TCP and existing wrist-camera transform; `brush.calibrated: true` for the verified TCP. |
 | `perception.yaml` | Jaw geometry/colour thresholds and view settings; `jaw_tape_layout_verified: true` for the verified layout. |
-
-### Physical Assembly - D
-
-### Wiring and Hardware Connections - D
 
 ## Running the System
 
