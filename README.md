@@ -296,11 +296,11 @@ stateDiagram-v2
 | Rule | Default |
 | :--- | :--- |
 | Treatment attempts per tooth | 3, then the tooth is excluded |
-| Retries for a failed inspection | 3 fresh image batches |
+| Inspection attempts | Up to 3 fresh batches total: initial attempt + 2 retries for recognised transient failures |
 | Completion | 2 consecutive valid clean inspections |
 | Missing or invalid data | Never counts as clean |
 | Unresolved stain | Tool returned, `success: false` |
-| Fault or cancellation | Sequence stops; flagged stop/contact faults need operator reset |
+| Unrecovered fault or cancellation | Sequence stops; flagged stop/contact faults need operator reset |
 
 `clean_undock` skips pickup. `clean_only` also skips rack localisation and return, and keeps the tool at inspection.
 
@@ -333,10 +333,12 @@ Four messages, one service and five actions. Positions in metres, normals as uni
 | [RunCycle.action](src/dental_interfaces/action/RunCycle.action) | `procedure`, `execute` → `treated_count` | Top-level cycle trigger |
 | [InspectTeeth.action](src/dental_interfaces/action/InspectTeeth.action) | `region_id` → `findings` | One inspection pass |
 | [MoveToPose.action](src/dental_interfaces/action/MoveToPose.action) | `target_pose`, `planning_mode`, `execute` → `planned`, `executed` | Supervised or direct arm motion |
-| [TreatTarget.action](src/dental_interfaces/action/TreatTarget.action) | `target`, `execute`, `noncontact_rehearsal` → `contact_started` | Brushing pass on one target |
-| [ChangeTool.action](src/dental_interfaces/action/ChangeTool.action) | `tool_id` (`brush` / `none`) | Tool pickup, return and servo actuation |
+| [TreatTarget.action](src/dental_interfaces/action/TreatTarget.action) | `target`, `tool_id: "toothbrush"`, `execute`, `noncontact_rehearsal` → `contact_started` | Brushing pass on one target |
+| [ChangeTool.action](src/dental_interfaces/action/ChangeTool.action) | `tool_id` | Tool pickup, return and servo actuation |
 
 All actions return `success` and `message` and publish `phase` feedback. The detector emits `ISSUE_STAIN`; `ISSUE_PLAQUE` and `ISSUE_OTHER` are reserved.
+
+Both `/dental/tools/pick_tool` and `/dental/tools/return_tool` require `tool_id: "brush"`; `/dental/tools/change_tool` also accepts `"none"`. `contact_started` records treatment execution dispatch, including rehearsal or partial execution; it does not confirm physical contact.
 
 ## 3. Technical Components
 
@@ -345,7 +347,7 @@ All actions return `success` and `message` and publish `phase` feedback. The det
 1. **Calibrated input.** Wrist D435 colour, `CameraInfo` and optional aligned depth. Camera-to-tool calibration and TF at image time map pixels to `base_link`.
 2. **Fixture localisation.** HSV masks extract the jaw's orange outline with green corner key and the rack's green outline with orange L. Undistorted rays meet the known fixture plane; a CAD edge fit gives X, Y and yaw. The colour keys remove the 180° ambiguity.
 3. **Rack refinement.** The overview gives a coarse rack pose. A close near-vertical survey refines it, and CAD offsets locate the tool bore. A YOLOv8-pose rack detector was trialled and dropped for poor accuracy.
-4. **Crown inspection.** Three fresh stationary frames are median-fused. Crown masks projected from tooth TFs limit detection to each tooth. The white reference is the 95th-percentile crown brightness. Pixels below 0.60 × white form candidate regions; a region is a stain only if it contains at least 3 pixels darker than min(70, 0.40 × white), otherwise it is treated as shadow and the inspection fails rather than reporting clean. Ray–crown intersection gives the 3D point; CAD gives the surface normal.
+4. **Crown inspection.** Three fresh stationary frames are median-fused. Crown masks projected from tooth TFs limit detection to each tooth. The white reference is the 95th-percentile crown brightness. Pixels below 0.60 × white form candidate regions; regions smaller than 3 pixels are ignored. A remaining region is a stain only if it contains at least 3 pixels darker than min(70, 0.40 × white), otherwise it is treated as shadow and the inspection fails rather than reporting clean. Ray–crown intersection gives the 3D point; CAD gives the surface normal.
 5. **Confidence.** `0.70 + 0.20 × (white − mean stain brightness) / white + 0.09 × (depth-supported crown fraction)`, clamped to 0.99. Darker stains and stronger depth support score higher.
 6. **Target selection.** `/dental/targets/select` applies the 0.75 confidence threshold and attempt limit, then transforms the target to `base_link`.
 
@@ -427,7 +429,7 @@ RViz2 (`workflow.rviz`) with the MoveIt 2 MotionPlanning plugin, all in `base_li
 | :--- | :--- |
 | Fixture poses (camera) | Collision meshes, tooth frames and rack approach poses update each cycle; fixtures can move between runs |
 | Crown inspection (camera) | Next target is the highest-confidence eligible stain: re-brush, switch tooth or finish |
-| Action and servo results | Supervisor advances only on success; failures stop the cycle |
+| Action and servo results | Supervisor advances only on success; unrecovered failures stop the cycle |
 
 With `repeat_cycles: true`, one `RunCycle` goal loops: overview → localise → pick → inspect/treat → return → 3 s pause → repeat. Each loop re-localises both fixtures and resets attempt counts. Feedback phases `CYCLE_COMPLETE_n`, `WAITING_AT_OVERVIEW` and `STARTING_CYCLE_n` mark the transitions.
 
@@ -457,7 +459,7 @@ source scripts/source_ros.sh
 
 Arm powered on, pendant in manual mode.
 
-1. **UR5e Ethernet.** Connect the control box to the PC. Configure the PC’s wired interface with an unused address on the robot’s subnet; for example, `192.168.0.77` Confirm connectivity with `ping 192.168.0.100`. Set the External Control URCap’s host address to the **PC’s wired IP**, then run a pendant program containing ROS 2 External Control.
+1. **UR5e Ethernet.** Connect the control box to the PC. Configure the PC’s wired interface with an unused address on the robot’s subnet; for example, `192.168.0.77` Confirm connectivity with `ping 192.168.0.100`. Set the External Control URCap’s host address to the **PC’s wired IP**, then load a pendant program containing ROS 2 External Control.
 2. **End-effector.** Slide the end-effector lid dovetail into the attachment point mounted on the UR5e wrist until fully seated. Plug the wrist 3-pin power and 8-pin data connectors into the servo leads.
 3. **Camera.** The D435 is pre-mounted on the wrist. Connect its USB cable to the PC.
 4. **Teensy 4.1.** Flash `firmware/end_effector/servo_controller.ino` (Arduino IDE + Teensyduino). Connect by USB. Add serial access once: `sudo usermod -aG dialout $USER`, then log out and in. Check: send `S 0 0` at 9600 baud and expect `OK 0 0`.
@@ -554,12 +556,16 @@ ros2 action send_goal /dental/supervisor/run_cycle \
 
 For `clean_undock` with a hand-fitted tool, lock it first: `ros2 service call /dental/tools/lock std_srvs/srv/SetBool '{data: true}'`.
 
+Repeat mode requires the full `dock_clean_undock` procedure. Set `repeat_cycles` to `false` before requesting `clean_undock` or `clean_only`.
+
 | Action | Command |
 | :--- | :--- |
 | Enable repeat (before sending the goal) | `ros2 param set /supervisor repeat_cycles true` |
 | Stop repeating after this cycle | `ros2 param set /supervisor repeat_cycles false` |
 | Cancel | Ctrl+C in the goal terminal, or `ros2 service call /dental/supervisor/run_cycle/_action/cancel_goal action_msgs/srv/CancelGoal '{}'` |
 | Reset after a stop/contact fault | `ros2 service call /dental/supervisor/reset_after_stop std_srvs/srv/Trigger '{}'` |
+
+Before calling `reset_after_stop`, confirm that the arm is stationary and the brush is physically clear of the jaw.
 
 ### 5.4 Expected Behaviour
 
@@ -605,9 +611,9 @@ Full-cycle success counts runs that completed pickup, inspection, treatment and 
 ### 6.2 Robustness, Adaptability and Innovation
 
 - **Movable fixtures.** Jaw and rack are re-localised every cycle; no fixed placement.
-- **Bounded closed loop.** 3 attempts per tooth, 3 inspection retries, 2 clean confirmations.
+- **Bounded closed loop.** 3 attempts per tooth; up to 3 inspection batches (initial attempt + 2 retries for recognised transient failures); 2 clean confirmations.
 - **Safeguards.** Execution needs explicit launch permissions. Real transits default to velocity scaling 0.15 and acceleration scaling 0.10. Cartesian paths must plan to 100% before execution. Table, rear and right safety planes and a ceiling are collision objects.
-- **Fault handling.** Any motion, perception or tool fault stops the cycle; `BusyGuard` releases the motion lock on every exit path, and stop or contact faults need an operator reset.
+- **Fault handling.** Unrecovered motion, perception or tool faults stop the cycle; `BusyGuard` releases the motion lock on every exit path, and stop or contact faults need an operator reset.
 - **Autonomous tool exchange.** Two-servo rack and key let the arm pick up and return the brush without an operator.
 
 ## 7. Discussion and Future Work
@@ -626,7 +632,7 @@ Full-cycle success counts runs that completed pickup, inspection, treatment and 
 
 - Adaptive colour thresholds for lighting robustness.
 - Hall or limit sensor on the key to confirm tool lock before lifting.
-- Force-controlled brushing using the UR5e F/T sensor (guard currently disabled, `maximum_force_n: 0.0`).
+- Force-controlled brushing using the UR5e F/T sensor (guard currently disabled, `brushing.maximum_force_n: 0.0`).
 - Plaque and other deposit classes (reserved in `DentalFinding`).
 - Logged repeated trials for every design target.
 
