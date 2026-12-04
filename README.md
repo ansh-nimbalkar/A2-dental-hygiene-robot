@@ -135,7 +135,7 @@ flowchart LR
     style EXEC fill:#C2410C0D,stroke:#C2410C,stroke-dasharray:6 4
 ```
 
-Solid: topics. Thick: actions. Dotted: services. Colour: blue perception, violet coordination, orange motion and actuation, grey dashed external.
+Solid: topics. Thick: actions. Dotted: services. Colour: blue perception, violet coordination, orange motion and actuation, grey dashed external. Visualisation topics (overlays, blemish markers, brushing path, depth cloud) and internal readiness, state and reset endpoints (`/dental/tools/prepare_cycle`, `/dental/tools/serial_ready`, `/dental/tools/attachment_state`, `/dental/workcell/rack_locked`, `/dental/supervisor/reset_after_stop`) are omitted for clarity.
 
 ### 2.2 Package-Level Architecture
 
