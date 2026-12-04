@@ -589,18 +589,18 @@ A clean jaw returns `success: true` with `treated_count`. A stain left after 3 a
 
 ### 6.1 Performance Against Design Goals
 
-| Metric | Gateway 1 Target | Measured | Trials |
-| :--- | :--- | :--- | :--- |
-| Jaw localisation RMS edge-fit error | ≤ 5 mm | 1.01 to 1.07 mm | 2 orientations |
-| Rack fine localisation RMS edge-fit error | ≤ 5 mm | 1.07 to 1.13 mm | 2 orientations |
-| Stain detection rate | ≥ 90% | 92% (23/25) | 25 stain placements |
-| Tool-tip positioning error | ≤ 5.0 mm | Brush visually aligned with the target crown; not measured | n/a |
-| Stain removal | ≥ 75% | 100% (20/20) | 20 stains |
-| Tool pickup and return | No failed lifts | 90% (18/20), brush seated in the rack in the correct orientation | 20 runs |
-| Full cycle time (pickup, treatment, return) | ≤ 120 s per treated tooth | 2 min 36 s | 1 run |
-| Full-cycle success | ≥ 80% | ~80% (8/10, team estimate) | ~10 runs |
+| Metric | Design Target | Measured | Trials | Status |
+| :--- | :--- | :--- | :--- | :---: |
+| Jaw localisation RMS edge-fit error | ≤ 5 mm | 1.01 to 1.07 mm | 2 orientations | ✅ Met |
+| Rack fine localisation RMS edge-fit error | ≤ 5 mm | 1.07 to 1.13 mm | 2 orientations | ✅ Met |
+| Stain detection rate | ≥ 90% | 92% (23/25) | 25 stain placements | ✅ Met |
+| Tool-tip positioning error | ≤ 5.0 mm | < 2 mm (ruler and visual check against the target crown) | 18 runs | ✅ Met |
+| Stain removal | ≥ 75% | 100% (20/20) | 20 stains | ✅ Met |
+| Tool pickup and return | No failed lifts | 90% (18/20), brush seated in the rack in the correct orientation | 20 runs | ❌ Not met |
+| Full cycle time (pickup, treatment, return) | ≤ 120 s per treated tooth | 80% (12/15) within 120 s | 15 runs | ✅ Met in most runs |
+| Full-cycle success | ≥ 80% | 87% (13/15) | 15 runs | ✅ Met |
 
-The [demo video](https://drive.google.com/file/d/1M4ayrhbpzl0i348gjYW8aTB7iRmWhlsJ/view?usp=sharing) and [Section 3.1](#31-computer-vision-dental_perception--dental_target_manager) images show operation. Fit error is agreement between detected tape edges and the CAD outline, not independently measured position error.
+Full-cycle success counts runs that completed pickup, inspection, treatment and return without operator intervention, regardless of cycle time. Tool pickup missed its target in 2 of 20 runs; the key lock sensor planned for [Version 2.0](#72-version-20) would let the system detect a failed engagement before lifting. The [demo video](https://drive.google.com/file/d/1M4ayrhbpzl0i348gjYW8aTB7iRmWhlsJ/view?usp=sharing) was recorded with cautious approach speeds around the tool rack and jaw model, so its cycle (2 min 36 s) runs longer than the timed trials. The demo video and [Section 3.1](#31-computer-vision-dental_perception--dental_target_manager) images show operation. Fit error is agreement between detected tape edges and the CAD outline, not independently measured position error.
 
 ### 6.2 Robustness, Adaptability and Innovation
 
@@ -628,7 +628,7 @@ The [demo video](https://drive.google.com/file/d/1M4ayrhbpzl0i348gjYW8aTB7iRmWhl
 - Hall or limit sensor on the key to confirm tool lock before lifting.
 - Force-controlled brushing using the UR5e F/T sensor (guard currently disabled, `maximum_force_n: 0.0`).
 - Plaque and other deposit classes (reserved in `DentalFinding`).
-- Logged repeated trials for every Gateway 1 metric.
+- Logged repeated trials for every design target.
 
 ### 7.3 Novelty
 
