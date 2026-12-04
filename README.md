@@ -646,7 +646,7 @@ Full-cycle success counts runs that completed pickup, inspection, treatment and 
 
 | Member | Responsibility |
 | :--- | :--- |
-| Ansh Nimbalkar | ROS 2 architecture and integration: supervisor, MoveIt 2 motion, workcell and URDF, colour-strip jaw and rack localisation, closed-loop inspection and brushing, tool-exchange integration, launch files |
+| Ansh Nimbalkar | ROS 2 architecture and integration: supervisor, MoveIt 2 motion, perception, workcell and URDF, colour-strip jaw and rack localisation, closed-loop inspection and brushing, tool-exchange integration, launch files |
 | David Hong | Mechanical and hardware: end-effector, motorised tool rack and dental jaw CAD and drawings, Teensy firmware, wiring, tool control node and servo calibration |
 | Charchit Bhatnagar | Manual Teensy servo testing, demo video, README results section, wiring, code to connect with end effector, soldering and assistance to make final product robust |
 | Pradheep Janakiraman | Early perception and YOLO prototypes (not integrated), README images and references |
