@@ -385,195 +385,6 @@ Automated checks (stop any other domain-96 simulation first):
 /usr/bin/python3 scripts/tests/perception_workflow.py
 ```
 
-## Legacy YOLO: capture, label, train (optional)
-
-Use the existing calibrated wrist RealSense, without changing camera/tool geometry.
-Start its existing bringup, with the real UR driver available for camera TFs when
-checking localisation. Image capture and labelling themselves command no robot.
-
-```bash
-source scripts/source_ros.sh
-export ROS_DOMAIN_ID=87 ROS_LOCALHOST_ONLY=1
-export RACK_DATA="$HOME/dental-rack-data"
-ros2 launch dental_bringup cameras.launch.py
-# Separate sourced terminal:
-/usr/bin/python3 scripts/train_rack.py capture --directory "$RACK_DATA"
-```
-
-SPACE saves an RGB image and intrinsics metadata; Q exits. Capture approximately
-80–150 varied views in at least five separate capture sessions: overview and
-close survey heights, different table positions/yaws, lighting, and some empty
-table negatives. Keep the rack empty. Avoid filling the dataset with adjacent
-identical frames. At least two sessions are required for an independent split.
-
-```bash
-/usr/bin/python3 scripts/train_rack.py label --directory "$RACK_DATA"
-/usr/bin/python3 scripts/train_rack.py prepare --directory "$RACK_DATA"
-```
-
-Click the rack's bounding box top-left/bottom-right, then these five points:
-
-| Index | Landmark | Rack CAD X/Y/Z, mm |
-|---|---|---|
-| 0 | outer lid fastener at −X, −Y | −27, −52, 68.8 |
-| 1 | outer lid fastener at +X, −Y | 70, −52, 68.8 |
-| 2 | outer lid fastener at +X, +Y | 70, 52, 68.8 |
-| 3 | outer lid fastener at −X, +Y | −27, 52, 68.8 |
-| 4 | round entrance centre | 0, 0, 100 |
-
-The motor side projects towards CAD +X (the screw pair at X=70 mm). Preserve
-these physical identities as the rack rotates; do not relabel by image corner.
-These are the visible lid fasteners, not the separate inner pattern at Y=±44 mm
-and Z=64.8 mm. The corrected geometry fits the existing manual labels; relabelling
-the entire dataset is not required on that basis.
-Right-click marks an invisible landmark, Enter saves, R resets, B saves a
-negative image. The runtime now uses the learned box for acquisition; predicted keypoints remain
-in the overlay for diagnosis but do not determine docking coordinates.
-The centre is a keypoint, **not a depth sample inside the empty hole**.
-
-For a rotated or diamond-shaped rack, press **P** to start outline mode. Click
-around the rack's visible outer edges, including motor/base overhangs, then
-press **Enter** to generate the enclosing horizontal box. Continue with
-keypoints 0–4 and press Enter again to save. Right-click undoes an outline point;
-after the box is set, it marks the next keypoint invisible. The saved box stays
-compatible with YOLO-pose; the keypoints encode the rack's orientation.
-
-Training uses a separate environment; do not install Torch into the ROS Python
-environment. Downloads and GPU training take place on the lab/training machine:
-
-```bash
-python3 -m venv "$HOME/dental-rack-training"
-source "$HOME/dental-rack-training/bin/activate"
-python -m pip install ultralytics onnx onnxslim onnxruntime pyyaml
-python scripts/train_rack.py train --directory "$RACK_DATA" --epochs 100 --device 0
-deactivate
-```
-
-Use `--device cpu` if necessary. The helper fine-tunes YOLOv8n-pose and exports
-static 640×640 ONNX with one class and five keypoints. Runtime uses OpenCV DNN,
-not Torch. Preserve the printed `best.onnx` path. Train/validation are separated
-by capture session. Review validation images for correct landmark identities;
-model confidence alone does not establish insertion accuracy.
-
-YOLO pose/keypoint supervision follows the
-[official pose dataset format](https://docs.ultralytics.com/datasets/pose/) and
-[YOLOv8 pose/export support](https://docs.ultralytics.com/models/yolov8/).
-The training helper is deliberately confined to `scripts/train_rack.py`; it and
-the external dataset/training environment can be removed once the model is stable.
-
-### Offline verification without cameras or robot
-
-Replay the held-out RGB images through the same OpenCV ONNX decoder used live:
-
-```bash
-/usr/bin/python3 scripts/train_rack.py verify \
-  --directory "$HOME/dental-rack-data" \
-  --model "$HOME/dental-rack-data/runs/rack/weights/best.onnx" \
-  --output /tmp/dental-rack-offline-check
-```
-
-Inspect `overview_01.jpg` and the other overview sheets, individual annotated
-images, and `report.json` in the output directory. Green crosses are manual
-labels; orange numbered circles are predictions. The report includes detections,
-false positives, per-landmark pixel errors and processing times. The optional
-PnP pose and rim test use saved intrinsics to form a camera-relative hypothesis.
-They are geometry-consistency checks, not measured robot-frame localisation.
-Capture saved RGB and intrinsics only: depth, timestamped robot TF and physical
-pose ground truth are unavailable offline, so live depth/TF/workcell acceptance
-and insertion accuracy still need lab verification. High aggregate pose mAP
-does not establish the landmark precision needed for the rack bore.
-
-`manual_label_geometry` reports the CAD reprojection error using the manual labels
-alone. This distinguishes a metric landmark/label inconsistency from a model
-prediction error. With the corrected outer-lid fasteners, the existing validation
-labels fit at median 1.35 px (95th percentile 2.66 px); they do not need wholesale
-relabelling. In contrast, the original model averages about 23.5 px landmark error.
-
-Optional fine-tuning uses `train --model PATH_TO_PT --keypoint-sigma 0.05` and
-stores a separate training YAML, preserving the original dataset and labels.
-`--output DIRECTORY` keeps experimental runs separate. The supplied starting model
-uses a smaller AdamW learning rate for fine-tuning. Custom OKS sigmas are supported
-by [Ultralytics](https://docs.ultralytics.com/datasets/pose/); evaluate candidates
-with the pixel-error report and geometry checks before selecting them for runtime.
-The offline experiments have not replaced the original model. The RGB-only rim
-check is still an offline diagnostic; runtime docking now uses the depth/CAD fit
-described below. These RGB-only recordings cannot validate that new depth fit.
-
-## Legacy YOLO coarse and fine localisation
-
-YOLO supplies the bounding box (the existing five-keypoint ONNX remains compatible).
-The coarse topic `/dental/perception/rack_coarse_pose` uses rack-height depth inside
-that box. It is a survey target only, with 20 mm position uncertainty and unknown
-yaw. It never authorises insertion. MoveIt receives a temporary
-`tool_rack_coarse` box covering the CAD at any yaw plus 60 mm position margin,
-150 mm high. Fine acceptance atomically removes it and installs the precise pose.
-
-If a fresh image has no depth-supported detection, the next image is checked
-at the next quarter-turn orientation. One inference runs per frame; a successful
-heading is retained. Detections are mapped back to the original calibrated pixels
-before depth/TF calculations. Multiple depth-supported racks remain ambiguous.
-The existing model is unchanged; its keypoints do not set docking coordinates.
-
-The fine estimator requires a near-vertical view and valid registered depth of:
-
-- With the tool on the arm, the empty rack has a 100 mm-high annulus, outer
-  radius 41 mm. Before pickup the parked tool hides that rim. The fit instead
-  uses its coaxial flange: outer/inner radii 41.5/21 mm, top Z=111 mm at the
-  approved 3 mm parked clearance. For black plastic with missing stereo returns,
-  its RGB silhouette supplies the metric circle in that known plane; fresh lid
-  depth is still required. The latched attachment state selects the fit.
-- The 68.8 mm-high lid, whose footprint is X=[−31,74], Y=[−56,56] mm. At least three
-  identified fasteners or supported corners and the asymmetric entrance offset
-  determine yaw independently of the learned keypoints. Incomplete or ambiguous
-  fits are rejected.
-
-Circular recess edges supplement dark connected components when a fastener joins
-a shadow near the lid edge. At least three unique CAD fasteners, the original
-metric residual limits and the independently measured lid footprint remain required.
-
-The depth-footprint alternative permits up to 4 mm at three supported lid corners
-and 3 mm combined footprint RMS, to tolerate stereo edge loss. Circular centre
-accuracy checks and rejection of ambiguous docking yaw remain unchanged. Rejection
-messages include the measured corner distances and footprint residual. The startup
-log reports the loaded upper-body extension and lid/entrance heights.
-
-Rack processing selects the newest fresh synchronised RGB-D exposure whose exact
-robot TF has arrived, rather than blocking on the newest image. Inputs older than
-650 ms and outputs older than one second are still rejected. It never substitutes
-the latest robot pose for a missing image-time transform.
-
-The hole centre's depth is never used. No hole filling is introduced. The fit is
-anchored to the configured table top, so the mesh cannot float with noisy depth.
-Fine poses publish on `/dental/perception/rack_pose`; three fresh consistent
-observations update MoveIt, the parked tool and TF together. Close movements lock
-this accepted pose until withdrawal. The existing jaw thresholds/filters are unchanged.
-
-Independent depth tests render the actual rack/tool STL surfaces, including
-parked-flange occlusion, noise, rotation, missing lid and wrong surface height.
-Simulation uses the preset rack and validates arm,
-servo sequencing and attachment changes, rather than trained rack detection.
-**Live depth fitting and mechanical engagement still require lab verification.**
-There are no recorded rack depth/robot-TF samples in the training dataset.
-
-Saved RGB-D captures can exercise the production rack callback offline:
-
-```bash
-/usr/bin/python3 scripts/tests/rack_recorded_test.py \
-  --model "$HOME/dental-rack-data/runs/rack/weights/best.onnx" \
-  --occupancy parked --output /tmp/dental-rack-replay \
-  /path/to/capture.npz
-```
-
-Each NPZ supplies BGR `image`, metric `depth`, calibrated `k`/`d`, and the
-image-time camera-to-base `base` matrix. Occupancy must match the recorded scene.
-Use `--upper-extension-m 0.0056` for new spacer recordings; the default zero
-preserves pre-spacer captures.
-The report and overlays distinguish coarse overview acquisition from close fine
-acquisition, and check stale/missing-depth rejection. Repeated saved frames test
-software flow, not physical stability or absolute pose accuracy. No model training
-is required for these checks. New lab tests should include both occupancy states
-at the centre and corners of the usable RGB-D field, with all jaw markers visible.
-
 ## Complete lab protocol
 
 Offline tests verify software behaviour. Live camera/hand-eye alignment, colour
@@ -706,7 +517,7 @@ files are preserved; the new workcell starts unverified:
 import os, shutil, yaml
 from pathlib import Path
 lab=Path(os.environ['DENTAL_LAB_DIR'])
-baseline=Path('calibration/lab_20261126_armA')
+baseline=Path('calibration/demo_20261130_armA')
 for name in ['workcell.yaml','tool_geometry.yaml','perception.yaml']:
     destination=lab/name
     if destination.exists():
@@ -767,7 +578,7 @@ configuration. Presets are stereo tuning, not camera-to-robot calibration.
 Do not loosen depth gates to hide alignment errors. Native temporal persistence
 and hole filling remain disabled for the moving wrist camera.
 
-The default and current `lab_20261125_armA`/`armB` workcells enable a translucent
+The default simulation and retained demo workcells enable a translucent
 3×3 m ceiling whose lower face is 0.90 m above the tabletop. This accounts for
 wrist collision bodies above the captured 0.572 m overview camera. Pose requests retain a
 start-centred ±180° window, with a tighter OMPL corridor only 15° beyond the

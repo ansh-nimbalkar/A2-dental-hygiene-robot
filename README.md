@@ -344,7 +344,7 @@ All actions return `success` and `message` and publish `phase` feedback. The det
 
 1. **Calibrated input.** Wrist D435 colour, `CameraInfo` and optional aligned depth. Camera-to-tool calibration and TF at image time map pixels to `base_link`.
 2. **Fixture localisation.** HSV masks extract the jaw's orange outline with green corner key and the rack's green outline with orange L. Undistorted rays meet the known fixture plane; a CAD edge fit gives X, Y and yaw. The colour keys remove the 180° ambiguity.
-3. **Rack refinement.** The overview gives a coarse rack pose. A close near-vertical survey refines it, and CAD offsets locate the tool bore. A YOLOv8-pose rack detector (`scripts/train_rack.py`) was trialled and dropped for poor accuracy.
+3. **Rack refinement.** The overview gives a coarse rack pose. A close near-vertical survey refines it, and CAD offsets locate the tool bore. A YOLOv8-pose rack detector was trialled and dropped for poor accuracy.
 4. **Crown inspection.** Three fresh stationary frames are median-fused. Crown masks projected from tooth TFs limit detection to each tooth. The white reference is the 95th-percentile crown brightness. Pixels below 0.60 × white form candidate regions; a region is a stain only if it contains at least 3 pixels darker than min(70, 0.40 × white), otherwise it is treated as shadow and the inspection fails rather than reporting clean. Ray–crown intersection gives the 3D point; CAD gives the surface normal.
 5. **Confidence.** `0.70 + 0.20 × (white − mean stain brightness) / white + 0.09 × (depth-supported crown fraction)`, clamped to 0.99. Darker stains and stronger depth support score higher.
 6. **Target selection.** `/dental/targets/select` applies the 0.75 confidence threshold and attempt limit, then transforms the target to `base_link`.
@@ -370,7 +370,7 @@ All actions return `success` and `message` and publish `phase` feedback. The det
 
 | End-effector | Tool rack | Dental jaw |
 | :---: | :---: | :---: |
-| <img src="docs/images/physical_end_effector_detail.jpeg" alt="End-effector on the UR5e wrist" width="280"> | <img src="docs/tool_rack_updated1.jpeg" alt="Tool rack with green outline and orange L key" width="280"> | <img src="docs/jaw_model_updated.jpeg" alt="Dental jaw with orange outline and green key" width="240"> |
+| <img src="docs/images/physical_end_effector_detail.jpeg" alt="End-effector on the UR5e wrist" width="280"> | <img src="docs/images/tool_rack_updated1.jpeg" alt="Tool rack with green outline and orange L key" width="280"> | <img src="docs/images/jaw_model_updated.jpeg" alt="Dental jaw with orange outline and green key" width="240"> |
 | *Coupler and wiring on the wrist* | *Rack v11, green outline, orange L key* | *Jaw v12, orange outline, green key* |
 
 <p align="center">
@@ -649,13 +649,11 @@ Full-cycle success counts runs that completed pickup, inspection, treatment and 
 
 ```text
 A2-dental-hygiene-robot/
-├── calibration/      Per-session workcell, tool and perception profiles
+├── calibration/      Demo workcell, tool and perception configuration
 ├── docs/             CAD, drawings, wiring, images and design notes
 ├── firmware/         Teensy servo controller
-├── runs/             Outputs from the trialled YOLO rack detector (unused)
-├── scripts/          ROS sourcing, CAD export, rack dataset training, tests
-├── src/              Nine ROS 2 packages (below)
-└── yolov8n-pose.pt   Base model for the trialled YOLO rack detector (unused)
+├── scripts/          ROS sourcing, CAD export and tests
+└── src/              Nine ROS 2 packages (below)
 ```
 
 | Package | Contents |
