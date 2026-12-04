@@ -56,7 +56,7 @@ Vision-guided UR5e platform for repeatable bench testing of oral hygiene product
 - Localises a movable jaw and tool rack on the table from coloured tape outlines.
 - Picks up the brush from a motorised rack with a servo-locked end-effector.
 - Inspects each tooth crown for simulated stains with the wrist RGB-D camera.
-- Brushes the selected tooth along its surface normal, then re-inspects.
+- Brushes the selected tooth, then re-inspects.
 - Repeats until two consecutive clean inspections, or 3 attempts per tooth, then returns the brush and reports unresolved teeth.
 
 ### 1.1 System Demonstration
@@ -398,7 +398,7 @@ Each set: general arrangement sheet (views, key dimensions, datums) and exploded
 
 - **Protocol.** `tool_control` sends `S <ch> <angle>` at 9600 baud. Firmware (`firmware/end_effector/servo_controller.ino`) replies `OK <ch> <angle>` after settling, or `ERR <reason>`. No reply within 3.0 s aborts the step.
 - **Limits.** Angle limits are enforced in firmware. Servos never move together because they share the I/O box 5 V.
-- **Pickup sequence.** Hover above rack → unlock key, open jaws → descend → clamp shank → lock key → open jaws → lift. The tool is then attached to the MoveIt planning scene.
+- **Pickup sequence.** Hover above rack → unlock key, open jaws → descend → clamp shank → lock key → open jaws → attach tool in the planning scene → lift.
 - **Tool state.** Tracked in software; there is no presence sensor.
 
 ### 3.3 System Visualisation (RViz2 & MoveIt 2)
@@ -457,7 +457,7 @@ source scripts/source_ros.sh
 
 Arm powered on, pendant in manual mode.
 
-1. **UR5e Ethernet.** Connect the orange Ethernet cable from the control box to the PC. Check with `ping 192.168.0.100`. On the pendant, create a program with only the External Control URCap.
+1. **UR5e Ethernet.** Connect the control box to the PC. Configure the PC’s wired interface with an unused address on the robot’s subnet; for example, `192.168.0.77` Confirm connectivity with `ping 192.168.0.100`. Set the External Control URCap’s host address to the **PC’s wired IP**, then run a pendant program containing ROS 2 External Control.
 2. **End-effector.** Slide the end-effector lid dovetail into the attachment point mounted on the UR5e wrist until fully seated. Plug the wrist 3-pin power and 8-pin data connectors into the servo leads.
 3. **Camera.** The D435 is pre-mounted on the wrist. Connect its USB cable to the PC.
 4. **Teensy 4.1.** Flash `firmware/end_effector/servo_controller.ino` (Arduino IDE + Teensyduino). Connect by USB. Add serial access once: `sudo usermod -aG dialout $USER`, then log out and in. Check: send `S 0 0` at 9600 baud and expect `OK 0 0`.
@@ -475,7 +475,7 @@ Key servo signal runs through the arm (I/O box D1 to wrist D1); rack servo signa
 
 ### 4.5 Arm Calibration and Configuration
 
-Run once per session in the terminal that will launch the workflow:
+Run the following once per session in the workflow terminal. Extract fresh factory kinematics whenever using a different arm. `DENTAL_LAB_DIR` selects the station configuration; the supplied demo profile is an example:
 
 ```bash
 export ROS_DOMAIN_ID=87 ROS_LOCALHOST_ONLY=1
@@ -496,7 +496,7 @@ Wait for `Calibration correction done`.
 | `$DENTAL_LAB_DIR/tool_geometry.yaml` | End-effector mount, brush TCP and wrist-camera transform; `brush.calibrated: true` |
 | `$DENTAL_LAB_DIR/perception.yaml` | Fixture geometry, HSV thresholds and view settings; `jaw_tape_layout_verified: true` |
 
-On the real arm, `RunCycle` is rejected unless all three calibration flags are `true`.
+On the real arm, `RunCycle` is rejected unless all three calibration flags are `true`. The three configuration flags record operator verification of the corresponding geometry and layout.
 
 ## 5. Running the System
 
@@ -580,7 +580,7 @@ A clean jaw returns `success: true` with `treated_count`. A stain left after 3 a
 | `Expected one Teensy under /dev/serial/by-id` | Connect exactly one Teensy, or pass `tool_serial_port:=/dev/serial/by-id/<device>` |
 | Teensy not recognised | In a VM, attach the Teensy USB device to the VM. Check the port with `ls /dev/ttyACM*`; if it is not `/dev/ttyACM0` (e.g. `/dev/ttyACM1`), pass `tool_serial_port:=/dev/ttyACM1` |
 | Serial permission error | Add the user to `dialout`, then log out and in |
-| `RunCycle rejected: real verification flags` | Set the three calibration flags in [4.5](#45-arm-calibration-and-configuration) |
+| `RunCycle rejected: real verification flags` | Set the calibration flags after the corresponding geometry and layout have been validated [4.5](#45-arm-calibration-and-configuration) |
 | Robot does not move after launch | Press play on the External Control program; check `allow_real_execution:=true` |
 | Jaw tracking `OCCLUDED` or `INVALID` | Clear the view, fix peeling tape, even out lighting |
 | Teensy resets or servo twitches | 5 V brownout on the I/O box; command one servo at a time |
@@ -606,7 +606,7 @@ The [demo video](https://drive.google.com/file/d/1M4ayrhbpzl0i348gjYW8aTB7iRmWhl
 
 - **Movable fixtures.** Jaw and rack are re-localised every cycle; no fixed placement.
 - **Bounded closed loop.** 3 attempts per tooth, 3 inspection retries, 2 clean confirmations.
-- **Safeguards.** Execution needs explicit launch permissions. Real transits capped at 0.15 velocity and 0.10 acceleration scaling. Cartesian paths must plan to 100% before execution. Table, rear and right safety planes and a ceiling are collision objects.
+- **Safeguards.** Execution needs explicit launch permissions. Real transits default to velocity scaling 0.15 and acceleration scaling 0.10. Cartesian paths must plan to 100% before execution. Table, rear and right safety planes and a ceiling are collision objects.
 - **Fault handling.** Any motion, perception or tool fault stops the cycle; `BusyGuard` releases the motion lock on every exit path, and stop or contact faults need an operator reset.
 - **Autonomous tool exchange.** Two-servo rack and key let the arm pick up and return the brush without an operator.
 
@@ -634,7 +634,7 @@ The [demo video](https://drive.google.com/file/d/1M4ayrhbpzl0i348gjYW8aTB7iRmWhl
 
 - Treatment is chosen from inspection, so only stained teeth are brushed and each pass is verified.
 - Servo-locked tool exchange with an active rack, built from the two supplied servos.
-- Marker-free fixture localisation that tolerates moved or rotated fixtures between runs.
+- ArUco-free fixture localisation that tolerates moved or rotated fixtures between runs.
 
 ## 8. Contributors and Roles
 
